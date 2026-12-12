@@ -188,7 +188,7 @@ pub fn chrome_height(session: &Session) -> f32 {
         Session::Ready(tabs) => (tabs.home().is_none(), tabs.strip_visible()),
         _ => (false, false),
     };
-    panel_top(reader, strip) + chrome_rows(reader, strip).below + 4.0
+    panel_top(reader, strip) + chrome_rows(reader, strip).below + ROOT_PAD
 }
 
 /// Altura da faixa de abas (issue #40), reservada só com 2+ documentos.
@@ -284,9 +284,9 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         col.spacing(0)
             .padding(Padding {
                 top: frame_top(),
-                right: 4.0,
-                bottom: 4.0,
-                left: 4.0,
+                right: ROOT_PAD,
+                bottom: ROOT_PAD,
+                left: ROOT_PAD,
             })
             .width(Length::Fill)
             .height(Length::Fill),
@@ -596,8 +596,9 @@ fn drag_band() -> Element<'static, Message> {
 }
 
 /// Respiro da moldura da janela em volta do chrome: o `padding` da raiz em
-/// `chrome()`. O eixo de um grupo central é o da **janela**, então a conta do
-/// vão desconta este respiro junto com as margens da faixa.
+/// `chrome()` e a mesma parcela em `chrome_height()`. O eixo de um grupo
+/// central é o da **janela**, então a conta do vão desconta este respiro junto
+/// com as margens da faixa.
 const ROOT_PAD: f32 = 4.0;
 
 /// Margens horizontais da faixa da barra, a partir da moldura da raiz: a
