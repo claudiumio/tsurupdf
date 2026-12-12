@@ -1388,31 +1388,68 @@ fn back_hint_pill<'a>(ready: &Ready, t: Tokens) -> Option<Element<'a, Message>> 
     )
 }
 
+/// Janela em que o grupo de comandos mora no centro da janela, não no centro
+/// da sobra à esquerda do fim da faixa. O pior caso do grupo (ferramenta e
+/// anotar com seleção viva, ~872 px pela dobra) mais duas vezes o fim
+/// (imprimir, páginas e escudo, medidos em 92 px) cabe aqui com folga; abaixo
+/// disso o grupo centraliza na sobra, onde nunca encosta no fim.
+const COMMAND_CENTER_MIN_WIDTH: f32 = 1280.0;
+
 fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
-    let left = row(command_row_left(ready, t))
-        .push(Space::with_width(Length::Fill))
-        .push(
-            row![
-                tip(
-                    t,
-                    bar_button(t, "print", false, Message::OpenPrintDialog),
-                    t.lang.pick("Imprimir (Cmd+P)", "Print (Cmd+P)"),
-                    Position::Bottom,
-                ),
-                tip(
-                    t,
-                    bar_button(t, "pages", ready.pages_open, Message::TogglePages),
-                    t.lang.pick("Páginas", "Pages"),
-                    Position::Bottom,
-                ),
-                shield_toggle(ready, t),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
+    let center = row(command_row_left(ready, t))
         .spacing(6)
         .align_y(Alignment::Center);
-    container(left)
+    // Fim da faixa: imprimir, páginas e o escudo de assinaturas.
+    let tail = row![
+        tip(
+            t,
+            bar_button(t, "print", false, Message::OpenPrintDialog),
+            t.lang.pick("Imprimir (Cmd+P)", "Print (Cmd+P)"),
+            Position::Bottom,
+        ),
+        tip(
+            t,
+            bar_button(t, "pages", ready.pages_open, Message::TogglePages),
+            t.lang.pick("Páginas", "Pages"),
+            Position::Bottom,
+        ),
+        shield_toggle(ready, t),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    // O grupo de comandos fica centralizado na janela (CLA-72): à esquerda
+    // ele encostava na borda e deixava um vão morto entre ele e o documento,
+    // que é centrado. Janela larga: centro da janela, com o fim desenhado na
+    // mesma linha por `stack!` em vez de empurrar o centro para a esquerda.
+    let body: Element<'_, Message> = if ready.viewport().width >= COMMAND_CENTER_MIN_WIDTH {
+        stack![
+            container(center)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            container(tail)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::Center),
+        ]
+        .into()
+    } else {
+        // Estreita: centro da sobra à esquerda do fim. As duas sobras vão a
+        // zero quando a janela aperta, e a faixa volta à ordem de antes, sem
+        // sobrepor nada.
+        row![
+            Space::with_width(Length::Fill),
+            center,
+            Space::with_width(Length::Fill),
+            tail
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    container(body)
         .width(Length::Fill)
         .height(Length::Fixed(command_row_height()))
         .padding(Padding::from([0, 8]))
