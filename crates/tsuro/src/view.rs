@@ -1389,11 +1389,12 @@ fn back_hint_pill<'a>(ready: &Ready, t: Tokens) -> Option<Element<'a, Message>> 
 }
 
 /// Janela em que o grupo de comandos mora no centro da janela, não no centro
-/// da sobra à esquerda do fim da faixa. O pior caso do grupo (ferramenta e
-/// anotar com seleção viva, ~872 px pela dobra) mais duas vezes o fim
-/// (imprimir, páginas e escudo, medidos em 92 px) cabe aqui com folga; abaixo
-/// disso o grupo centraliza na sobra, onde nunca encosta no fim.
-const COMMAND_CENTER_MIN_WIDTH: f32 = 1280.0;
+/// da sobra à esquerda do fim da faixa. O pior caso real do grupo (ferramenta e
+/// anotar com seleção viva, a pílula "Voltar p. 1" e as 5 amostras de cor)
+/// mede 1025 px; com metade do fim de cada lado (2 × 92 px) e respiro, a janela
+/// precisa de 1360 px para o grupo centrado não encostar no fim. Abaixo disso
+/// o grupo centraliza na sobra, onde nunca encosta.
+const COMMAND_CENTER_MIN_WIDTH: f32 = 1360.0;
 
 fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let center = row(command_row_left(ready, t))
@@ -5980,6 +5981,31 @@ pub fn focus_postit() -> Task<Message> {
     }
 
     operate(FocusEditor)
+}
+
+/// Tira o foco de todo campo da árvore. O cartão de impressão não tem campo
+/// em "Todas" (só em "De–Até"), então sem isto o texto digitado continua indo
+/// para a busca atrás do modal; `operation::focus` desfoca tudo que não é o
+/// alvo, e aqui o alvo não existe (#288).
+pub fn clear_focus() -> Task<Message> {
+    struct ClearFocus;
+
+    impl Operation<Message> for ClearFocus {
+        fn focusable(&mut self, state: &mut dyn Focusable, _id: Option<&WidgetId>) {
+            state.unfocus();
+        }
+
+        fn container(
+            &mut self,
+            _id: Option<&WidgetId>,
+            _bounds: Rectangle,
+            operate_on_children: &mut dyn FnMut(&mut dyn Operation<Message>),
+        ) {
+            operate_on_children(self);
+        }
+    }
+
+    operate(ClearFocus)
 }
 
 /// Folha com overlay: imagem em tamanho fixo + canvas transparente da mesma

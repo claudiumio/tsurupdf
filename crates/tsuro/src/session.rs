@@ -3611,6 +3611,9 @@ pub enum Message {
     /// Lista do SO pronta; pré-seleciona a default (ou a primeira).
     PrintersLoaded(Vec<PrinterInfo>),
     ClosePrintDialog,
+    /// Esc capturado por um campo focado: fecha o modal de impressão e só ele,
+    /// sem a cascata (que apagaria o rascunho do post-it e a busca).
+    EscapeCaptured,
     PrintSelectPrinter(usize),
     PrintSetRangeMode(RangeMode),
     PrintSetFromInput(String),
@@ -5138,6 +5141,7 @@ impl Session {
                         Message::PrintersLoaded,
                     ),
                     self.schedule_work(),
+                    crate::view::clear_focus(),
                 ])
             }
             Message::PrintersLoaded(printers) => {
@@ -5150,6 +5154,16 @@ impl Session {
                             .or(if printers.is_empty() { None } else { Some(0) });
                         dialog.printers = printers;
                     }
+                }
+                Task::none()
+            }
+            Message::EscapeCaptured => {
+                // Esc veio de um campo focado (o iced capturou para desfocar).
+                // Só o cartão de impressão, que é modal, fecha com ele; sem
+                // cartão, nenhum rascunho, painel, paleta ou busca é tocado,
+                // e o campo apenas perde o foco (#CLA-70, #288).
+                if matches!(self, Session::Ready(tabs) if tabs.print_dialog.is_some()) {
+                    return self.update(Message::ClosePrintDialog);
                 }
                 Task::none()
             }
@@ -7582,13 +7596,17 @@ pub(crate) fn keyboard_message(
     let cmd = modifiers.logo() && !modifiers.control() && !modifiers.alt();
     #[cfg(not(target_os = "macos"))]
     let cmd = modifiers.control() && !modifiers.logo() && !modifiers.alt();
-    // Esc vale com campo focado: o `text_input` do iced captura a tecla só
-    // para desfocar, e o modal de impressão precisa do mesmo Esc que o abriu
-    // para fechar (#CLA-70). Sem modal o handler limpa a busca, como o pill
-    // "Limpar (Esc)" promete.
+    // Esc com campo focado: o `text_input`/`text_editor` do iced captura a
+    // tecla só para desfocar, então o modal de impressão precisa fechar no
+    // mesmo Esc que o abriu (#CLA-70). Aqui o Esc não pode rodar a cascata: com
+    // o editor do post-it focado, o primeiro Esc apagaria o rascunho digitado.
     if let Key::Named(Named::Escape) = key.as_ref() {
-        if !modifiers.control() && !modifiers.logo() && !modifiers.alt() {
-            return Some(Message::ClosePrintDialog);
+        if !modifiers.control()
+            && !modifiers.logo()
+            && !modifiers.alt()
+            && status != event::Status::Ignored
+        {
+            return Some(Message::EscapeCaptured);
         }
     }
     // Comandos de documento valem com o campo de busca focado (#CLA-69): o
@@ -14572,6 +14590,63 @@ mod tests {
         }
     }
 
+    /// Esc vindo de um campo focado (o iced captura a tecla para desfocar) não
+    /// roda a cascata: com o editor do post-it focado, o primeiro Esc apagava o
+    /// rascunho digitado (#288, revisão do head 3461dd6).
+    #[test]
+    fn escape_with_the_postit_focused_keeps_the_draft() {
+        let mut ready = tool_ready();
+        ready.note_draft = Some(dummy_draft_with("texto digitado"));
+        let mut session = Session::Ready(Tabs::single(ready));
+        let captured = keyboard_message(
+            Key::Named(Named::Escape),
+            keyboard::Modifiers::empty(),
+            event::Status::Captured,
+        )
+        .expect("Esc com campo focado precisa chegar ao handler");
+        assert!(matches!(captured, Message::EscapeCaptured));
+        apply(&mut session, captured);
+        let draft = active_ready(&session)
+            .note_draft
+            .as_ref()
+            .expect("o rascunho continua aberto");
+        assert_eq!(draft.content.text().trim_end(), "texto digitado");
+        // Esc com o editor fora de foco segue a cascata e fecha o rascunho.
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(active_ready(&session).note_draft.is_none());
+    }
+
+    /// O Esc capturado fecha só o cartão de impressão: a busca atrás dele e a
+    /// paleta ficam como estavam (#CLA-70, #288).
+    #[test]
+    fn escape_captured_closes_only_the_print_dialog() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        apply(&mut session, Message::SearchChanged("Folio".into()));
+        apply(&mut session, Message::OpenPrintDialog);
+        let esc = || {
+            keyboard_message(
+                Key::Named(Named::Escape),
+                keyboard::Modifiers::empty(),
+                event::Status::Captured,
+            )
+            .expect("Esc capturado mapeia")
+        };
+        apply(&mut session, esc());
+        let ready = active_ready(&session);
+        assert!(ready.print_dialog.is_none(), "o cartão fechou");
+        assert_eq!(ready.search.query(), "Folio", "a busca ficou");
+        // Sem cartão na frente, o Esc capturado não toca em nada.
+        apply(&mut session, esc());
+        assert_eq!(active_ready(&session).search.query(), "Folio");
+        apply(&mut session, Message::OpenPalette);
+        assert!(session.shown_palette().is_some(), "a paleta abriu");
+        apply(&mut session, esc());
+        assert!(
+            session.shown_palette().is_some(),
+            "a paleta não fecha no Esc de um campo"
+        );
+    }
+
     /// Um segundo Ctrl+P com o painel aberto não recria o diálogo: o que está
     /// sendo editado nele fica de pé (#CLA-70).
     #[test]
@@ -14616,12 +14691,21 @@ mod tests {
         // Edição de texto continua no campo: nada de copiar a seleção do PDF.
         assert!(typed("c").is_none());
         assert!(typed("z").is_none());
-        // Esc chega ao handler mesmo capturado: é o modal que fecha.
+        // Esc chega ao handler mesmo capturado, mas só fecha o modal: a
+        // cascata apagaria rascunho, paleta e busca.
         assert!(matches!(
             keyboard_message(
                 Key::Named(Named::Escape),
                 Modifiers::empty(),
                 Status::Captured
+            ),
+            Some(Message::EscapeCaptured)
+        ));
+        assert!(matches!(
+            keyboard_message(
+                Key::Named(Named::Escape),
+                Modifiers::empty(),
+                Status::Ignored
             ),
             Some(Message::ClosePrintDialog)
         ));
