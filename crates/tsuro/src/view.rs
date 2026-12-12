@@ -1388,31 +1388,169 @@ fn back_hint_pill<'a>(ready: &Ready, t: Tokens) -> Option<Element<'a, Message>> 
     )
 }
 
+/// Folga mínima entre o grupo de comandos e o fim da faixa quando a janela
+/// não sustenta o grupo no eixo central. O deslocamento acompanha a sobra do
+/// vão continuamente até zero — sem troca de regime, sem salto ao
+/// redimensionar; no eixo completo o fim fica sobreposto na mesma linha.
+const COMMAND_CENTER_GAP: f32 = 6.0;
+
+/// Largura do grupo de comandos no frame corrente, nas mesmas geometrias que
+/// o desenho usa (`pager_geometry_for`, `segmented::spec`, `fit::width_px`):
+/// é o número de que o vão inicial contínuo precisa para pôr o grupo no eixo
+/// e nunca encostar no fim, em qualquer largura. Sai do estado visível —
+/// blocos que o frame não desenha (pílula Voltar fora de salto, verbos sem
+/// seleção nem marcador) não entram; quando eles aparecem o grupo cresce em
+/// volta do próprio centro e o vão recua junto, sem salto de regime.
+fn command_group_budget(ready: &Ready, t: Tokens, metrics: kiri::Metrics) -> f32 {
+    let seg = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
+    let track = 2.0 * seg.track_padding;
+    let icon_item = seg.item;
+    let icon = seg.icon;
+    // Cada segmento-ícone do trilho Pill/Mark ocupa `item` (o miolo de
+    // `centered(item, icon)`), não o ícone mais padding: o alvo é o campo
+    // que o desenho dá a cada glifo.
+    // Pager: campo dimensionado por dígitos (ou pelo maior rótulo, até
+    // `PAGER_LABEL_CHARS`), "/N", rótulo da página visível e o par ‹ ›.
+    let geo = pager_geometry_for(ready.page_count().max(1), metrics);
+    let label_chars = ready.labels.longest_chars().min(PAGER_LABEL_CHARS);
+    let field = pager_field_width(ready.page_count().max(1), label_chars, metrics);
+    let mut pager = 2.0 * geo.pill_h_pad + field + geo.outer_gap + 2.0 * icon_item;
+    pager += crate::fit::width_px(
+        &format!("/{}", ready.page_count().max(1)),
+        kiri::text_style(kiri::TextKind::Body, false).size,
+    );
+    if let Some(label) = ready.page_label(ready.visible) {
+        pager += crate::fit::width_px(label, kiri::text_style(kiri::TextKind::Body, false).size);
+    }
+    // Zoom: três ícones e o percentual no pior caso exibível.
+    let zoom_pct = format!("{}%", ready.zoom_percent().abs());
+    let mut zoom = 3.0 * icon_item;
+    zoom += crate::fit::width_px(
+        &zoom_pct,
+        kiri::text_style(kiri::TextKind::Body, false).size,
+    ) + 12.0;
+    // A pílula Voltar entra no pior caso do idioma corrente quando o frame
+    // a desenha; o número sai do mesmo rótulo que `back_hint_pill` pinta.
+    let back_label = match t.lang {
+        Lang::Pt => "Voltar p. 9999",
+        Lang::En => "Back to p. 9999",
+    };
+    let body = kiri::text_style(kiri::TextKind::Body, false);
+    let back = 14.0 + 4.0 + crate::fit::width_px(back_label, body.size) * 1.06 + 20.0;
+    let mut group = pager + zoom;
+    let mut blocks = 2.0;
+    // A pílula Voltar só entra com salto ativo na largura que a desenha
+    // (`back_hint_visible` + `back_hint`): fora disso o frame não a pinta e
+    // o eixo não reserva um vão para ela.
+    if back_hint_visible(ready.viewport().width) && ready.back_hint.is_some() {
+        group += back;
+        blocks += 1.0;
+    }
+    if annot_row_visible(ready.viewport().width) {
+        // Ferramenta: dois segmentos-ícone mais o trilho.
+        group += 2.0 * icon_item;
+        blocks += 1.0;
+        // Anotar: seis amostras de 24 com o respiro da tira, mais os quatro
+        // verbos quando o desenho os exibe (seleção viva ou marcador
+        // ativo), com rótulo só na largura larga — o mesmo recorte de
+        // `annot_segment`.
+        let wide = ready.viewport().width >= 1280.0;
+        let show_verbs =
+            ready.selection_plain_text().is_some() || matches!(ready.tool, Tool::Mark { .. });
+        let mut verbs = 6.0 * annot_swatch_target() + 8.0; // herdado + 5 cores
+        if show_verbs {
+            for label in [
+                t.lang.pick("Destacar", "Highlight"),
+                t.lang.pick("Sublinhar", "Underline"),
+                t.lang.pick("Riscar", "Strikeout"),
+                t.lang.pick("Nota", "Note"),
+            ] {
+                let mut verb = icon + 4.0 + 8.0 + 8.0;
+                if wide {
+                    verb += crate::fit::width_px(
+                        label,
+                        kiri::text_style(kiri::TextKind::Body, false).size,
+                    ) * 1.06
+                        + 4.0;
+                }
+                verbs += verb;
+            }
+        }
+        group += verbs;
+        blocks += 1.0;
+    }
+    // O trilho do pager, do zoom, da ferramenta e do anotar: 2 de padding
+    // por lado em cada bloco de segmento, mais os respiros de 6 e os fios
+    // de 1 entre os blocos do grupo.
+    group + 2.0 * track * blocks + (2.0 * blocks - 1.0) * 6.0 + (2.0 * blocks - 2.0).max(0.0)
+}
+
+/// Deslocamento do eixo de um grupo centrado quando ele não cabe centrado na
+/// janela inteira. `natural` é a sobra que o centro exato deixaria de cada
+/// lado; `available` é a sobra do vão (sem o fim). O deslocamento útil é o
+/// menor dos dois, nunca negativo: em janela larga devolve a sobra natural
+/// (centro exato), ao apertar acompanha a sobra do vão e, quando ela acaba,
+/// volta a zero — sem degrau em nenhuma largura.
+fn centered_shift(natural: f32, available: f32) -> f32 {
+    let available = available.max(0.0);
+    natural.min(available).max(0.0)
+}
+
 fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
-    let left = row(command_row_left(ready, t))
-        .push(Space::with_width(Length::Fill))
-        .push(
-            row![
-                tip(
-                    t,
-                    bar_button(t, "print", false, Message::OpenPrintDialog),
-                    t.lang.pick("Imprimir (Cmd+P)", "Print (Cmd+P)"),
-                    Position::Bottom,
-                ),
-                tip(
-                    t,
-                    bar_button(t, "pages", ready.pages_open, Message::TogglePages),
-                    t.lang.pick("Páginas", "Pages"),
-                    Position::Bottom,
-                ),
-                shield_toggle(ready, t),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
+    let center = row(command_row_left(ready, t))
         .spacing(6)
         .align_y(Alignment::Center);
-    container(left)
+    // Fim da faixa: imprimir, páginas e o escudo de assinaturas.
+    let tail = row![
+        tip(
+            t,
+            bar_button(t, "print", false, Message::OpenPrintDialog),
+            t.lang.pick("Imprimir (Cmd+P)", "Print (Cmd+P)"),
+            Position::Bottom,
+        ),
+        tip(
+            t,
+            bar_button(t, "pages", ready.pages_open, Message::TogglePages),
+            t.lang.pick("Páginas", "Pages"),
+            Position::Bottom,
+        ),
+        shield_toggle(ready, t),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    // O grupo de comandos fica no eixo da janela quando cabe (CLA-72): à
+    // esquerda ele encostava na borda e deixava um vão morto entre ele e o
+    // documento, que é centrado. Um regime só, em `stack!`: o fim fica fixo
+    // no lado direito e o grupo entra com um vão inicial contínuo — o centro
+    // exato quando há folga, e o centro da sobra à esquerda do fim quando a
+    // janela aperta, até as duas sobras irem a zero. Sem corte binário, o
+    // redimensionar não salta em largura nenhuma.
+    let metrics = kiri::Metrics::current();
+    let viewport_w = ready.viewport().width;
+    let tail_w = 3.0 * metrics.button + 2.0 * 4.0;
+    let content_w = (viewport_w - 16.0).max(0.0);
+    let budget = command_group_budget(ready, t, metrics);
+    // O vão inicial que põe o grupo no eixo da janela quando ele cabe com a
+    // folga mínima para o fim: centro exato em janela larga, e o centro da
+    // sobra à esquerda do fim ao apertar — a sobra integral, até zero, sem
+    // degrau. Abaixo da largura que sustenta o eixo o deslocamento acompanha
+    // a sobra; o grupo nunca encosta no fim.
+    let spare = (content_w - budget - tail_w - COMMAND_CENTER_GAP).max(0.0);
+    let natural = ((content_w - budget) / 2.0).max(0.0);
+    let shift = centered_shift(natural, spare);
+    let body: Element<'_, Message> = stack![
+        container(row![Space::with_width(Length::Fixed(shift)), center])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+        container(tail)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center),
+    ]
+    .into();
+    container(body)
         .width(Length::Fill)
         .height(Length::Fixed(command_row_height()))
         .padding(Padding::from([0, 8]))
@@ -1553,6 +1691,41 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// Barra única Kiri (`Session::Ready`): abrir │ pílula do documento │ busca e
 /// painéis │ ⋯. O pager, o zoom e o marcar vivem na faixa de comandos
 /// (`command_row`), logo abaixo.
+/// Folga mínima da pílula da aba para os controles vizinhos quando ela está
+/// no eixo da janela. O nome é orçado por largura medida (`fit::fit`,
+/// `TAB_NAME_MAX` = 200 px, #287), então a pílula inteira fica em ~262 px
+/// (dot, nome, ×, paddings). Abaixo da largura que sustenta o eixo, o vão
+/// inicial é limitado continuamente pela folga real — sem corte binário.
+const TAB_CENTER_GAP: f32 = 6.0;
+
+/// Largura da pílula da aba no frame corrente: o nome medido (já cortado em
+/// `TAB_NAME_MAX` por `fit::fit`), o dot quando as marcas estão sujas, o ×
+/// medido e os paddings da pílula. É a largura que o desenho dá à pílula —
+/// nem o teto de 200 px para um nome curto, nem a soma sem o dot quando ele
+/// está na tela — para o vão inicial contínuo pôr o eixo exato quando cabe.
+fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
+    let body = kiri::text_style(kiri::TextKind::Body, false);
+    let name = ready
+        .source
+        .path()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut pill = crate::fit::width_px(
+        &crate::fit::fit(&name, kiri::TAB_NAME_MAX, body.size),
+        body.size,
+    );
+    // O dot (6 + respiro de 4) só quando o desenho o pinta.
+    if ready.marks_dirty() {
+        pill += 6.0 + 4.0;
+    }
+    // ×: glifo de 13 px mais o miolo do botão [4, 6].
+    pill += crate::fit::width_px("×", body.size) + 12.0;
+    // Paddings da pílula (9 + 1) e a moldura de 1 px dos dois lados.
+    pill += 9.0 + 1.0 + 2.0;
+    pill
+}
+
 fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
     // Com o Início por cima das abas, a barra é a da tela inicial.
     let doc = match session {
@@ -1686,23 +1859,75 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
             Position::Bottom,
         ));
 
-        // Três zonas (spec §5): início (Início, Abrir, título), centro (o vão
-        // que arrasta a janela), fim (busca, versão, ⋯). Página, zoom, marcar e
-        // os dois painéis desceram para a faixa de comandos (`command_row`).
-        let bar = row![
+        // Três zonas (spec §5): início (Início, Abrir), centro (o grupo de abas,
+        // centrado como a faixa de comandos), fim (busca, versão, ⋯). Página,
+        // zoom, marcar e os dois painéis desceram para a faixa de comandos
+        // (`command_row`).
+        let lead = row![
             home_button(t, Message::GoHome),
             open_button(t),
-            kiri::vsep(t),
-            doc_pill,
-            drag_band(),
-            search,
-            kiri::vsep(t),
-            right,
+            kiri::vsep(t)
         ]
         .spacing(6)
         .align_y(Alignment::Center);
+        let trail = row![search, kiri::vsep(t), right]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        // A pílula da aba é o grupo de abas com um documento só: fica no centro
+        // da janela em vez de encostada no botão Abrir (CLA-73). Um regime só:
+        // Início/Abrir e busca/⋯ fixos nas pontas, e a pílula entra com um vão
+        // inicial contínuo — o eixo exato quando há folga dos dois lados e, ao
+        // apertar, o centro do vão que sobra, até as sobras irem a zero sem
+        // encostar em nenhum dos dois. Sem corte binário, redimensionar não
+        // salta em largura nenhuma.
+        let metrics = kiri::Metrics::current();
+        let unified = metrics.unified_title();
+        let frame_left = 8.0 + metrics.traffic_lights();
+        let content_w = (ready.viewport().width - frame_left - 8.0).max(0.0);
+        let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
+        let search_w = 20.0 + 150.0 + 16.0 + 20.0;
+        let badge_w = match &session.settings().update {
+            UpdateState::Available(tag) => {
+                crate::fit::width_px(&format!("Nova versão {tag}"), 12.0) + 20.0
+            }
+            UpdateState::Installed(_) => {
+                crate::fit::width_px("Reiniciar para atualizar", 12.0) + 20.0
+            }
+            _ => 0.0,
+        } + if matches!(
+            &session.settings().update,
+            UpdateState::Available(_) | UpdateState::Installed(_)
+        ) {
+            4.0
+        } else {
+            0.0
+        };
+        let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
+        let budget = tab_pill_budget(ready, metrics);
+        // O vão entre o início e o fim é a sobra real do eixo: centro exato
+        // em janela larga, e o centro dessa sobra ao apertar — a sobra
+        // integral dos dois lados juntos, com a folga mínima, até zero, sem
+        // corte binário e sem salto ao redimensionar.
+        let natural = (content_w / 2.0 - budget / 2.0 - lead_w - 6.0).max(0.0);
+        let spare = (content_w - lead_w - budget - trail_w - 2.0 * TAB_CENTER_GAP).max(0.0);
+        let shift = centered_shift(natural, spare);
+        let bar: Element<'_, Message> = stack![
+            container(row![lead, drag_band(), trail])
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            container(row![
+                Space::with_width(Length::Fixed(lead_w + 6.0 + shift)),
+                doc_pill
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+        ]
+        .into();
+        let _ = unified;
 
-        return toolbar_frame(t, bar.into());
+        return toolbar_frame(t, bar);
     }
 
     // Tela inicial (vazia ou por cima das abas) não precisa de home;
@@ -5022,26 +5247,39 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
                 .style(kiri::tab_pill_style(t, active)),
         );
     }
-    container(strip)
-        .width(Length::Fill)
-        .height(Length::Fixed(tab_strip_height()))
-        .padding(Padding::from([kiri::TAB_STRIP_AIR, 8.0]))
-        .align_y(Alignment::Center)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(t.chrome)),
-            ..container::Style::default()
-        })
-        .into()
+    // Faixa de abas (issue #40): o grupo centra na janela como a pílula da
+    // barra e a faixa de comandos (CLA-73); com abas demais para a largura, as
+    // duas sobras vão a zero e a faixa volta a começar na borda.
+    container(
+        row![
+            Space::with_width(Length::Fill),
+            strip,
+            Space::with_width(Length::Fill)
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(tab_strip_height()))
+    .padding(Padding::from([kiri::TAB_STRIP_AIR, 8.0]))
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(t.chrome)),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// Nome na aba: elipse no meio como a pílula do documento (o fim — onde
-/// mora o `.pdf` e a versão — continua legível).
+/// mora o `.pdf` e a versão — continua legível), medida pela fonte e não por
+/// contagem de caracteres: o orçamento é o mesmo `TAB_NAME_MAX` da pílula, então
+/// uma aba de glifas largas não estica a faixa (CLA-73).
 fn short_name(path: &std::path::Path) -> String {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    middle_truncate(&name, 24)
+    let size = kiri::text_style(kiri::TextKind::Body, false).size;
+    crate::fit::fit(&name, kiri::TAB_NAME_MAX, size)
 }
 
 /// Painel de navegação (spec §5): cabeçalho de seção 11/14 w700 `label_3`,
@@ -5894,6 +6132,31 @@ pub fn focus_postit() -> Task<Message> {
     }
 
     operate(FocusEditor)
+}
+
+/// Tira o foco de todo campo da árvore. O cartão de impressão não tem campo
+/// em "Todas" (só em "De–Até"), então sem isto o texto digitado continua indo
+/// para a busca atrás do modal; `operation::focus` desfoca tudo que não é o
+/// alvo, e aqui o alvo não existe (#288).
+pub fn clear_focus() -> Task<Message> {
+    struct ClearFocus;
+
+    impl Operation<Message> for ClearFocus {
+        fn focusable(&mut self, state: &mut dyn Focusable, _id: Option<&WidgetId>) {
+            state.unfocus();
+        }
+
+        fn container(
+            &mut self,
+            _id: Option<&WidgetId>,
+            _bounds: Rectangle,
+            operate_on_children: &mut dyn FnMut(&mut dyn Operation<Message>),
+        ) {
+            operate_on_children(self);
+        }
+    }
+
+    operate(ClearFocus)
 }
 
 /// Folha com overlay: imagem em tamanho fixo + canvas transparente da mesma
@@ -6839,6 +7102,62 @@ mod tests {
         assert_eq!(MIN_WINDOW_WIDTH, 700.0);
     }
 
+    /// O deslocamento do eixo é contínuo: o centro exato quando cabe, o
+    /// centro da sobra ao apertar, nunca além dela e nunca negativo. Um
+    /// pixel a menos de janela move o grupo no máximo um pixel — é o salto
+    /// de 1359→1360 (faixa de comandos) e de 1023→1024 (pílula da aba) que
+    /// esta conta existe para eliminar.
+    #[test]
+    fn centered_shift_never_exceeds_the_available_gap() {
+        for natural in [-10.0, 0.0, 1.0, 58.5, 80.0, 400.0] {
+            for available in [-10.0, 0.0, 1.0, 58.0, 80.0, 400.0] {
+                let shift = super::centered_shift(natural, available);
+                assert!(shift >= 0.0, "{natural}/{available} -> {shift}");
+                assert!(
+                    shift <= available.max(0.0) + 0.01,
+                    "{natural}/{available} -> {shift}"
+                );
+            }
+        }
+        // Continuidade nos pontos que saltavam: 1 px de janela, no máximo
+        // 1 px de deslocamento do grupo. Os orçamentos são os do frame
+        // corrente na medição real (grupo sem verbos nem Voltar, pílula com
+        // o nome curto), e a sobra é integral nos dois regimes.
+        let command_at = |w: f32| {
+            let content = w - 16.0;
+            let budget = 544.0;
+            let tail = 92.0;
+            super::centered_shift(
+                ((content - budget) / 2.0).max(0.0),
+                (content - budget - tail - 6.0).max(0.0),
+            )
+        };
+        let step = (command_at(1360.0) - command_at(1359.0)).abs();
+        assert!(step <= 1.0, "1359->1360 move {step} px");
+        assert!(
+            (command_at(1360.0) - ((1360.0 - 16.0 - 544.0) / 2.0)).abs() < 0.01,
+            "em 1360 o grupo está no eixo exato"
+        );
+        let step = (command_at(1200.0) - command_at(1199.0)).abs();
+        assert!(step <= 1.0, "1199->1200 move {step} px");
+        let tab_at = |w: f32| {
+            let content = w - 16.0;
+            let lead = 81.0;
+            let trail = 253.0;
+            let budget = 118.0;
+            super::centered_shift(
+                (content / 2.0 - budget / 2.0 - lead - 6.0).max(0.0),
+                (content - lead - budget - trail - 12.0).max(0.0),
+            )
+        };
+        let step = (tab_at(1024.0) - tab_at(1023.0)).abs();
+        assert!(step <= 1.0, "1023->1024 move {step} px");
+        assert!(
+            (tab_at(1024.0) - ((1024.0 - 16.0) / 2.0 - 118.0 / 2.0 - 81.0 - 6.0)).abs() < 0.01,
+            "em 1024 a pílula está no eixo exato"
+        );
+    }
+
     /// A janela tem piso e a faixa de comandos escoa antes de cortar a ponta
     /// direita (imprimir, páginas, escudo). A largura é em pontos lógicos, a
     /// mesma nas três plataformas: quem muda com o sistema é a altura.
@@ -7435,12 +7754,39 @@ mod tests {
         assert_eq!(short_name(Path::new("/a/curto.pdf")), "curto.pdf");
         let long = "Contrato_de_Locacao_Comercial_v12_final_assinado.pdf";
         let label = short_name(Path::new(&format!("/docs/{long}")));
-        assert!(label.chars().count() <= 24);
         assert!(label.contains('…'), "elipse no meio, não no fim");
         assert!(label.ends_with(".pdf"), "terminação intacta: {label}");
         let tip = identity_tip(Path::new(&format!("/docs/sub/{long}")));
         assert!(tip.starts_with(long), "nome inteiro primeiro");
         assert!(tip.contains("/docs/sub/"), "caminho distingue homônimos");
+    }
+
+    /// O teto da aba é o mesmo `TAB_NAME_MAX` da pílula, medido pela fonte
+    /// (#287, CLA-73): contagem de caracteres deixava o nome de glifas largas
+    /// esticar a faixa com várias abas.
+    #[test]
+    fn tab_label_budget_is_measured_for_wide_glyphs() {
+        use super::short_name;
+        use crate::fit::width_px;
+        use std::path::Path;
+        let size = super::kiri::text_style(super::kiri::TextKind::Body, false).size;
+        // Nomes com escapes: o teste de glifas do chrome varre este arquivo e
+        // exigiria uma face embutida para CJK e emoji.
+        let cjk = "\u{6771}\u{4eac}\u{306e}\u{6587}\u{66f8}\u{306e}\u{66f8}\u{304d}\u{65b9}_2024_11_capitulo_final_revisado.pdf";
+        let emoji = "Relatorio_\u{1f600}_2024_versao_final_aprovada.pdf";
+        for name in ["Relatorio_de_Atividades_2024_final_v3.pdf", cjk, emoji] {
+            let label = short_name(Path::new(&format!("/docs/{name}")));
+            let width = width_px(&label, size);
+            assert!(
+                width <= super::kiri::TAB_NAME_MAX + 0.5,
+                "{label} mede {width} px"
+            );
+            // Nome que não cabe vira elipse no meio com a cauda intacta.
+            let full = crate::fit::width_px(name, size);
+            if full > super::kiri::TAB_NAME_MAX {
+                assert!(label.contains('…'), "{label} devia ter elipse");
+            }
+        }
     }
 
     #[test]
