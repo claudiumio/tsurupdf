@@ -1590,6 +1590,14 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// Barra única Kiri (`Session::Ready`): abrir │ pílula do documento │ busca e
 /// painéis │ ⋯. O pager, o zoom e o marcar vivem na faixa de comandos
 /// (`command_row`), logo abaixo.
+/// Janela em que a pílula da aba usa o centro da janela, e não o centro do vão
+/// entre Início/Abrir e a busca. O nome da aba é orçado por largura medida
+/// (`fit::fit`, `TAB_NAME_MAX` = 200 px, #287), então a pílula inteira fica em
+/// ~262 px (dot, nome, ×, paddings); o fim da barra (busca de 236 + fio + ⋯ +
+/// respiro) em ~300 px. Em 1024 sobram ~74 px de folga de cada lado; abaixo
+/// disso a pílula centraliza no vão, onde as sobras vão a zero primeiro.
+const TAB_CENTER_MIN_WIDTH: f32 = 1024.0;
+
 fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
     // Com o Início por cima das abas, a barra é a da tela inicial.
     let doc = match session {
@@ -1723,23 +1731,51 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
             Position::Bottom,
         ));
 
-        // Três zonas (spec §5): início (Início, Abrir, título), centro (o vão
-        // que arrasta a janela), fim (busca, versão, ⋯). Página, zoom, marcar e
-        // os dois painéis desceram para a faixa de comandos (`command_row`).
-        let bar = row![
+        // Três zonas (spec §5): início (Início, Abrir), centro (o grupo de abas,
+        // centrado como a faixa de comandos), fim (busca, versão, ⋯). Página,
+        // zoom, marcar e os dois painéis desceram para a faixa de comandos
+        // (`command_row`).
+        let lead = row![
             home_button(t, Message::GoHome),
             open_button(t),
-            kiri::vsep(t),
-            doc_pill,
-            drag_band(),
-            search,
-            kiri::vsep(t),
-            right,
+            kiri::vsep(t)
         ]
         .spacing(6)
         .align_y(Alignment::Center);
+        let trail = row![search, kiri::vsep(t), right]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        // A pílula da aba é o grupo de abas com um documento só: fica no centro
+        // da janela em vez de encostada no botão Abrir (CLA-73). Em janela
+        // estreita, centro do vão que sobra entre início e busca — as duas
+        // sobras vão a zero antes de encostar em qualquer um dos dois.
+        let bar: Element<'_, Message> = if ready.viewport().width >= TAB_CENTER_MIN_WIDTH {
+            stack![
+                container(row![lead, drag_band(), trail])
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_y(Alignment::Center),
+                container(doc_pill)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            ]
+            .into()
+        } else {
+            row![
+                lead,
+                Space::with_width(Length::Fill),
+                doc_pill,
+                Space::with_width(Length::Fill),
+                trail
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
-        return toolbar_frame(t, bar.into());
+        return toolbar_frame(t, bar);
     }
 
     // Tela inicial (vazia ou por cima das abas) não precisa de home;
@@ -5059,26 +5095,39 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
                 .style(kiri::tab_pill_style(t, active)),
         );
     }
-    container(strip)
-        .width(Length::Fill)
-        .height(Length::Fixed(tab_strip_height()))
-        .padding(Padding::from([kiri::TAB_STRIP_AIR, 8.0]))
-        .align_y(Alignment::Center)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(t.chrome)),
-            ..container::Style::default()
-        })
-        .into()
+    // Faixa de abas (issue #40): o grupo centra na janela como a pílula da
+    // barra e a faixa de comandos (CLA-73); com abas demais para a largura, as
+    // duas sobras vão a zero e a faixa volta a começar na borda.
+    container(
+        row![
+            Space::with_width(Length::Fill),
+            strip,
+            Space::with_width(Length::Fill)
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(tab_strip_height()))
+    .padding(Padding::from([kiri::TAB_STRIP_AIR, 8.0]))
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(t.chrome)),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// Nome na aba: elipse no meio como a pílula do documento (o fim — onde
-/// mora o `.pdf` e a versão — continua legível).
+/// mora o `.pdf` e a versão — continua legível), medida pela fonte e não por
+/// contagem de caracteres: o orçamento é o mesmo `TAB_NAME_MAX` da pílula, então
+/// uma aba de glifas largas não estica a faixa (CLA-73).
 fn short_name(path: &std::path::Path) -> String {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    middle_truncate(&name, 24)
+    let size = kiri::text_style(kiri::TextKind::Body, false).size;
+    crate::fit::fit(&name, kiri::TAB_NAME_MAX, size)
 }
 
 /// Painel de navegação (spec §5): cabeçalho de seção 11/14 w700 `label_3`,
@@ -7472,12 +7521,39 @@ mod tests {
         assert_eq!(short_name(Path::new("/a/curto.pdf")), "curto.pdf");
         let long = "Contrato_de_Locacao_Comercial_v12_final_assinado.pdf";
         let label = short_name(Path::new(&format!("/docs/{long}")));
-        assert!(label.chars().count() <= 24);
         assert!(label.contains('…'), "elipse no meio, não no fim");
         assert!(label.ends_with(".pdf"), "terminação intacta: {label}");
         let tip = identity_tip(Path::new(&format!("/docs/sub/{long}")));
         assert!(tip.starts_with(long), "nome inteiro primeiro");
         assert!(tip.contains("/docs/sub/"), "caminho distingue homônimos");
+    }
+
+    /// O teto da aba é o mesmo `TAB_NAME_MAX` da pílula, medido pela fonte
+    /// (#287, CLA-73): contagem de caracteres deixava o nome de glifas largas
+    /// esticar a faixa com várias abas.
+    #[test]
+    fn tab_label_budget_is_measured_for_wide_glyphs() {
+        use super::short_name;
+        use crate::fit::width_px;
+        use std::path::Path;
+        let size = super::kiri::text_style(super::kiri::TextKind::Body, false).size;
+        // Nomes com escapes: o teste de glifas do chrome varre este arquivo e
+        // exigiria uma face embutida para CJK e emoji.
+        let cjk = "\u{6771}\u{4eac}\u{306e}\u{6587}\u{66f8}\u{306e}\u{66f8}\u{304d}\u{65b9}_2024_11_capitulo_final_revisado.pdf";
+        let emoji = "Relatorio_\u{1f600}_2024_versao_final_aprovada.pdf";
+        for name in ["Relatorio_de_Atividades_2024_final_v3.pdf", cjk, emoji] {
+            let label = short_name(Path::new(&format!("/docs/{name}")));
+            let width = width_px(&label, size);
+            assert!(
+                width <= super::kiri::TAB_NAME_MAX + 0.5,
+                "{label} mede {width} px"
+            );
+            // Nome que não cabe vira elipse no meio com a cauda intacta.
+            let full = crate::fit::width_px(name, size);
+            if full > super::kiri::TAB_NAME_MAX {
+                assert!(label.contains('…'), "{label} devia ter elipse");
+            }
+        }
     }
 
     #[test]
