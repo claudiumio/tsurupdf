@@ -188,7 +188,7 @@ pub fn chrome_height(session: &Session) -> f32 {
         Session::Ready(tabs) => (tabs.home().is_none(), tabs.strip_visible()),
         _ => (false, false),
     };
-    panel_top(reader, strip) + chrome_rows(reader, strip).below + 4.0
+    panel_top(reader, strip) + chrome_rows(reader, strip).below + ROOT_PAD
 }
 
 /// Altura da faixa de abas (issue #40), reservada só com 2+ documentos.
@@ -284,9 +284,9 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         col.spacing(0)
             .padding(Padding {
                 top: frame_top(),
-                right: 4.0,
-                bottom: 4.0,
-                left: 4.0,
+                right: ROOT_PAD,
+                bottom: ROOT_PAD,
+                left: ROOT_PAD,
             })
             .width(Length::Fill)
             .height(Length::Fill),
@@ -595,25 +595,43 @@ fn drag_band() -> Element<'static, Message> {
     .into()
 }
 
+/// Respiro da moldura da janela em volta do chrome: o `padding` da raiz em
+/// `chrome()` e a mesma parcela em `chrome_height()`. O eixo de um grupo
+/// central é o da **janela**, então a conta do vão desconta este respiro junto
+/// com as margens da faixa.
+const ROOT_PAD: f32 = 4.0;
+
+/// Margens horizontais da faixa da barra, a partir da moldura da raiz: a
+/// esquerda reserva a faixa dos semáforos nativos no macOS (`traffic_lights`)
+/// mais o respiro de 8; as outras plataformas têm barra de título própria e
+/// ficam só com o respiro. É a mesma conta no desenho (`toolbar_frame`) e no
+/// eixo do grupo central (`topbar`): reservar 76 de um lado e 8 do outro põe o
+/// eixo do conteúdo 34 px à direita do eixo da janela, então a pílula da aba
+/// tem de ser medida contra o eixo da janela, não o do conteúdo.
+fn bar_pad(metrics: kiri::Metrics) -> (f32, f32) {
+    (8.0 + metrics.traffic_lights(), 8.0)
+}
+
 /// Moldura da toolbar Kiri: `bar_height()`, fundo `chrome`, respiro horizontal 8px.
 fn toolbar_frame(t: Tokens, content: Element<'_, Message>) -> Element<'_, Message> {
     // Barra unificada (spec §5): o conteúdo corre sob os semáforos nativos, então
     // a faixa deles fica reservada à esquerda. Nas outras plataformas é 0.
     let metrics = kiri::Metrics::current();
     let unified = metrics.unified_title();
+    let (left, right) = bar_pad(metrics);
     let frame: Element<'_, Message> = container(content)
         .width(Length::Fill)
         .height(Length::Fixed(bar_height()))
         .align_y(Alignment::Center)
         .padding(Padding {
             top: if unified { metrics.bar_air_top() } else { 0.0 },
-            right: 8.0,
+            right,
             bottom: if unified {
                 metrics.bar_air_bottom()
             } else {
                 0.0
             },
-            left: 8.0 + metrics.traffic_lights(),
+            left,
         })
         .style(move |_| container::Style {
             background: Some(Background::Color(t.chrome)),
@@ -1394,6 +1412,14 @@ fn back_hint_pill<'a>(ready: &Ready, t: Tokens) -> Option<Element<'a, Message>> 
 /// redimensionar; no eixo completo o fim fica sobreposto na mesma linha.
 const COMMAND_CENTER_GAP: f32 = 6.0;
 
+/// Respiro horizontal da faixa de comandos, dos dois lados: o `Padding` do
+/// desenho e a margem que o eixo do grupo desconta.
+const COMMAND_ROW_PAD: f32 = 8.0;
+
+/// Respiro entre os blocos do grupo de comandos: o `spacing` do `row` do
+/// desenho, de cada lado do fio de 1 px que separa dois blocos.
+const COMMAND_GROUP_GAP: f32 = 6.0;
+
 /// Largura do grupo de comandos no frame corrente, nas mesmas geometrias que
 /// o desenho usa (`pager_geometry_for`, `segmented::spec`, `fit::width_px`):
 /// é o número de que o vão inicial contínuo precisa para pôr o grupo no eixo
@@ -1479,26 +1505,41 @@ fn command_group_budget(ready: &Ready, t: Tokens, metrics: kiri::Metrics) -> f32
         group += verbs;
         blocks += 1.0;
     }
-    // O trilho do pager, do zoom, da ferramenta e do anotar: 2 de padding
-    // por lado em cada bloco de segmento, mais os respiros de 6 e os fios
-    // de 1 entre os blocos do grupo.
-    group + 2.0 * track * blocks + (2.0 * blocks - 1.0) * 6.0 + (2.0 * blocks - 2.0).max(0.0)
+    // O trilho do pager, do zoom, da ferramenta e do anotar: o padding
+    // horizontal de cada bloco de segmento (`track` já é os dois lados) e,
+    // entre dois blocos, o fio de 1 do `vsep` com o respiro de uma linha nas
+    // duas pontas — a mesma geometria que o `row` do desenho monta.
+    let seams = blocks - 1.0;
+    group + track * blocks + seams * (1.0 + 2.0 * COMMAND_GROUP_GAP)
 }
 
-/// Deslocamento do eixo de um grupo centrado quando ele não cabe centrado na
-/// janela inteira. `natural` é a sobra que o centro exato deixaria de cada
-/// lado; `available` é a sobra do vão (sem o fim). O deslocamento útil é o
-/// menor dos dois, nunca negativo: em janela larga devolve a sobra natural
-/// (centro exato), ao apertar acompanha a sobra do vão e, quando ela acaba,
-/// volta a zero — sem degrau em nenhuma largura.
-fn centered_shift(natural: f32, available: f32) -> f32 {
-    let available = available.max(0.0);
-    natural.min(available).max(0.0)
+/// Vão inicial de um grupo central na faixa, em px a partir do começo do
+/// conteúdo: com folga, o centro do grupo cai no eixo da **janela** — não no
+/// eixo do conteúdo, que no macOS fica 34 px à direita dele porque a margem
+/// esquerda reserva os semáforos nativos (68) e a direita só 8. Ao apertar, o
+/// vão recua junto, num regime só e sem degrau, até a folga mínima do vizinho
+/// da frente; ali para, sem encostar nele nem sair pela margem.
+///
+/// `window` é a largura da janela; `frame`, as margens (esquerda, direita) da
+/// faixa; `before`, o que vem antes do grupo mais o vão até ele; `group`, a
+/// largura do grupo; `after`, o vizinho da frente sem o vão; `gap`, a folga
+/// mínima dos dois lados.
+fn centered_lead(
+    window: f32,
+    frame: (f32, f32),
+    before: f32,
+    group: f32,
+    after: f32,
+    gap: f32,
+) -> f32 {
+    let natural = window / 2.0 - frame.0 - before - group / 2.0;
+    let spare = (window - frame.0 - frame.1) - before - after - group - gap;
+    natural.min(spare.max(0.0)).max(0.0)
 }
 
 fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let center = row(command_row_left(ready, t))
-        .spacing(6)
+        .spacing(COMMAND_GROUP_GAP)
         .align_y(Alignment::Center);
     // Fim da faixa: imprimir, páginas e o escudo de assinaturas.
     let tail = row![
@@ -1518,26 +1559,24 @@ fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     ]
     .spacing(4)
     .align_y(Alignment::Center);
-    // O grupo de comandos fica no eixo da janela quando cabe (CLA-72): à
-    // esquerda ele encostava na borda e deixava um vão morto entre ele e o
-    // documento, que é centrado. Um regime só, em `stack!`: o fim fica fixo
-    // no lado direito e o grupo entra com um vão inicial contínuo — o centro
-    // exato quando há folga, e o centro da sobra à esquerda do fim quando a
-    // janela aperta, até as duas sobras irem a zero. Sem corte binário, o
-    // redimensionar não salta em largura nenhuma.
+    // O grupo de comandos fica no eixo da janela quando cabe (CLA-72, CLA-75):
+    // à esquerda ele encostava na borda e deixava um vão morto entre ele e o
+    // documento, que é centrado. Um regime só, em `stack!`: o fim fica fixo no
+    // lado direito e o grupo entra com o vão de `centered_lead` — o centro
+    // exato quando há folga e o centro da sobra quando a janela aperta, sem
+    // corte binário, então o redimensionar não salta em largura nenhuma.
     let metrics = kiri::Metrics::current();
     let viewport_w = ready.viewport().width;
     let tail_w = 3.0 * metrics.button + 2.0 * 4.0;
-    let content_w = (viewport_w - 16.0).max(0.0);
     let budget = command_group_budget(ready, t, metrics);
-    // O vão inicial que põe o grupo no eixo da janela quando ele cabe com a
-    // folga mínima para o fim: centro exato em janela larga, e o centro da
-    // sobra à esquerda do fim ao apertar — a sobra integral, até zero, sem
-    // degrau. Abaixo da largura que sustenta o eixo o deslocamento acompanha
-    // a sobra; o grupo nunca encosta no fim.
-    let spare = (content_w - budget - tail_w - COMMAND_CENTER_GAP).max(0.0);
-    let natural = ((content_w - budget) / 2.0).max(0.0);
-    let shift = centered_shift(natural, spare);
+    let shift = centered_lead(
+        viewport_w,
+        (ROOT_PAD + COMMAND_ROW_PAD, ROOT_PAD + COMMAND_ROW_PAD),
+        0.0,
+        budget,
+        tail_w,
+        COMMAND_CENTER_GAP,
+    );
     let body: Element<'_, Message> = stack![
         container(row![Space::with_width(Length::Fixed(shift)), center])
             .width(Length::Fill)
@@ -1553,7 +1592,7 @@ fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     container(body)
         .width(Length::Fill)
         .height(Length::Fixed(command_row_height()))
-        .padding(Padding::from([0, 8]))
+        .padding(Padding::from([0.0, COMMAND_ROW_PAD]))
         .align_y(Alignment::Center)
         .style(move |_| container::Style {
             background: Some(Background::Color(t.chrome)),
@@ -1698,11 +1737,19 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// inicial é limitado continuamente pela folga real — sem corte binário.
 const TAB_CENTER_GAP: f32 = 6.0;
 
+/// Respiro entre os itens da linha da pílula da aba (dot, nome, ×).
+const DOC_ROW_GAP: f32 = 4.0;
+
+/// O dot das marcas sujas na pílula: o lado que a linha desenha e que o
+/// orçamento cobra.
+const TAB_DOT: f32 = 6.0;
+
 /// Largura da pílula da aba no frame corrente: o nome medido (já cortado em
 /// `TAB_NAME_MAX` por `fit::fit`), o dot quando as marcas estão sujas, o ×
-/// medido e os paddings da pílula. É a largura que o desenho dá à pílula —
-/// nem o teto de 200 px para um nome curto, nem a soma sem o dot quando ele
-/// está na tela — para o vão inicial contínuo pôr o eixo exato quando cabe.
+/// medido, os respiros entre os itens e os paddings da pílula. É a largura que
+/// o desenho dá à pílula — nem o teto de 200 px para um nome curto, nem a soma
+/// sem o dot quando ele está na tela — para o vão inicial pôr o eixo exato
+/// quando cabe.
 fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
     let body = kiri::text_style(kiri::TextKind::Body, false);
     let name = ready
@@ -1715,12 +1762,18 @@ fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
         &crate::fit::fit(&name, kiri::TAB_NAME_MAX, body.size),
         body.size,
     );
-    // O dot (6 + respiro de 4) só quando o desenho o pinta.
-    if ready.marks_dirty() {
-        pill += 6.0 + 4.0;
-    }
+    // O dot, quando o desenho o pinta.
+    let items = if ready.marks_dirty() {
+        pill += TAB_DOT;
+        3.0
+    } else {
+        2.0
+    };
     // ×: glifo de 13 px mais o miolo do botão [4, 6].
     pill += crate::fit::width_px("×", body.size) + 12.0;
+    // O respiro entre os itens da linha (`DOC_ROW_GAP`), um vão a menos que o
+    // número de itens.
+    pill += DOC_ROW_GAP * (items - 1.0);
     // Paddings da pílula (9 + 1) e a moldura de 1 px dos dois lados.
     pill += 9.0 + 1.0 + 2.0;
     pill
@@ -1747,12 +1800,12 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut doc_row = row![].spacing(4).align_y(Alignment::Center);
+        let mut doc_row = row![].spacing(DOC_ROW_GAP).align_y(Alignment::Center);
         if ready.marks_dirty() {
             doc_row = doc_row.push(
-                container(Space::with_width(Length::Fixed(6.0)))
-                    .width(Length::Fixed(6.0))
-                    .height(Length::Fixed(6.0))
+                container(Space::with_width(Length::Fixed(TAB_DOT)))
+                    .width(Length::Fixed(TAB_DOT))
+                    .height(Length::Fixed(TAB_DOT))
                     .style(kiri::bar_dot_style(t)),
             );
         }
@@ -1882,8 +1935,8 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // salta em largura nenhuma.
         let metrics = kiri::Metrics::current();
         let unified = metrics.unified_title();
-        let frame_left = 8.0 + metrics.traffic_lights();
-        let content_w = (ready.viewport().width - frame_left - 8.0).max(0.0);
+        let (bar_left, bar_right) = bar_pad(metrics);
+        let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
         let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
         let search_w = 20.0 + 150.0 + 16.0 + 20.0;
         let badge_w = match &session.settings().update {
@@ -1904,20 +1957,27 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         };
         let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
         let budget = tab_pill_budget(ready, metrics);
-        // O vão entre o início e o fim é a sobra real do eixo: centro exato
-        // em janela larga, e o centro dessa sobra ao apertar — a sobra
+        // O vão entre o início e o fim é a sobra real do eixo da janela: centro
+        // exato em janela larga, e o centro dessa sobra ao apertar — a sobra
         // integral dos dois lados juntos, com a folga mínima, até zero, sem
-        // corte binário e sem salto ao redimensionar.
-        let natural = (content_w / 2.0 - budget / 2.0 - lead_w - 6.0).max(0.0);
-        let spare = (content_w - lead_w - budget - trail_w - 2.0 * TAB_CENTER_GAP).max(0.0);
-        let shift = centered_shift(natural, spare);
+        // corte binário e sem salto ao redimensionar. O eixo sai do
+        // `centered_lead` contra a janela, não contra o conteúdo: a margem
+        // esquerda reserva os semáforos nativos no macOS.
+        let shift = centered_lead(
+            ready.viewport().width,
+            frame,
+            lead_w + TAB_CENTER_GAP,
+            budget,
+            trail_w,
+            TAB_CENTER_GAP,
+        );
         let bar: Element<'_, Message> = stack![
             container(row![lead, drag_band(), trail])
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_y(Alignment::Center),
             container(row![
-                Space::with_width(Length::Fixed(lead_w + 6.0 + shift)),
+                Space::with_width(Length::Fixed(lead_w + TAB_CENTER_GAP + shift)),
                 doc_pill
             ])
             .width(Length::Fill)
@@ -7102,59 +7162,221 @@ mod tests {
         assert_eq!(MIN_WINDOW_WIDTH, 700.0);
     }
 
-    /// O deslocamento do eixo é contínuo: o centro exato quando cabe, o
-    /// centro da sobra ao apertar, nunca além dela e nunca negativo. Um
-    /// pixel a menos de janela move o grupo no máximo um pixel — é o salto
-    /// de 1359→1360 (faixa de comandos) e de 1023→1024 (pílula da aba) que
-    /// esta conta existe para eliminar.
+    /// O eixo do chrome é o da **janela**, nas três plataformas: com folga, o
+    /// centro do grupo cai no meio da janela — no macOS também, embora a margem
+    /// esquerda reserve os 68 px dos semáforos nativos e a direita 8, o que põe
+    /// o eixo do conteúdo 34 px à direita do eixo da janela. Ao apertar, o vão
+    /// recua sem degrau (1 px de janela move o grupo no máximo 1 px), o grupo
+    /// nunca passa do eixo para a direita e nunca sai pela margem esquerda.
+    ///
+    /// As larguras do grupo são as medidas no render macOS de 1024 (pílula 118,
+    /// faixa de comandos 477): com o orçamento igual ao desenho, o centro tem de
+    /// cair no eixo — era 550,5 a pílula e 503 a faixa antes desta conta.
+    ///
+    /// O vão vem do orçamento do desenho, `tab_pill_budget` e
+    /// `command_group_budget`, lendo um documento de verdade: reservar demais
+    /// (o trilho contado duas vezes) ou de menos move *este* centro para fora
+    /// por metade do erro.
     #[test]
-    fn centered_shift_never_exceeds_the_available_gap() {
-        for natural in [-10.0, 0.0, 1.0, 58.5, 80.0, 400.0] {
-            for available in [-10.0, 0.0, 1.0, 58.0, 80.0, 400.0] {
-                let shift = super::centered_shift(natural, available);
-                assert!(shift >= 0.0, "{natural}/{available} -> {shift}");
-                assert!(
-                    shift <= available.max(0.0) + 0.01,
-                    "{natural}/{available} -> {shift}"
-                );
+    fn centered_lead_puts_the_group_on_the_window_axis() {
+        use crate::kiri::{Metrics, Platform};
+        let mac = Metrics::for_platform(Platform::MacOs);
+        let win = Metrics::for_platform(Platform::Windows);
+        let linux = Metrics::for_platform(Platform::Linux);
+        // As larguras que o render mediu: a pílula é a mesma nas três
+        // plataformas (só texto), a faixa de comandos é a do macOS.
+        const DRAWN_PILL: f32 = 118.0;
+        const DRAWN_COMMAND: f32 = 477.0;
+        // A folga da asserção é a do orçamento contra o pixel: a tabela de
+        // avanços estima o texto que o iced compõe, ~1 px por lado. Um erro de
+        // reserva de 3 px ou mais move o centro 1,5 e cai fora.
+        const AXIS_SLACK: f32 = 1.5;
+        // A margem da barra é a do desenho, mais a moldura da raiz: no macOS a
+        // faixa dos semáforos entra, nas outras plataformas não.
+        assert_eq!(super::bar_pad(mac), (76.0, 8.0));
+        assert_eq!(super::bar_pad(win), (8.0, 8.0));
+        assert_eq!(super::bar_pad(linux), (8.0, 8.0));
+        assert_eq!(super::ROOT_PAD, 4.0);
+
+        // (centro do grupo, borda esquerda, folga com o vizinho da frente, vão)
+        // no referencial da janela, para um grupo que começa em `before` depois
+        // da margem da faixa.
+        let place =
+            |metrics: Metrics, window: f32, before: f32, group: f32, after: f32, gap: f32| {
+                let (left, right) = super::bar_pad(metrics);
+                let frame = (super::ROOT_PAD + left, super::ROOT_PAD + right);
+                let shift = super::centered_lead(window, frame, before, group, after, gap);
+                let left_edge = frame.0 + before + shift;
+                let room = window - frame.1 - after - (left_edge + group);
+                (left_edge + group / 2.0, left_edge, room, shift)
+            };
+        let tab = |m: Metrics, window: f32, group: f32| {
+            let lead = 2.0 * m.button + 1.0 + 2.0 * 6.0;
+            place(
+                m,
+                window,
+                lead + super::TAB_CENTER_GAP,
+                group,
+                247.0,
+                super::TAB_CENTER_GAP,
+            )
+        };
+        let command = |m: Metrics, window: f32, group: f32| {
+            place(
+                m,
+                window,
+                0.0,
+                group,
+                3.0 * m.button + 8.0,
+                super::COMMAND_CENTER_GAP,
+            )
+        };
+
+        // 1024 é a largura em que o Claudio viu o defeito: os dois grupos no
+        // eixo, sem a sobra dos semáforos empurrando a pílula para a direita.
+        for metrics in [mac, win, linux] {
+            for window in [880.0, 1024.0, 1200.0, 1600.0] {
+                for (name, (center, left_edge, room, _)) in [
+                    ("aba", tab(metrics, window, DRAWN_PILL)),
+                    ("comandos", command(metrics, window, DRAWN_COMMAND)),
+                ] {
+                    assert!(
+                        (center - window / 2.0).abs() < 0.01,
+                        "{name} {:?} em {window}: centro {center}",
+                        metrics.platform
+                    );
+                    assert!(room > 0.0, "{name} em {window} encosta no vizinho");
+                    assert!(left_edge > super::ROOT_PAD, "{name} na margem em {window}");
+                }
             }
         }
-        // Continuidade nos pontos que saltavam: 1 px de janela, no máximo
-        // 1 px de deslocamento do grupo. Os orçamentos são os do frame
-        // corrente na medição real (grupo sem verbos nem Voltar, pílula com
-        // o nome curto), e a sobra é integral nos dois regimes.
-        let command_at = |w: f32| {
-            let content = w - 16.0;
-            let budget = 544.0;
-            let tail = 92.0;
-            super::centered_shift(
-                ((content - budget) / 2.0).max(0.0),
-                (content - budget - tail - 6.0).max(0.0),
-            )
+        assert!((tab(mac, 1024.0, DRAWN_PILL).0 - 512.0).abs() < 0.01);
+        assert!((command(mac, 1024.0, DRAWN_COMMAND).0 - 512.0).abs() < 0.01);
+        assert!((tab(linux, 1024.0, DRAWN_PILL).0 - 512.0).abs() < 0.01);
+
+        // Contínuo e nunca para a direita do eixo: um pixel de janela move o
+        // grupo no máximo um pixel, do piso da janela até a largura larga, sem
+        // troca de regime em largura nenhuma.
+        for metrics in [mac, win, linux] {
+            for row in 0..2 {
+                let at = |window: f32| {
+                    let (center, left_edge, _, shift) = if row == 0 {
+                        tab(metrics, window, DRAWN_PILL)
+                    } else {
+                        command(metrics, window, DRAWN_COMMAND)
+                    };
+                    assert!(shift >= 0.0);
+                    assert!(
+                        center <= window / 2.0 + 0.01,
+                        "{:?} {window}",
+                        metrics.platform
+                    );
+                    assert!(left_edge >= super::ROOT_PAD);
+                    shift
+                };
+                let mut previous = at(MIN_WINDOW_WIDTH - 1.0);
+                for step in 0..900 {
+                    let window = MIN_WINDOW_WIDTH + step as f32;
+                    let shift = at(window);
+                    assert!(
+                        (shift - previous).abs() <= 1.0,
+                        "{:?} fileira {row}: {window} move {} px",
+                        metrics.platform,
+                        (shift - previous).abs()
+                    );
+                    previous = shift;
+                }
+            }
+        }
+        // Sem folga nenhuma o vão é zero e o grupo encosta na margem.
+        assert_eq!(tab(mac, 300.0, DRAWN_PILL).3, 0.0);
+        assert_eq!(command(mac, 300.0, DRAWN_COMMAND).3, 0.0);
+
+        // O vão que o desenho usa vem do documento de verdade: os orçamentos
+        // leem o guia-folio a 1024, os mesmos que `topbar` e `command_row`
+        // chamam no frame. Com eles, a largura que o render mediu tem de cair
+        // no eixo — reservar o trilho duas vezes empurra o centro 12 px.
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/guia-folio.pdf");
+        let viewport = crate::page::Viewport {
+            width: 1024.0,
+            height: 768.0,
         };
-        let step = (command_at(1360.0) - command_at(1359.0)).abs();
-        assert!(step <= 1.0, "1359->1360 move {step} px");
+        let Some(ready) = crate::session::bench::layout_ready(&fixture, viewport) else {
+            return;
+        };
+        let pill_budget = super::tab_pill_budget(&ready, mac);
+        let command_budget = super::command_group_budget(&ready, settings_tokens(), mac);
+        for window in [1024.0, 1600.0] {
+            let (_, pill_left, pill_room, _) = tab(mac, window, pill_budget);
+            let (_, command_left, command_room, _) = command(mac, window, command_budget);
+            for (name, left, room, drawn) in [
+                ("aba", pill_left, pill_room, DRAWN_PILL),
+                ("comandos", command_left, command_room, DRAWN_COMMAND),
+            ] {
+                let center = left + drawn / 2.0;
+                assert!(
+                    (center - window / 2.0).abs() < AXIS_SLACK,
+                    "{name} em {window}: o desenho cai em {center}, fora da folga de {AXIS_SLACK}"
+                );
+                assert!(room > 0.0, "{name} em {window} encosta no vizinho");
+            }
+        }
+    }
+
+    /// A pílula cobra o que a linha desenha: com marcas sujas a linha ganha o
+    /// dot e mais um vão entre os itens, então o grupo cresce 10 e o vão inicial
+    /// recua 5 — o centro desenhado não sai do eixo. Se o orçamento esquecer o
+    /// `DOC_ROW_GAP`, ele recua 3 e a pílula cai 2 px à direita do eixo.
+    #[test]
+    fn the_pill_budget_charges_the_dot_and_the_gap_it_draws() {
+        use crate::kiri::{Metrics, Platform};
+        let mac = Metrics::for_platform(Platform::MacOs);
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/guia-folio.pdf");
+        let viewport = crate::page::Viewport {
+            width: 1024.0,
+            height: 768.0,
+        };
+        let Some(clean) = crate::session::bench::layout_ready(&fixture, viewport) else {
+            return;
+        };
+        let mut dirty = clean.clone();
+        dirty.annotations.push(crate::session::Annotation {
+            id: 1,
+            page: crate::page::PageNo::first(),
+            range: crate::session::TextRange { start: 0, end: 4 },
+            quads: vec![crate::page::Quad::from_rect(10.0, 20.0, 110.0, 32.5)],
+            kind: crate::session::AnnotKind::Highlight,
+            color: crate::session::AnnotColor::Yellow,
+            text: String::new(),
+            marker: None,
+        });
+        assert!(dirty.marks_dirty(), "a marcação deixa a pílula suja");
+
+        // Onde o centro da pílula desenhada cai com o vão que o orçamento pede.
+        // `DRAWN_PILL` é a largura medida no render macOS de 1024.
+        const DRAWN_PILL: f32 = 118.0;
+        let center = |group: f32, drawn: f32| {
+            let (left, right) = super::bar_pad(mac);
+            let frame = (super::ROOT_PAD + left, super::ROOT_PAD + right);
+            let before = 2.0 * mac.button + 1.0 + 2.0 * 6.0 + super::TAB_CENTER_GAP;
+            let shift =
+                super::centered_lead(1024.0, frame, before, group, 247.0, super::TAB_CENTER_GAP);
+            frame.0 + before + shift + drawn / 2.0
+        };
+        let clean_center = center(super::tab_pill_budget(&clean, mac), DRAWN_PILL);
+        // Com o dot, a linha desenha o dot e um vão a mais entre os itens.
+        let grown = DRAWN_PILL + super::TAB_DOT + super::DOC_ROW_GAP;
+        let dirty_center = center(super::tab_pill_budget(&dirty, mac), grown);
         assert!(
-            (command_at(1360.0) - ((1360.0 - 16.0 - 544.0) / 2.0)).abs() < 0.01,
-            "em 1360 o grupo está no eixo exato"
+            (dirty_center - clean_center).abs() < 0.01,
+            "o dot e o vão moveram a pílula {:.2} px fora do eixo",
+            dirty_center - clean_center
         );
-        let step = (command_at(1200.0) - command_at(1199.0)).abs();
-        assert!(step <= 1.0, "1199->1200 move {step} px");
-        let tab_at = |w: f32| {
-            let content = w - 16.0;
-            let lead = 81.0;
-            let trail = 253.0;
-            let budget = 118.0;
-            super::centered_shift(
-                (content / 2.0 - budget / 2.0 - lead - 6.0).max(0.0),
-                (content - lead - budget - trail - 12.0).max(0.0),
-            )
-        };
-        let step = (tab_at(1024.0) - tab_at(1023.0)).abs();
-        assert!(step <= 1.0, "1023->1024 move {step} px");
         assert!(
-            (tab_at(1024.0) - ((1024.0 - 16.0) / 2.0 - 118.0 / 2.0 - 81.0 - 6.0)).abs() < 0.01,
-            "em 1024 a pílula está no eixo exato"
+            (clean_center - 512.0).abs() < 1.5,
+            "a pílula desenhada cai em {clean_center}"
         );
     }
 

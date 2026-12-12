@@ -10526,7 +10526,18 @@ pub(crate) mod bench {
 
     use crate::page::{PageEngine, PageNo, Scale};
 
-    use super::{Document, OpenSource, Tabs};
+    use super::{Document, OpenSource, Ready, Tabs};
+
+    /// `Ready` do fixture com a viewport de uma janela: os orçamentos do chrome
+    /// (`view::tab_pill_budget`, `view::command_group_budget`) leem o documento
+    /// — nome, páginas, rótulos, zoom —, então um teste de eixo tem de montar o
+    /// documento de verdade em vez de copiar as parcelas da conta.
+    pub(crate) fn layout_ready(path: &Path, viewport: crate::page::Viewport) -> Option<Ready> {
+        let bytes: Arc<[u8]> = std::fs::read(path).ok()?.into();
+        let mut ready = Document::from_bytes(OpenSource::Path(path.to_path_buf()), bytes).ok()?;
+        ready.viewport = viewport;
+        Some(ready)
+    }
 
     /// `docs` abas abertas do mesmo arquivo, cada uma com `pages` superfícies
     /// presas no cache — o estado de abas em segundo plano já lidas.
