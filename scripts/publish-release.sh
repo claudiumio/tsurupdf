@@ -25,8 +25,8 @@ if ! gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" >/dev/null 2>&1; then
   gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"
 fi
 
-find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' \) -exec cp {} "$OUT/" \;
-test "$(find "$OUT" -type f | wc -l)" -ge 2
+find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' \) -exec cp {} "$OUT/" \;
+test "$(find "$OUT" -type f | wc -l)" -ge 3
 
 # Ponte do rename (uma release só): o updater de 0.8.x pede o asset com o nome
 # compilado e acha o checksum por nome de arquivo, então a cópia com o nome
@@ -76,6 +76,7 @@ Instalação:
   Na primeira abertura: clique com o botão direito em TsuruPDF → Abrir (assinatura ad-hoc, sem Apple Developer Program).
 - Windows x64: \`TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe\` — instala em %LOCALAPPDATA%\\Programs\\TsuruPDF, sem admin.
   ${WIN_NOTE}
+- Linux x86_64: \`TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz\` — extraia e rode \`TsuruPDF\` da pasta (a libpdfium vai junto); sem sudo via \`bun run install:tsuro -- --install\`.
 
 SHA-256 em \`SHA256SUMS\`. Instalador terminal: \`bun run install:tsuro -- --install\`.
 Code signing policy: https://github.com/${GITHUB_REPOSITORY}/blob/$TAG/docs/code-signing.md

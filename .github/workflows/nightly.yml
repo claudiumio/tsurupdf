@@ -245,9 +245,70 @@ jobs:
           path: dist/TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe
           if-no-files-found: error
 
+  linux:
+    name: Linux x86_64
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Dependências do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libcups2-dev
+      - name: Pdfium
+        shell: bash
+        env:
+          PDFIUM_RELEASE: chromium/8179
+        run: |
+          curl -fsSL --max-time 180 -o pdfium.tgz \
+            "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-linux-x64.tgz"
+          mkdir -p pdfium-extract
+          tar xzf pdfium.tgz -C pdfium-extract
+          FOUND="$(find pdfium-extract -name 'libpdfium.so' -type f | head -n 1)"
+          test -n "$FOUND"
+          cargo test -p tsuro --lib --no-run -- --test-threads=1
+          for dest in target/debug/deps target/debug; do
+            mkdir -p "$dest"
+            cp "$FOUND" "$dest/libpdfium.so"
+          done
+      - name: Testes Rust
+        shell: bash
+        run: |
+          cargo test -p tsuro --lib -- --test-threads=1
+          cargo test -p tsuro-sign --lib
+      - name: Testes do instalador Bun
+        run: bun test scripts/install-tsuro
+      - name: Teste da bancada visual
+        run: bun test scripts/verify-toolbar.test.ts
+      # Depois dos testes, como nos outros jobs: a versão nightly é metadado.
+      - name: Versão nightly
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bun scripts/nightly-release.ts apply --version "$VERSION"
+      - name: Tarball
+        run: ./scripts/bundle-linux.sh
+      - name: Conferir a versão
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          test -f "dist/TsuruPDF-$VERSION-x86_64-unknown-linux-gnu.tar.xz"
+          grep -a -q -- "$VERSION" "dist/TsuruPDF-$VERSION/TsuruPDF"
+          echo "binário: $VERSION"
+          ls -l "dist/TsuruPDF-$VERSION-x86_64-unknown-linux-gnu.tar.xz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-tarball
+          path: dist/TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz
+          if-no-files-found: error
+
   publish:
     name: Publicar
-    needs: [plan, macos, windows]
+    needs: [plan, macos, windows, linux]
     # Em dry-run o job roda o publish inteiro contra os artefatos baixados e
     # imprime a nota, mas não cria tag nem release: é a prova possível antes da
     # main. A escrita de verdade só acontece na agenda/dispatch sem dry_run.

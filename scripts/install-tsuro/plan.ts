@@ -5,16 +5,19 @@ export const CLONE_URL = "https://github.com/claudiumio/tsuro-pdf.git";
 export const TRACKING_ISSUE = "https://github.com/claudiumio/tsuro-pdf/issues/5";
 export const API_BASE = `https://api.github.com/repos/${REPO}`;
 export const MAC_APP_DEST = "/Applications/TsuruPDF.app";
+/** Instalação por usuário no Linux (XDG_DATA_HOME ou ~/.local/share). */
+export const LINUX_APP_DEST = "tsurupdf";
 
 /** Chave do NSIS CurrentUser: `scripts/windows/tsuro.nsi` grava `DisplayVersion` aqui. */
 export const WIN_UNINSTALL_ROOT = String.raw`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall`;
 export const WIN_UNINSTALL_KEY = `${WIN_UNINSTALL_ROOT}\\TsuruPDF`;
 
-/** Nomes: `TsuruPDF-{versão}-aarch64-apple-darwin.dmg` / `TsuruPDF-{versão}-x86_64-pc-windows-msvc-setup.exe`. */
+/** Nomes: `TsuruPDF-{versão}-aarch64-apple-darwin.dmg` / `TsuruPDF-{versão}-x86_64-pc-windows-msvc-setup.exe` / `TsuruPDF-{versão}-x86_64-unknown-linux-gnu.tar.xz`. */
 export const TRIPLE_MAC = "aarch64-apple-darwin";
 export const TRIPLE_WIN = "x86_64-pc-windows-msvc";
+export const TRIPLE_LINUX = "x86_64-unknown-linux-gnu";
 
-export type Triple = typeof TRIPLE_MAC | typeof TRIPLE_WIN;
+export type Triple = typeof TRIPLE_MAC | typeof TRIPLE_WIN | typeof TRIPLE_LINUX;
 
 export type GhAsset = {
   name: string;
@@ -35,8 +38,8 @@ export type GhRelease = {
 export const NIGHTLY_TAG = /^v?(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$/;
 
 export type Host =
-  | { ok: true; triple: Triple; os: "macos" | "windows" }
-  | { ok: false; reason: "intel-mac" | "linux" | "unknown"; platform: string; arch: string };
+  | { ok: true; triple: Triple; os: "macos" | "windows" | "linux" }
+  | { ok: false; reason: "intel-mac" | "linux-arm" | "unknown"; platform: string; arch: string };
 
 export type Installed =
   | { state: "installed"; version: string }
@@ -46,7 +49,7 @@ export type Installed =
 export type InstallPlan = {
   tag: string;
   triple: Triple;
-  os: "macos" | "windows";
+  os: "macos" | "windows" | "linux";
   assetName: string;
   url: string;
   digest?: string;
@@ -79,7 +82,10 @@ export function hostFrom(platform: string, arch: string): Host {
     return { ok: false, reason: "unknown", platform, arch };
   }
   if (platform === "linux") {
-    return { ok: false, reason: "linux", platform, arch };
+    if (arch === "x64") {
+      return { ok: true, triple: TRIPLE_LINUX, os: "linux" };
+    }
+    return { ok: false, reason: "linux-arm", platform, arch };
   }
   return { ok: false, reason: "unknown", platform, arch };
 }
@@ -92,11 +98,11 @@ export function hostError(host: Extract<Host, { ok: false }>): PlanError {
         "Não há build para Mac Intel (x86_64). Use o clone e o bundle local, ou um Mac arm64.",
     };
   }
-  if (host.reason === "linux") {
+  if (host.reason === "linux-arm") {
     return {
       code: "unsupported-host",
       message:
-        "Linux está fora do instalador provisório. Clone o repositório para desenvolver.",
+        "Não há build para Linux neste instalador além de x86_64. Use o clone e o bundle local.",
     };
   }
   return {
@@ -221,7 +227,7 @@ export function isTranslocated(path: string): boolean {
 }
 
 export function selectAsset(release: GhRelease, triple: Triple): GhAsset | undefined {
-  const ext = triple === TRIPLE_MAC ? ".dmg" : ".exe";
+  const ext = triple === TRIPLE_MAC ? ".dmg" : triple === TRIPLE_LINUX ? ".tar.xz" : ".exe";
   const matches = release.assets.filter(
     (asset) => asset.name.includes(triple) && asset.name.toLowerCase().endsWith(ext),
   );
@@ -300,10 +306,15 @@ export function planFromRelease(
           `ditto <TsuruPDF.app> ${MAC_APP_DEST}`,
           "hdiutil detach <mount>",
         ]
-      : [
-          // NSIS CurrentUser: /S silencioso. /D= só quando o template fixar a pasta.
-          "<setup.exe> /S",
-        ];
+      : host.os === "linux"
+        ? [
+            `tar -xJf <tarball> -C <data-dir>/${LINUX_APP_DEST}`,
+            `<data-dir>/${LINUX_APP_DEST}/TsuruPDF-<versão>/TsuruPDF`,
+          ]
+        : [
+            // NSIS CurrentUser: /S silencioso. /D= só quando o template fixar a pasta.
+            "<setup.exe> /S",
+          ];
   return {
     plan: {
       tag: release.tag_name,
@@ -332,6 +343,12 @@ export function versionFromRegQuery(stdout: string): string | null {
     if (match?.[1]) return match[1].trim();
   }
   return null;
+}
+
+/** Versão do `tsurupdf.desktop` instalado (a linha `X-TsuruPDF-Version`, se houver). */
+export function versionFromDesktopEntry(body: string): string | null {
+  const match = body.match(/^X-TsuruPDF-Version\s*=\s*(\S+)\s*$/m);
+  return match?.[1]?.trim() ?? null;
 }
 
 /**

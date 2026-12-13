@@ -94,6 +94,12 @@ pub(crate) fn asset_name(version: &str) -> Option<String> {
         Some(format!(
             "TsuruPDF-{version}-x86_64-pc-windows-msvc-setup.exe"
         ))
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        // Só o nome: a instalação pelo app no Linux continua Unsupported
+        // (ver install_release); quem instala é bun run install:tsuro.
+        Some(format!(
+            "TsuruPDF-{version}-x86_64-unknown-linux-gnu.tar.xz"
+        ))
     } else {
         None
     }
@@ -683,6 +689,12 @@ mod tests {
         };
         if cfg!(target_os = "macos") {
             assert_eq!(source.asset_name, "TsuruPDF-0.5.5-aarch64-apple-darwin.dmg");
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                source.asset_name,
+                "TsuruPDF-0.5.5-x86_64-unknown-linux-gnu.tar.xz"
+            );
         }
         assert_eq!(
             source.asset_url,

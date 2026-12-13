@@ -32,18 +32,20 @@ function load(name: string): GhRelease | null {
 
 const mac = hostFrom("darwin", "arm64");
 const win = hostFrom("win32", "x64");
+const linux = hostFrom("linux", "x64");
 
 describe("host triple", () => {
-  test("Mac arm64 e Windows x64", () => {
+  test("Mac arm64, Windows x64 e Linux x64", () => {
     expect(mac).toEqual({ ok: true, triple: "aarch64-apple-darwin", os: "macos" });
     expect(win).toEqual({ ok: true, triple: "x86_64-pc-windows-msvc", os: "windows" });
+    expect(linux).toEqual({ ok: true, triple: "x86_64-unknown-linux-gnu", os: "linux" });
   });
 
-  test("Mac Intel e Linux recusam", () => {
+  test("Mac Intel e Linux arm recusam", () => {
     const intel = planFromRelease(load("latest-macos.json"), hostFrom("darwin", "x64"));
     expect("error" in intel && intel.error.code).toBe("unsupported-host");
-    const linux = planFromRelease(load("latest-macos.json"), hostFrom("linux", "x64"));
-    expect("error" in linux && linux.error.code).toBe("unsupported-host");
+    const arm = planFromRelease(load("latest-macos.json"), hostFrom("linux", "arm64"));
+    expect("error" in arm && arm.error.code).toBe("unsupported-host");
   });
 });
 
@@ -68,6 +70,14 @@ describe("release JSON → plano", () => {
     if (!("plan" in result)) return;
     expect(result.plan.assetName).toBe("TsuruPDF-0.2.0-x86_64-pc-windows-msvc-setup.exe");
     expect(result.plan.steps).toEqual(["<setup.exe> /S"]);
+  });
+
+  test("Linux x64 escolhe o tarball e a extração XDG", () => {
+    const result = planFromRelease(load("latest-macos.json"), linux);
+    expect("plan" in result).toBe(true);
+    if (!("plan" in result)) return;
+    expect(result.plan.assetName).toBe("TsuruPDF-0.2.0-x86_64-unknown-linux-gnu.tar.xz");
+    expect(result.plan.steps.join("\n")).toContain("tar -xJf");
   });
 
   test("release vazia imprime o caminho de clone", () => {

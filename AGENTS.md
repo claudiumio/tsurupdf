@@ -29,6 +29,7 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 - `cargo run -p tsuro -- public/samples/guia-folio.pdf` — manual check
 - `./scripts/bundle-macos.sh` — macOS `.app`
 - `powershell -File scripts/bundle-windows.ps1` — NSIS CurrentUser
+- `./scripts/bundle-linux.sh` — Linux tarball (`TsuruPDF-{versão}-x86_64-unknown-linux-gnu.tar.xz`, binário + `libpdfium.so` ao lado)
 - `bun run install:tsuro` — instalador provisório (GitHub Releases)
 - `bun run install:tsuro -- --nightly` — canal instável (maior prerelease `-nightly.`)
 - `bun run test:install` — plano de install e nightly (fixtures, sem rede)

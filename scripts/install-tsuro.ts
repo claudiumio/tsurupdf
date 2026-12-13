@@ -6,9 +6,10 @@
  * Mensagens: português.
  *
  * Windows, quando o NSIS existir: `setup.exe /S` (CurrentUser).
+ * Linux: extrai o tarball para o XDG_DATA_HOME do usuário (sem sudo).
  */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   API_BASE,
@@ -16,12 +17,14 @@ import {
   hostFrom,
   isNewer,
   isTranslocated,
+  LINUX_APP_DEST,
   listsSubkey,
   MAC_APP_DEST,
   noNightlyError,
   parseSha256File,
   pickNightlyRelease,
   planFromRelease,
+  versionFromDesktopEntry,
   versionFromInfoPlist,
   versionFromRegQuery,
   WIN_UNINSTALL_KEY,
@@ -69,7 +72,7 @@ function help(): string {
     "Uso: bun run install:tsuro -- [--check | --install] [--version vX.Y.Z | --nightly]",
     "  (padrão)   baixa o artefato estável, confere SHA-256 se houver, não instala",
     "  --check    só diz se a release é mais nova que a instalação",
-    "  --install  copia para /Applications (Mac) ou corre o NSIS /S (Windows)",
+    "  --install  copia para /Applications (Mac), corre o NSIS /S (Windows) ou extrai o tarball (Linux)",
     "  --version  pin a uma tag em vez de /releases/latest",
     "  --nightly  canal instável: a maior versão publicada com -nightly.",
   ].join("\n");
@@ -117,8 +120,31 @@ async function listReleases(): Promise<GhRelease[]> {
     .filter((release): release is GhRelease => release !== null);
 }
 
-async function installedVersion(os: "macos" | "windows"): Promise<Installed> {
-  return os === "macos" ? installedOnMac() : installedOnWindows();
+async function installedVersion(os: "macos" | "windows" | "linux"): Promise<Installed> {
+  if (os === "macos") return installedOnMac();
+  if (os === "linux") return installedOnLinux();
+  return installedOnWindows();
+}
+
+/** `$XDG_DATA_HOME` ou `~/.local/share` (base de dados XDG por usuário). */
+function linuxDataDir(): string {
+  return process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+}
+
+async function installedOnLinux(): Promise<Installed> {
+  const desktop = join(linuxDataDir(), "applications", "tsurupdf.desktop");
+  let body: string;
+  try {
+    body = await readFile(desktop, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
+    const message = err instanceof Error ? err.message : String(err);
+    return { state: "unknown", reason: `Não consegui ler ${desktop} (${message})` };
+  }
+  const version = versionFromDesktopEntry(body);
+  return version
+    ? { state: "installed", version }
+    : { state: "unknown", reason: `${desktop} sem X-TsuruPDF-Version` };
 }
 
 async function installedOnMac(): Promise<Installed> {
@@ -267,6 +293,29 @@ async function installWindows(exe: string): Promise<void> {
   console.log("Instalador NSIS (/S) concluído.");
 }
 
+async function installLinux(tarball: string): Promise<void> {
+  const dataDir = linuxDataDir();
+  const dest = join(dataDir, LINUX_APP_DEST);
+  await mkdir(dest, { recursive: true });
+  await run(["tar", "-xJf", tarball, "-C", dest]);
+  const versioned = (await readdir(dest)).find((name) => name.startsWith("TsuruPDF-"));
+  if (!versioned) throw new Error("O tarball não contém a pasta TsuruPDF-<versão>."); 
+  const appDir = join(dest, versioned);
+  const version = versioned.slice("TsuruPDF-".length);
+  let desktop = await readFile(join(appDir, "tsurupdf.desktop"), "utf8");
+  desktop = desktop.replace(
+    /^Exec=TsuruPDF /m,
+    `Exec=${join(appDir, "TsuruPDF")} `,
+  );
+  if (!/^X-TsuruPDF-Version=/m.test(desktop)) {
+    desktop += `\nX-TsuruPDF-Version=${version}\n`;
+  }
+  const appsDir = join(dataDir, "applications");
+  await mkdir(appsDir, { recursive: true });
+  await writeFile(join(appsDir, "tsurupdf.desktop"), desktop);
+  console.log(`Instalado em ${appDir}`);
+}
+
 async function main() {
   const parsed = parseArgs(process.argv.slice(2));
   if ("error" in parsed) {
@@ -321,13 +370,15 @@ async function main() {
   if (!parsed.install) {
     console.log(`Baixado em ${dest}`);
     console.log(
-      "Dry-run. Passe --install para copiar para /Applications (Mac) ou correr o NSIS (Windows).",
+      "Dry-run. Passe --install para copiar para /Applications (Mac), correr o NSIS (Windows) ou extrair o tarball (Linux).",
     );
     return;
   }
   try {
     if (plan.os === "macos") {
       await installMac(dest);
+    } else if (plan.os === "linux") {
+      await installLinux(dest);
     } else {
       await installWindows(dest);
     }
