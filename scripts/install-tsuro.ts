@@ -331,6 +331,19 @@ export async function installLinux(tarball: string, assetName: string): Promise<
       throw new Error("O tarball não contém TsuruPDF executável.");
     }
     let desktop = await readFile(join(stagedApp, "tsurupdf.desktop"), "utf8");
+    // O .desktop precisa ser ao menos um entry que o launcher aceite: grupo
+    // [Desktop Entry] e um Exec= cujo primeiro token é o binário staged.
+    // Sem isso a pasta entraria no swap e o atalho ficaria quebrado para
+    // sempre — a mesma classe de falha que a validação do binário já barra.
+    if (
+      !/^\[Desktop Entry\]\s*$/m.test(desktop) ||
+      !/^Exec=(?:"(?:[^"\\]|\\.)*"|\S+)\s*(?:\s|$)/m.test(desktop) ||
+      !/^Exec=(?:"(?:[^"\\]|\\.)*"|TsuruPDF)(?:\s|$)/m.test(desktop)
+    ) {
+      throw new Error(
+        "O tarball não contém um tsurupdf.desktop válido ([Desktop Entry] e Exec= para o binário).",
+      );
+    }
     // O binário é validado executável; a lib que ele carrega ao lado também
     // precisa estar lá, senão o app abre mas o pdfium vira PDFIUM_MISSING.
     try {
@@ -342,8 +355,19 @@ export async function installLinux(tarball: string, assetName: string): Promise<
     // nome final e as antigas saem só depois do sucesso. Uma pasta de
     // versão anterior é removida pelo nome; symlink com esse nome é
     // descartado como link, nunca seguido (rm não segue symlink final).
+    // Reinstalar a MESMA versão: o destino já existe e o rename falha com
+    // ENOTEMPTY. Nesse caso a pasta atual só sai depois que a staged está
+    // validada (ela está, acima) — a nova entra pelo rename e a instalação
+    // anterior, idêntica em versão, é descartada em seguida. Se o destino
+    // for um symlink, rm o descarta como link, nunca o segue.
     const appDir = join(dest, `TsuruPDF-${version}`);
-    await rename(stagedApp, appDir);
+    try {
+      await rename(stagedApp, appDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw err;
+      await rm(appDir, { recursive: true, force: true });
+      await rename(stagedApp, appDir);
+    }
     for (const entry of await readdir(dest)) {
       if (entry.startsWith("TsuruPDF-") && entry !== `TsuruPDF-${version}`) {
         await rm(join(dest, entry), { recursive: true, force: true });

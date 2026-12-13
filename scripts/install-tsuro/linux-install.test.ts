@@ -155,6 +155,99 @@ describe("installLinux (upgrade)", () => {
     },
   );
 
+  test.skipIf(!hasTar || process.platform === "win32")(
+    "reinstalar a mesma versão é idempotente (swap same-version sem ENOTEMPTY)",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "tsuro-linux-install-same-"));
+      const dataHome = join(root, "data");
+      const prev = process.env.XDG_DATA_HOME;
+      process.env.XDG_DATA_HOME = dataHome;
+      try {
+        const v = "0.9.1";
+        const asset = `TsuruPDF-${v}-x86_64-unknown-linux-gnu.tar.xz`;
+        const tarball = fakeTarball(root, v);
+        await installLinux(tarball, asset);
+        await installLinux(tarball, asset);
+        const dest = join(dataHome, "tsurupdf");
+        expect(readdirSync(dest)).toEqual([`TsuruPDF-${v}`]);
+        expect(readFileSync(join(dest, `TsuruPDF-${v}`, "TsuruPDF"), "utf8")).toBe(`bin-${v}`);
+        const desktop = readFileSync(
+          join(dataHome, "applications", "tsurupdf.desktop"),
+          "utf8",
+        );
+        expect(desktop).toContain(`Exec=${join(dest, `TsuruPDF-${v}`, "TsuruPDF")} %F`);
+        expect(desktop).toContain(`X-TsuruPDF-Version=${v}`);
+      } finally {
+        if (prev === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prev;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(!hasTar || process.platform === "win32")(
+    ".desktop malformado é rejeitado e preserva a instalação anterior",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "tsuro-linux-install-desktop-"));
+      const dataHome = join(root, "data");
+      const prev = process.env.XDG_DATA_HOME;
+      process.env.XDG_DATA_HOME = dataHome;
+      try {
+        const v1 = "0.9.0";
+        const v2 = "0.9.1";
+        await installLinux(
+          fakeTarball(root, v1),
+          `TsuruPDF-${v1}-x86_64-unknown-linux-gnu.tar.xz`,
+        );
+        const dest = join(dataHome, "tsurupdf");
+        const desktopV1 = readFileSync(
+          join(dataHome, "applications", "tsurupdf.desktop"),
+          "utf8",
+        );
+        // .desktop sem grupo [Desktop Entry]: o launcher ignora o arquivo.
+        const stage = join(root, `stage-bad-desktop-${v2}`);
+        const dir = join(stage, `TsuruPDF-${v2}`);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "TsuruPDF"), `bin-${v2}`);
+        chmodSync(join(dir, "TsuruPDF"), 0o755);
+        writeFileSync(join(dir, "libpdfium.so"), "so");
+        writeFileSync(join(dir, "tsurupdf.desktop"), "Name=TsuruPDF\nExec=TsuruPDF %F\n");
+        writeFileSync(join(dir, "tsurupdf.png"), "png");
+        const bad = join(root, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+        expect(Bun.spawnSync(["tar", "-cJf", bad, "-C", stage, `TsuruPDF-${v2}`]).exitCode).toBe(0);
+        await expect(
+          installLinux(bad, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`),
+        ).rejects.toThrow("tsurupdf.desktop");
+        expect(readdirSync(dest)).toEqual([`TsuruPDF-${v1}`]);
+        expect(
+          readFileSync(join(dataHome, "applications", "tsurupdf.desktop"), "utf8"),
+        ).toBe(desktopV1);
+        // Exec= apontando para outro binário também é rejeitado.
+        const stage2 = join(root, `stage-bad-exec-${v2}`);
+        const dir2 = join(stage2, `TsuruPDF-${v2}`);
+        mkdirSync(dir2, { recursive: true });
+        writeFileSync(join(dir2, "TsuruPDF"), `bin-${v2}`);
+        chmodSync(join(dir2, "TsuruPDF"), 0o755);
+        writeFileSync(join(dir2, "libpdfium.so"), "so");
+        writeFileSync(
+          join(dir2, "tsurupdf.desktop"),
+          "[Desktop Entry]\nType=Application\nName=TsuruPDF\nExec=/usr/bin/outro %F\n",
+        );
+        const bad2 = join(root, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+        expect(Bun.spawnSync(["tar", "-cJf", bad2, "-C", stage2, `TsuruPDF-${v2}`]).exitCode).toBe(0);
+        await expect(
+          installLinux(bad2, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`),
+        ).rejects.toThrow("tsurupdf.desktop");
+        expect(readdirSync(dest)).toEqual([`TsuruPDF-${v1}`]);
+        expect(readFileSync(join(dest, `TsuruPDF-${v1}`, "TsuruPDF"), "utf8")).toBe(`bin-${v1}`);
+      } finally {
+        if (prev === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prev;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("versão sai do nome do asset, não do readdir", () => {
     expect(
       linuxVersionFromAsset(
