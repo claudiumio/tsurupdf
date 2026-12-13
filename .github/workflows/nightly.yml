@@ -87,12 +87,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      # O único ponto de versão do app é `crates/tsuro/Cargo.toml`: dele saem o
-      # `CARGO_PKG_VERSION` (Sobre/Configurações), o Info.plist e o NSIS.
-      - name: Versão nightly
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: bun scripts/nightly-release.ts apply --version "$VERSION"
       # Mesmo caminho do release.yml: o gate pdfium_binds_when_ci_requires_it
       # exige a lib sob CI (baixa o asset e planta ao lado do binário de teste).
       - name: Pdfium
@@ -120,6 +114,13 @@ jobs:
         run: bun test scripts/install-tsuro
       - name: Teste da bancada visual
         run: bun test scripts/verify-toolbar.test.ts
+      # A versão entra só no empacotamento, depois dos testes: a suíte atual
+      # assume versão estável X.Y.Z nos testes de update (`update_checked_*`),
+      # e o binário nightly difere do testado apenas na string de versão.
+      - name: Versão nightly
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bun scripts/nightly-release.ts apply --version "$VERSION"
       - name: DMG
         run: ./scripts/bundle-macos.sh
       # Prova que a versão nightly chegou ao bundle e ao binário: o plist é o
@@ -157,11 +158,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      - name: Versão nightly
-        shell: bash
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: bun scripts/nightly-release.ts apply --version "$VERSION"
       - name: Pdfium
         shell: bash
         env:
@@ -185,6 +181,12 @@ jobs:
           cargo test -p tsuro-sign --lib
       - name: NSIS
         run: choco install nsis -y --no-progress
+      # Depois dos testes, como no macOS: a versão nightly é metadado do build.
+      - name: Versão nightly
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bun scripts/nightly-release.ts apply --version "$VERSION"
       - name: Instalador
         run: powershell -ExecutionPolicy Bypass -File scripts/bundle-windows.ps1
       - name: Conferir a versão
