@@ -8,7 +8,17 @@
  * Windows, quando o NSIS existir: `setup.exe /S` (CurrentUser).
  * Linux: extrai o tarball para o XDG_DATA_HOME do usuário (sem sudo).
  */
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -305,46 +315,66 @@ export async function installLinux(tarball: string, assetName: string): Promise<
   const version = linuxVersionFromAsset(assetName);
   if (!version) throw new Error(`Nome de asset Linux inesperado: ${assetName}`);
   await mkdir(dest, { recursive: true });
-  // Upgrade: remove as instalações anteriores antes de extrair, como o
-  // installMac faz com o .app antigo. A pasta nova é derivada da versão do
-  // plano, nunca de readdir (cuja ordem não é contrato).
-  for (const entry of await readdir(dest)) {
-    if (entry.startsWith("TsuruPDF-")) {
-      await rm(join(dest, entry), { recursive: true, force: true });
+  // Extração em temporário dentro do destino, validação e só então o swap:
+  // uma extração que falha nunca apaga a instalação que funcionava. A pasta
+  // nova é derivada da versão do plano, nunca da ordem de um readdir.
+  const stage = await mkdtemp(join(dest, ".install-"));
+  try {
+    await run(["tar", "-xJf", tarball, "-C", stage]);
+    const stagedApp = join(stage, `TsuruPDF-${version}`);
+    const bin = join(stagedApp, "TsuruPDF");
+    try {
+      const st = await lstat(bin);
+      if (!st.isFile()) throw new Error("não é um arquivo");
+      await access(bin, 1 /* X_OK */);
+    } catch {
+      throw new Error("O tarball não contém TsuruPDF executável.");
     }
+    let desktop = await readFile(join(stagedApp, "tsurupdf.desktop"), "utf8");
+    // O binário é validado executável; a lib que ele carrega ao lado também
+    // precisa estar lá, senão o app abre mas o pdfium vira PDFIUM_MISSING.
+    try {
+      await access(join(stagedApp, "libpdfium.so"));
+    } catch {
+      throw new Error("O tarball não contém libpdfium.so.");
+    }
+    // Swap por rename, no espírito do swap() do update.rs: a nova entra no
+    // nome final e as antigas saem só depois do sucesso. Uma pasta de
+    // versão anterior é removida pelo nome; symlink com esse nome é
+    // descartado como link, nunca seguido (rm não segue symlink final).
+    const appDir = join(dest, `TsuruPDF-${version}`);
+    await rename(stagedApp, appDir);
+    for (const entry of await readdir(dest)) {
+      if (entry.startsWith("TsuruPDF-") && entry !== `TsuruPDF-${version}`) {
+        await rm(join(dest, entry), { recursive: true, force: true });
+      }
+    }
+    desktop = desktop.replace(
+      /^Exec=TsuruPDF /m,
+      `Exec=${join(appDir, "TsuruPDF")} `,
+    );
+    // O tarball traz o ícone; ele vai para hicolor por usuário e o .desktop
+    // aponta para o arquivo instalado (nome temático continua absoluto).
+    const iconSrc = join(appDir, "tsurupdf.png");
+    try {
+      const icon = await readFile(iconSrc);
+      const iconsDir = join(dataDir, "icons", "hicolor", "512x512", "apps");
+      await mkdir(iconsDir, { recursive: true });
+      await writeFile(join(iconsDir, "tsurupdf.png"), icon);
+      desktop = desktop.replace(/^Icon=.*$/m, "Icon=tsurupdf");
+    } catch {
+      // Tarball sem ícone: mantém o Icon temático, sem quebrar a instalação.
+    }
+    if (!/^X-TsuruPDF-Version=/m.test(desktop)) {
+      desktop += `\nX-TsuruPDF-Version=${version}\n`;
+    }
+    const appsDir = join(dataDir, "applications");
+    await mkdir(appsDir, { recursive: true });
+    await writeFile(join(appsDir, "tsurupdf.desktop"), desktop);
+    console.log(`Instalado em ${appDir}`);
+  } finally {
+    await rm(stage, { recursive: true, force: true }).catch(() => undefined);
   }
-  await run(["tar", "-xJf", tarball, "-C", dest]);
-  const appDir = join(dest, `TsuruPDF-${version}`);
-  const { access } = await import("node:fs/promises");
-  try {
-    await access(join(appDir, "TsuruPDF"));
-  } catch {
-    throw new Error("O tarball não contém a pasta TsuruPDF-<versão>.");
-  }
-  let desktop = await readFile(join(appDir, "tsurupdf.desktop"), "utf8");
-  desktop = desktop.replace(
-    /^Exec=TsuruPDF /m,
-    `Exec=${join(appDir, "TsuruPDF")} `,
-  );
-  // O tarball traz o ícone; ele vai para hicolor por usuário e o .desktop
-  // aponta para o arquivo instalado (nome temático continua absoluto).
-  const iconSrc = join(appDir, "tsurupdf.png");
-  try {
-    const icon = await readFile(iconSrc);
-    const iconsDir = join(dataDir, "icons", "hicolor", "512x512", "apps");
-    await mkdir(iconsDir, { recursive: true });
-    await writeFile(join(iconsDir, "tsurupdf.png"), icon);
-    desktop = desktop.replace(/^Icon=.*$/m, "Icon=tsurupdf");
-  } catch {
-    // Tarball sem ícone: mantém o Icon temático, sem quebrar a instalação.
-  }
-  if (!/^X-TsuruPDF-Version=/m.test(desktop)) {
-    desktop += `\nX-TsuruPDF-Version=${version}\n`;
-  }
-  const appsDir = join(dataDir, "applications");
-  await mkdir(appsDir, { recursive: true });
-  await writeFile(join(appsDir, "tsurupdf.desktop"), desktop);
-  console.log(`Instalado em ${appDir}`);
 }
 
 async function main() {

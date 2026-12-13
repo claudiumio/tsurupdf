@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { installLinux, linuxVersionFromAsset } from "../install-tsuro.ts";
 
 const hasTar = Bun.spawnSync(["tar", "--version"]).exitCode === 0;
@@ -20,6 +21,7 @@ function fakeTarball(root: string, version: string): string {
   const dir = join(stage, `TsuruPDF-${version}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "TsuruPDF"), `bin-${version}`);
+  chmodSync(join(dir, "TsuruPDF"), 0o755);
   writeFileSync(join(dir, "libpdfium.so"), "so");
   writeFileSync(
     join(dir, "tsurupdf.desktop"),
@@ -76,6 +78,83 @@ describe("installLinux (upgrade)", () => {
     },
   );
 
+  test.skipIf(!hasTar || process.platform === "win32")(
+    "falha na extração ou na validação preserva a instalação antiga intacta",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "tsuro-linux-install-fail-"));
+      const dataHome = join(root, "data");
+      const prev = process.env.XDG_DATA_HOME;
+      process.env.XDG_DATA_HOME = dataHome;
+      try {
+        const v1 = "0.9.0";
+        const v2 = "0.9.1-nightly.20261213.7";
+        await installLinux(
+          fakeTarball(root, v1),
+          `TsuruPDF-${v1}-x86_64-unknown-linux-gnu.tar.xz`,
+        );
+        const dest = join(dataHome, "tsurupdf");
+        const desktopV1 = readFileSync(
+          join(dataHome, "applications", "tsurupdf.desktop"),
+          "utf8",
+        );
+        const binV1 = readFileSync(join(dest, `TsuruPDF-${v1}`, "TsuruPDF"), "utf8");
+        // Um symlink com nome de versão antiga ao lado da instalação: o
+        // swap descarta o link, nunca segue para o alvo.
+        const outside = join(root, "outside");
+        mkdirSync(outside, { recursive: true });
+        writeFileSync(join(outside, "keep.txt"), "keep");
+        symlinkSync(outside, join(dest, "TsuruPDF-0.0.0-link"), "dir");
+
+        // (a) Tarball truncado: a extração falha e nada muda.
+        const corrupt = join(root, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+        writeFileSync(corrupt, "isto não é um tarball xz");
+        await expect(
+          installLinux(corrupt, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`),
+        ).rejects.toThrow();
+        expect(readdirSync(dest).sort()).toEqual(["TsuruPDF-0.0.0-link", `TsuruPDF-${v1}`]);
+        expect(readFileSync(join(dest, `TsuruPDF-${v1}`, "TsuruPDF"), "utf8")).toBe(binV1);
+        expect(
+          readFileSync(join(dataHome, "applications", "tsurupdf.desktop"), "utf8"),
+        ).toBe(desktopV1);
+
+        // (b) Tarball válido mas sem libpdfium.so: a validação barra e nada muda.
+        const stage = join(root, `stage-no-so-${v2}`);
+        const dir = join(stage, `TsuruPDF-${v2}`);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "TsuruPDF"), `bin-${v2}`);
+        chmodSync(join(dir, "TsuruPDF"), 0o755);
+        writeFileSync(
+          join(dir, "tsurupdf.desktop"),
+          "[Desktop Entry]\nType=Application\nName=TsuruPDF\nExec=TsuruPDF %F\nIcon=tsurupdf\n",
+        );
+        const noSo = join(root, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+        const made = Bun.spawnSync(["tar", "-cJf", noSo, "-C", stage, `TsuruPDF-${v2}`]);
+        expect(made.exitCode).toBe(0);
+        await expect(
+          installLinux(noSo, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`),
+        ).rejects.toThrow("libpdfium.so");
+        expect(readdirSync(dest).sort()).toEqual(["TsuruPDF-0.0.0-link", `TsuruPDF-${v1}`]);
+        expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep");
+
+        // (c) Upgrade válido: a pasta nova entra, a antiga sai, e o symlink
+        // some como link — o alvo continua intacto.
+        await installLinux(
+          fakeTarball(root, v2),
+          `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`,
+        );
+        expect(readdirSync(dest)).toEqual([`TsuruPDF-${v2}`]);
+        expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep");
+        expect(
+          readFileSync(join(dataHome, "applications", "tsurupdf.desktop"), "utf8"),
+        ).toContain(`Exec=${join(dest, `TsuruPDF-${v2}`, "TsuruPDF")} %F`);
+      } finally {
+        if (prev === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prev;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("versão sai do nome do asset, não do readdir", () => {
     expect(
       linuxVersionFromAsset(
@@ -85,6 +164,3 @@ describe("installLinux (upgrade)", () => {
     expect(linuxVersionFromAsset("TsuruPDF-0.9.0-aarch64-apple-darwin.dmg")).toBeNull();
   });
 });
-
-const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
-void repo;

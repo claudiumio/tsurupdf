@@ -23,6 +23,7 @@ on:
     # dry-run. Fica como guarda.
     paths:
       - ".github/workflows/nightly.yml"
+      - ".github/actions/pdfium-test/**"
       - "scripts/nightly-release.ts"
       - "scripts/publish-nightly.sh"
       - "scripts/bundle-linux.sh"
@@ -260,31 +261,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libcups2-dev
-      - name: Pdfium
-        shell: bash
-        env:
-          PDFIUM_RELEASE: chromium/8179
-        run: |
-          curl -fsSL --max-time 180 -o pdfium.tgz \
-            "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-linux-x64.tgz"
-          mkdir -p pdfium-extract
-          tar xzf pdfium.tgz -C pdfium-extract
-          FOUND="$(find pdfium-extract -name 'libpdfium.so' -type f | head -n 1)"
-          test -n "$FOUND"
-          cargo test -p tsuro --lib --no-run -- --test-threads=1
-          for dest in target/debug/deps target/debug; do
-            mkdir -p "$dest"
-            cp "$FOUND" "$dest/libpdfium.so"
-          done
-      - name: Testes Rust
-        shell: bash
-        run: |
-          cargo test -p tsuro --lib -- --test-threads=1
-          cargo test -p tsuro-sign --lib
-      - name: Testes do instalador Bun
-        run: bun test scripts/install-tsuro
-      - name: Teste da bancada visual
-        run: bun test scripts/verify-toolbar.test.ts
+      - uses: ./.github/actions/pdfium-test
+        with:
+          asset: pdfium-linux-x64.tgz
+          lib: libpdfium.so
+          dests: target/debug/deps target/debug
       # Depois dos testes, como nos outros jobs: a versão nightly é metadado.
       - name: Versão nightly
         env:
