@@ -18,7 +18,9 @@ import {
   isTranslocated,
   listsSubkey,
   MAC_APP_DEST,
+  noNightlyError,
   parseSha256File,
+  pickNightlyRelease,
   planFromRelease,
   versionFromInfoPlist,
   versionFromRegQuery,
@@ -33,14 +35,16 @@ type Args = {
   check: boolean;
   install: boolean;
   version?: string;
+  nightly: boolean;
 };
 
 function parseArgs(argv: string[]): Args | { error: string } {
-  const args: Args = { check: false, install: false };
+  const args: Args = { check: false, install: false, nightly: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--check") args.check = true;
     else if (a === "--install") args.install = true;
+    else if (a === "--nightly") args.nightly = true;
     else if (a === "--version" || a.startsWith("--version=")) {
       const value = a.includes("=") ? a.slice("--version=".length) : argv[++i];
       if (!value) return { error: "Passe uma tag em --version, por exemplo --version v0.2.0." };
@@ -54,16 +58,20 @@ function parseArgs(argv: string[]): Args | { error: string } {
   if (args.check && args.install) {
     return { error: "Use --check ou --install, não os dois." };
   }
+  if (args.nightly && args.version) {
+    return { error: "Use --nightly ou --version, não os dois: o nightly não tem tag fixa." };
+  }
   return args;
 }
 
 function help(): string {
   return [
-    "Uso: bun run install:tsuro -- [--check | --install] [--version vX.Y.Z]",
-    "  (padrão)   baixa o artefato, confere SHA-256 se houver, não instala",
+    "Uso: bun run install:tsuro -- [--check | --install] [--version vX.Y.Z | --nightly]",
+    "  (padrão)   baixa o artefato estável, confere SHA-256 se houver, não instala",
     "  --check    só diz se a release é mais nova que a instalação",
     "  --install  copia para /Applications (Mac) ou corre o NSIS /S (Windows)",
     "  --version  pin a uma tag em vez de /releases/latest",
+    "  --nightly  canal instável: a maior versão publicada com -nightly.",
   ].join("\n");
 }
 
@@ -98,6 +106,15 @@ async function fetchRelease(version?: string): Promise<GhRelease | null> {
     ? `${API_BASE}/releases/tags/${encodeURIComponent(version)}`
     : `${API_BASE}/releases/latest`;
   return asRelease(await githubJson(url));
+}
+
+/** Lista aberta do canal instável: o nightly é o maior `-nightly.` da lista. */
+async function listReleases(): Promise<GhRelease[]> {
+  const raw = await githubJson(`${API_BASE}/releases?per_page=30`);
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((entry) => asRelease(entry))
+    .filter((release): release is GhRelease => release !== null);
 }
 
 async function installedVersion(os: "macos" | "windows"): Promise<Installed> {
@@ -259,7 +276,17 @@ async function main() {
   const host = hostFrom(process.platform, process.arch);
   let release: GhRelease | null;
   try {
-    release = await fetchRelease(parsed.version);
+    if (parsed.nightly) {
+      const nightly = pickNightlyRelease(await listReleases());
+      if (!nightly) {
+        console.error(noNightlyError().message);
+        process.exit(1);
+      }
+      console.log(`Canal nightly: ${nightly.tag_name}`);
+      release = nightly;
+    } else {
+      release = await fetchRelease(parsed.version);
+    }
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);

@@ -75,6 +75,16 @@ No builds for Intel Macs or Linux yet.
 
 **Code signing policy.** Who signs a release, how it is approved, and what a signature does and does not guarantee: [docs/code-signing.md](docs/code-signing.md).
 
+### Nightly (unstable) channel
+
+Stable keeps shipping from `v*` tags only. Nightly is a second, rolling prerelease built from `main` — up to four times a day, whenever there is a new commit and at least six hours have passed since the last build:
+
+```bash
+bun run install:tsuro -- --nightly --install
+```
+
+It picks the newest `-nightly.<yyyymmdd>.<run>` prerelease — the version is the next patch, the UTC date and the workflow run number, for example `0.9.1-nightly.20261213.49` — verifies the SHA-256 and installs the same way as stable. `--check` accepts `--nightly` too, and it compares real SemVer: a stable `0.9.1` that is already installed is not older than `0.9.1-nightly.x`. Nightly builds can be broken, receive no fixes, and are not supported. They never become `/releases/latest`. A nightly install does not update from inside the app: the update check only understands stable versions, so a nightly build never gets an update offer — not even when the next stable ships. To move to the next nightly, or back to stable, run the installer again.
+
 ## Shortcuts
 
 `Cmd` on macOS, `Ctrl` elsewhere unless noted. Plain keys are ignored while a text field has focus.
