@@ -197,6 +197,12 @@ impl OpenSource {
     /// O caminho síncrono (`runModal`) não serve: ele reentra no handler do
     /// winit e o processo aborta com `tried to handle event while another
     /// event is currently being handled` (issue #169).
+    ///
+    /// No Linux o rfd tenta o portal xdg e cai para o `zenity`; sem nenhum
+    /// dos dois backends o futuro resolve `None` igual a um cancelamento —
+    /// aí o gesto do usuário sumia em silêncio (D2 do teste como usuário).
+    /// `file_dialog_available` fecha essa brecha antes de abrir: sem
+    /// backend, o chamador mostra o aviso em vez de abrir o seletor.
     pub fn pick_file_async() -> impl Future<Output = Option<Self>> + Send {
         let picking = rfd::AsyncFileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -205,6 +211,43 @@ impl OpenSource {
             let picked = picking.await?;
             Some(OpenSource::Path(picked.path().to_path_buf()))
         }
+    }
+
+    /// Há backend de diálogo de arquivo neste ambiente? Fora do Linux o
+    /// seletor é do sistema e sempre existe. No Linux o rfd precisa do
+    /// portal xdg (sessão D-Bus) ou do binário `zenity` no PATH; sem
+    /// nenhum dos dois, abrir o seletor resolve `None` — cancelamento e
+    /// indisponibilidade indistinguíveis, que era o silêncio do D2.
+    pub fn file_dialog_available() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let tem_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let tem_zenity = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|dir| dir.join("zenity").is_file()))
+                .unwrap_or(false);
+            Self::file_dialog_available_from(tem_dbus, tem_zenity)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
+    /// Decisão pura de `file_dialog_available` (testável sem mexer no
+    /// ambiente do processo): há portal (sessão D-Bus) ou há `zenity`.
+    pub(crate) fn file_dialog_available_from(tem_dbus: bool, tem_zenity: bool) -> bool {
+        tem_dbus || tem_zenity
+    }
+
+    /// Aviso de que não há seletor de arquivo neste ambiente (D2).
+    pub fn no_file_dialog_message(lang: Lang) -> String {
+        lang.pick(
+            "Nenhum seletor de arquivos disponível (instale zenity ou use um ambiente com portal xdg).",
+            "No file picker available (install zenity or use an environment with an xdg portal).",
+        )
+        .to_string()
     }
 }
 
@@ -2752,6 +2795,10 @@ pub struct Ready {
     pub about_open: bool,
     /// Diálogo de impressão aberto (`None` = fechado). Só existe em `Ready`.
     pub print_dialog: Option<PrintDialog>,
+    /// Escolhas do diálogo da última vez (D5): fechar e reabrir o diálogo
+    /// do mesmo documento restaura intervalo/cópias/orientação/marcações
+    /// em vez de voltar ao padrão. Documento novo nasce `None` (padrão).
+    pub print_prefs: Option<PrintDialogPrefs>,
     /// Linha de status pós-envio ("Enviado para …"); limpa ao reabrir o diálogo.
     pub print_status: Option<String>,
     /// Linha de status do salvamento de cópia ("Cópia salva em …"); limpa ao
@@ -2855,7 +2902,41 @@ pub struct PrintDialog {
     lang: Lang,
 }
 
+/// Escolhas persistentes do diálogo de impressão (D5). Sem impressora,
+/// cópias nem preview: só o que o usuário escolheu e vale reabrir igual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintDialogPrefs {
+    pub range_mode: RangeMode,
+    pub from_input: String,
+    pub to_input: String,
+    pub copies: u32,
+    pub orientation: PrintOrientation,
+    pub marks: PrintMarks,
+}
+
 impl PrintDialog {
+    fn prefs(&self) -> PrintDialogPrefs {
+        PrintDialogPrefs {
+            range_mode: self.range_mode,
+            from_input: self.from_input.clone(),
+            to_input: self.to_input.clone(),
+            copies: self.copies,
+            orientation: self.orientation,
+            marks: self.marks,
+        }
+    }
+
+    /// Aplica as escolhas guardadas sobre um diálogo recém-criado: o
+    /// preview volta ao trecho que as escolhas mostram.
+    fn apply_prefs(&mut self, prefs: PrintDialogPrefs, current: PageNo) {
+        self.range_mode = prefs.range_mode;
+        self.from_input = prefs.from_input;
+        self.to_input = prefs.to_input;
+        self.copies = prefs.copies;
+        self.orientation = prefs.orientation;
+        self.marks = prefs.marks;
+        self.reset_preview(current);
+    }
     fn fresh(page_count: u32, current: PageNo, lang: Lang) -> Self {
         let current_1 = current.index().saturating_add(1).min(page_count.max(1));
         Self {
@@ -3896,6 +3977,35 @@ impl Session {
         }
         match message {
             Message::PickFile => {
+                // D2: sem backend de diálogo (Linux sem portal/zenity) o
+                // seletor resolve `None` e o gesto sumia. Aviso visível no
+                // canal que cada estado já renderiza, em vez do futuro.
+                if !OpenSource::file_dialog_available() {
+                    let notice = OpenSource::no_file_dialog_message(self.lang());
+                    match self {
+                        Session::Ready(tabs) => {
+                            if let Some(home) = tabs.home.as_mut() {
+                                home.open_notice = Some(notice);
+                            } else {
+                                tabs.open_error = Some(notice);
+                            }
+                        }
+                        Session::Empty(empty) => empty.open_notice = Some(notice),
+                        Session::Loading { .. } | Session::Failed { .. } => {}
+                    }
+                    return Task::none();
+                }
+                // Limpa o aviso anterior: nova tentativa, destino novo.
+                match self {
+                    Session::Ready(tabs) => {
+                        tabs.open_error = None;
+                        if let Some(home) = tabs.home.as_mut() {
+                            home.open_notice = None;
+                        }
+                    }
+                    Session::Empty(empty) => empty.open_notice = None,
+                    Session::Loading { .. } | Session::Failed { .. } => {}
+                }
                 Task::future(OpenSource::pick_file_async()).map(Message::PickedFile)
             }
             Message::PickedFile(picked) => match picked {
@@ -5123,11 +5233,15 @@ impl Session {
                 }
                 ready.overflow_open = false;
                 ready.print_status = None;
-                ready.print_dialog = Some(PrintDialog::fresh(
-                    ready.page_count(),
-                    ready.visible,
-                    ready.lang,
-                ));
+                let mut dialog = PrintDialog::fresh(ready.page_count(), ready.visible, ready.lang);
+                // D5: reabrir o diálogo do mesmo documento restaura as
+                // escolhas da última vez (intervalo/cópias/orientação/
+                // marcações); documento novo não tem `print_prefs`.
+                if let Some(prefs) = ready.print_prefs.take() {
+                    dialog.apply_prefs(prefs, ready.visible);
+                    ready.print_prefs = Some(dialog.prefs());
+                }
+                ready.print_dialog = Some(dialog);
                 // A política volta ao padrão e a cópia marcada de um diálogo
                 // anterior é esquecida: as marcações podem ter mudado.
                 ready.drop_print_marks();
@@ -5177,6 +5291,7 @@ impl Session {
                         if dialog.busy {
                             return Task::none();
                         }
+                        ready.print_prefs = Some(dialog.prefs());
                         ready.print_dialog = None;
                         ready.print_preview = None;
                         ready.drop_print_marks();
@@ -5537,6 +5652,9 @@ impl Session {
                     if let Some(ready) = tabs.by_gen(doc_gen) {
                         match result {
                             Ok(job) => {
+                                if let Some(dialog) = ready.print_dialog.as_ref() {
+                                    ready.print_prefs = Some(dialog.prefs());
+                                }
                                 ready.print_dialog = None;
                                 ready.drop_print_marks();
                                 ready.print_status = Some(format!(
@@ -7683,6 +7801,10 @@ pub(crate) fn keyboard_message(
     match key.as_ref() {
         Key::Named(Named::PageUp | Named::ArrowLeft) => Some(Message::Nav(NavCmd::Previous)),
         Key::Named(Named::PageDown | Named::ArrowRight) => Some(Message::Nav(NavCmd::Next)),
+        // Espaço pagina como o PageDown (convenção de leitor, D6). Fica
+        // depois da guarda de foco e da de modificadores: com campo focado
+        // o iced captura e o espaço digita; com Shift a guarda barra.
+        Key::Named(Named::Space) => Some(Message::Nav(NavCmd::Next)),
         Key::Named(Named::Home) => Some(Message::Nav(NavCmd::First)),
         Key::Named(Named::End) => Some(Message::Nav(NavCmd::Last)),
         // R gira a vista; com foco em campo o iced captura antes (guarda de foco).
@@ -10363,6 +10485,7 @@ impl Document {
             dots_focus: false,
             about_open: false,
             print_dialog: None,
+            print_prefs: None,
             print_status: None,
             save_status: None,
             save_warning: false,
@@ -17595,6 +17718,16 @@ mod tests {
                 "cancel started an open: {session:?}"
             );
         });
+    }
+
+    #[test]
+    fn no_file_dialog_backend_means_no_picker() {
+        // D2: portal (sessão D-Bus) ou zenity no PATH; nenhum dos dois e o
+        // seletor nem abre — o aviso ocupa o lugar do silêncio.
+        assert!(!OpenSource::file_dialog_available_from(false, false));
+        assert!(OpenSource::file_dialog_available_from(true, false));
+        assert!(OpenSource::file_dialog_available_from(false, true));
+        assert!(OpenSource::file_dialog_available_from(true, true));
     }
 
     #[test]
