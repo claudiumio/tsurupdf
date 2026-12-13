@@ -46,6 +46,8 @@ runs:
         cargo test -p tsuro --lib -- --test-threads=1
         cargo test -p tsuro-sign --lib
     - name: Testes do instalador Bun
+      shell: bash
       run: bun test scripts/install-tsuro
     - name: Teste da bancada visual
+      shell: bash
       run: bun test scripts/verify-toolbar.test.ts
