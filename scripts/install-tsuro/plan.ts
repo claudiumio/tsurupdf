@@ -25,7 +25,14 @@ export type GhAsset = {
 export type GhRelease = {
   tag_name: string;
   assets: GhAsset[];
+  /** Só vem preenchido na lista (`/releases`); `/releases/latest` já é estável. */
+  prerelease?: boolean;
+  draft?: boolean;
+  published_at?: string;
 };
+
+/** Tag do canal instável: `v0.9.1-nightly.20261212.42`. */
+export const NIGHTLY_TAG = /^v?(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$/;
 
 export type Host =
   | { ok: true; triple: Triple; os: "macos" | "windows" }
@@ -50,6 +57,7 @@ export type InstallPlan = {
 export type PlanError = {
   code:
     | "no-release"
+    | "no-nightly"
     | "missing-asset"
     | "unsupported-host"
     | "windows-unpublished"
@@ -101,26 +109,80 @@ export function normalizeTag(tag: string): string {
   return tag.trim().replace(/^v/i, "");
 }
 
-export function compareSemver(a: string, b: string): number {
-  const pa = normalizeTag(a)
-    .split(".")
-    .map((n) => Number.parseInt(n, 10) || 0);
-  const pb = normalizeTag(b)
-    .split(".")
-    .map((n) => Number.parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length, 3);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da > db) return 1;
-    if (da < db) return -1;
+export type Semver = { core: [number, number, number]; pre: string[] };
+
+/** `v1.2.3` e `1.2.3-nightly.20261212.42`: números e prerelease, sem build metadata. */
+export function parseSemver(raw: string): Semver | null {
+  const match =
+    /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+      normalizeTag(raw),
+    );
+  if (!match) return null;
+  return {
+    core: [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)],
+    pre: match[4] ? match[4].split(".") : [],
+  };
+}
+
+function comparePrerelease(left: string[], right: string[]): number {
+  // Sem prerelease vem depois: 1.0.0 > 1.0.0-nightly.1.
+  if (left.length === 0 || right.length === 0) {
+    return left.length === right.length ? 0 : left.length === 0 ? 1 : -1;
+  }
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const a = left[i];
+    const b = right[i];
+    if (a === undefined) return -1;
+    if (b === undefined) return 1;
+    const numeric = /^\d+$/;
+    if (numeric.test(a) && numeric.test(b)) {
+      const difference = Number(a) - Number(b);
+      if (difference !== 0) return difference > 0 ? 1 : -1;
+    } else if (numeric.test(a) || numeric.test(b)) {
+      // Numérico vem antes do alfanumérico (regra do SemVer).
+      return numeric.test(a) ? -1 : 1;
+    } else if (a !== b) {
+      return a > b ? 1 : -1;
+    }
   }
   return 0;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    const difference = pa.core[i]! - pb.core[i]!;
+    if (difference !== 0) return difference > 0 ? 1 : -1;
+  }
+  return comparePrerelease(pa.pre, pb.pre);
 }
 
 export function isNewer(remoteTag: string, installed: string | null): boolean {
   if (!installed) return true;
   return compareSemver(remoteTag, installed) > 0;
+}
+
+/** `v0.9.1-nightly.20261212.42` → `[0, 9, 1, 20261212, 42]`; `null` fora do formato. */
+export function nightlyVersion(tag: string): number[] | null {
+  const match = NIGHTLY_TAG.exec(tag.trim());
+  return match ? match.slice(1).map(Number) : null;
+}
+
+/**
+ * O nightly do canal é a maior versão `-nightly.` publicada, não a mais recente
+ * por data: um rerun publica atrasado, e a comparação por versão é a única que
+ * não entrega um build velho. Prerelease sem o sufixo (preview) fica de fora.
+ */
+export function pickNightlyRelease(releases: GhRelease[]): GhRelease | null {
+  let best: GhRelease | null = null;
+  for (const release of releases) {
+    if (release.draft || !release.prerelease) continue;
+    if (!nightlyVersion(release.tag_name)) continue;
+    if (!best || compareSemver(release.tag_name, best.tag_name) > 0) best = release;
+  }
+  return best;
 }
 
 export function parseDigest(raw: string | null | undefined): string | undefined {
@@ -187,6 +249,17 @@ export function noReleaseError(): PlanError {
       `git clone ${CLONE_URL}`,
       "No Mac, depois do clone: cargo build --release -p tsuro && ./scripts/bundle-macos.sh",
       `Acompanhe: ${TRACKING_ISSUE}`,
+    ].join("\n"),
+  };
+}
+
+export function noNightlyError(): PlanError {
+  return {
+    code: "no-nightly",
+    message: [
+      "O canal nightly ainda não publicou um build.",
+      "Ele sai a cada ~6 h quando há commit novo na main: https://github.com/claudiumio/tsuro-pdf/releases",
+      "Para a versão estável: bun run install:tsuro -- --install",
     ].join("\n"),
   };
 }

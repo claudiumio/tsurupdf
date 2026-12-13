@@ -2,7 +2,9 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    # `!v*-nightly.*`: o canal instável (nightly.yml) cria um tag por build, e
+    # ele não pode disparar o pipeline estável.
+    tags: ["v*", "!v*-nightly.*"]
     # Toda merge na main passa pelo gate: só publica se a versão do Cargo.toml
     # ainda não tem release. Sem isso a release dependia de alguém lembrar de
     # disparar o workflow à mão (foi o que atrasou a v0.6.0).

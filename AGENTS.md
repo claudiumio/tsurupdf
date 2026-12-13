@@ -25,11 +25,13 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 - `.github/workflows/pr.yml` — same two commands on `pull_request` (macos-14, windows-latest)
 - `.github/workflows/review.yml` — rustfmt --check and clippy on `pull_request` (macos-14, tsuro + tsuro-sign only)
 - `.github/workflows/issues.yml` — `needs-triage` / `needs-info` on issue open and edit
+- `.github/workflows/nightly.yml` — canal instável: agenda de 30 min com gate de 6 h, `workflow_dispatch` com `dry_run`; PR que mexe no arquivo roda em dry-run
 - `cargo run -p tsuro -- public/samples/guia-folio.pdf` — manual check
 - `./scripts/bundle-macos.sh` — macOS `.app`
 - `powershell -File scripts/bundle-windows.ps1` — NSIS CurrentUser
 - `bun run install:tsuro` — instalador provisório (GitHub Releases)
-- `bun run test:install` — plano de install (fixtures, sem rede)
+- `bun run install:tsuro -- --nightly` — canal instável (maior prerelease `-nightly.`)
+- `bun run test:install` — plano de install e nightly (fixtures, sem rede)
 
 ## Code map (where new code goes)
 
@@ -47,12 +49,15 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 - `docs/design/04-bancada-visual.md` — como provar uma mudança de UI por número, sem olho (receita do `scripts/verify-toolbar.ts`)
 - `crates/tsuro/src/prefs.rs` — `theme=dark|light` prefs file (mirrors `recents_file()` pattern)
 - `crates/tsuro-sign/` — PDF + CMS signature engine (`SigError`, `CertificateInfo`)
-- `scripts/install-tsuro.ts` — instalador Bun (não entra no `.app`)
+- `scripts/install-tsuro.ts` — instalador Bun (não entra no `.app`); `--nightly` pega o maior `-nightly.` publicado
+- `scripts/nightly-release.ts` — versão `X.Y.(Z+1)-nightly.<aaaammdd>.<run>`, tag/nome e gate do nightly (`plan`, `apply`, `assert-order`)
+- `scripts/publish-nightly.sh` — publish do nightly (draft → assets → público), testado com `gh` stubado
 - `scripts/verify-toolbar.ts` — bancada visual: `--shot` recorta a área cliente do app, `--diff` conta e localiza pixels, `--probe` lê cor por ponto; ver `docs/design/04-bancada-visual.md`
 - `.github/workflows/pr.yml` — `cargo test` on pull_request
 - `.github/workflows/review.yml` — rustfmt --check and clippy on pull_request
 - `.github/workflows/issues.yml` — triage labels on issues
-- `.github/workflows/release.yml` — DMG + NSIS no tag `v*`
+- `.github/workflows/nightly.yml` — gate de 6 h + comparação com o último nightly, build macOS/Windows (dry-run no PR que mexe no arquivo) e publish em prerelease
+- `.github/workflows/release.yml` — DMG + NSIS no tag `v*` (exceto `v*-nightly.*`)
 - New viewer code → `crates/tsuro/...`; new signature code → `crates/tsuro-sign/...`. NEVER outside those two crates.
 
 ## Style (example beats prose)

@@ -1,0 +1,274 @@
+name: Nightly
+
+# Canal instável ao lado do estável, no desenho do t3code: um tick a cada meia
+# hora decide se publica, e só publica quando passaram 6 h desde o último
+# nightly e a main está à frente dele (~4 builds/dia). Cada build sai como
+# prerelease no seu próprio tag `v<versão>-nightly.<data>.<run>`, nunca como
+# `latest`; a release estável continua saindo só do `release.yml` (tag `v*`).
+on:
+  schedule:
+    # 8 e 38 de cada hora: foge do minuto cheio, quando o agendador do GitHub
+    # está mais ocupado. O gate é que decide o build, não o tick.
+    - cron: "8,38 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Só constrói e guarda os artefatos na run, sem criar release"
+        type: boolean
+        default: false
+  pull_request:
+    # O GitHub só aceita workflow_dispatch quando o arquivo está na default
+    # branch, então a prova do nightly antes do merge é este gatilho: um PR que
+    # mexe neste workflow roda o mesmo build em dry-run. Fica como guarda.
+    paths:
+      - ".github/workflows/nightly.yml"
+
+permissions:
+  contents: read
+
+# Um publisher por vez, nada cancela no meio: um run já começado termina com o
+# tag dele. O gate é que evita builds inúteis, não o cancelamento.
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plano
+    if: >-
+      github.repository == 'claudiumio/tsurupdf' &&
+      (github.event_name != 'schedule' || vars.PAUSE_NIGHTLY != 'true') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      reason: ${{ steps.plan.outputs.reason }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      name: ${{ steps.plan.outputs.name }}
+      previous_tag: ${{ steps.plan.outputs.previous_tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Versão, tag e gate
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'pull_request' && 'true' || inputs.dry_run }}
+          PAUSE_NIGHTLY: ${{ vars.PAUSE_NIGHTLY }}
+        run: bun scripts/nightly-release.ts plan
+      - name: Resumo
+        shell: bash
+        run: |
+          {
+            echo "### Nightly"
+            echo
+            echo "- versão: \`${{ steps.plan.outputs.version }}\`"
+            echo "- tag: \`${{ steps.plan.outputs.tag }}\`"
+            echo "- dry run: ${{ steps.plan.outputs.dry_run }}"
+            echo "- decisão: ${{ steps.plan.outputs.reason }}"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: macOS arm64
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      # O único ponto de versão do app é `crates/tsuro/Cargo.toml`: dele saem o
+      # `CARGO_PKG_VERSION` (Sobre/Configurações), o Info.plist e o NSIS.
+      - name: Versão nightly
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bun scripts/nightly-release.ts apply --version "$VERSION"
+      # Mesmo caminho do release.yml: o gate pdfium_binds_when_ci_requires_it
+      # exige a lib sob CI (baixa o asset e planta ao lado do binário de teste).
+      - name: Pdfium
+        shell: bash
+        env:
+          PDFIUM_RELEASE: chromium/8179
+        run: |
+          curl -fsSL --max-time 180 -o pdfium.tgz \
+            "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-mac-arm64.tgz"
+          mkdir -p pdfium-extract
+          tar xzf pdfium.tgz -C pdfium-extract
+          FOUND="$(find pdfium-extract -name 'libpdfium.dylib' -type f | head -n 1)"
+          test -n "$FOUND"
+          cargo test -p tsuro --lib --no-run -- --test-threads=1
+          for dest in target/debug/deps target/debug/Frameworks target/debug; do
+            mkdir -p "$dest"
+            cp "$FOUND" "$dest/libpdfium.dylib"
+          done
+      - name: Testes Rust
+        shell: bash
+        run: |
+          cargo test -p tsuro --lib -- --test-threads=1
+          cargo test -p tsuro-sign --lib
+      - name: Testes do instalador Bun
+        run: bun test scripts/install-tsuro
+      - name: Teste da bancada visual
+        run: bun test scripts/verify-toolbar.test.ts
+      - name: DMG
+        run: ./scripts/bundle-macos.sh
+      # Prova que a versão nightly chegou ao bundle e ao binário: o plist é o
+      # que o instalador e o updater leem, e o binário carrega o CARGO_PKG_VERSION
+      # que Sobre/Configurações mostram.
+      - name: Conferir a versão
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          PLIST="dist/TsuruPDF.app/Contents/Info.plist"
+          GOT="$(plutil -extract CFBundleShortVersionString raw "$PLIST")"
+          echo "Info.plist: $GOT"
+          test "$GOT" = "$VERSION"
+          grep -a -q -- "$VERSION" dist/TsuruPDF.app/Contents/MacOS/TsuruPDF
+          echo "binário: $VERSION"
+          ls -l "dist/TsuruPDF-$VERSION-aarch64-apple-darwin.dmg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-dmg
+          # Só o nome novo: a ponte do rename (TsuroPDF-*) é da 0.9.x estável.
+          path: dist/TsuruPDF-*-aarch64-apple-darwin.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # Mesmo contrato do release.yml: só assina quando os quatro valores existem.
+      SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Versão nightly
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bun scripts/nightly-release.ts apply --version "$VERSION"
+      - name: Pdfium
+        shell: bash
+        env:
+          PDFIUM_RELEASE: chromium/8179
+        run: |
+          curl -fsSL --max-time 180 -o pdfium.tgz \
+            "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-win-x64.tgz"
+          mkdir -p pdfium-extract
+          tar xzf pdfium.tgz -C pdfium-extract
+          FOUND="$(find pdfium-extract -name 'pdfium.dll' -type f | head -n 1)"
+          test -n "$FOUND"
+          cargo test -p tsuro --lib --no-run -- --test-threads=1
+          for dest in target/debug/deps target/debug; do
+            mkdir -p "$dest"
+            cp "$FOUND" "$dest/pdfium.dll"
+          done
+      - name: Testes Rust
+        shell: bash
+        run: |
+          cargo test -p tsuro --lib -- --test-threads=1
+          cargo test -p tsuro-sign --lib
+      - name: NSIS
+        run: choco install nsis -y --no-progress
+      - name: Instalador
+        run: powershell -ExecutionPolicy Bypass -File scripts/bundle-windows.ps1
+      - name: Conferir a versão
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          test -f "dist/TsuruPDF-$VERSION-x86_64-pc-windows-msvc-setup.exe"
+          grep -a -q -- "$VERSION" dist/windows/TsuruPDF.exe
+          echo "binário e instalador: $VERSION"
+          ls -l "dist/TsuruPDF-$VERSION-x86_64-pc-windows-msvc-setup.exe"
+      # Assinatura gratuita via SignPath Foundation, igual ao release.yml. Se um
+      # dia os quatro valores existirem, cada nightly espera a aprovação manual
+      # (exigência da SignPath) antes de publicar, como a stable.
+      - name: Subir instalador para assinatura
+        id: unsigned
+        if: env.SIGNPATH == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-nsis-unsigned
+          path: dist/TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe
+          if-no-files-found: error
+      - name: Assinar com SignPath Foundation
+        id: sign
+        if: env.SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/signed
+      - name: Publicar o instalador assinado
+        if: env.SIGNPATH == 'true'
+        shell: bash
+        run: |
+          if ! find dist/signed -name '*.exe' | grep -q .; then
+            for z in dist/signed/*.zip; do unzip -o -q "$z" -d dist/signed; done
+          fi
+          SIGNED="$(find dist/signed -name '*.exe' -type f | head -n 1)"
+          test -n "$SIGNED"
+          OUT="$(ls dist/TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe | head -n 1)"
+          cp "$SIGNED" "$OUT"
+          STATUS="$(powershell -NoProfile -Command "(Get-AuthenticodeSignature -FilePath '$OUT').Status")"
+          echo "$OUT: $STATUS"
+          test "$STATUS" = "Valid"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-nsis
+          path: dist/TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publicar
+    needs: [plan, macos, windows]
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      # Um rerun pode publicar depois de um nightly mais novo: recusa antes de
+      # criar tag.
+      - name: Ordem dos nightlies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: bun scripts/nightly-release.ts assert-order --tag "$TAG"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - name: Publicar release nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          NAME: ${{ needs.plan.outputs.name }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
+        run: bash scripts/publish-nightly.sh artifacts

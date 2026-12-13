@@ -1,0 +1,73 @@
+[
+  {
+    "tag_name": "v0.9.1-nightly.20261213.49",
+    "name": "TsuruPDF Nightly 0.9.1-nightly.20261213.49 (a1b2c3d)",
+    "prerelease": true,
+    "draft": false,
+    "published_at": "2026-12-13T12:08:44Z",
+    "assets": [
+      {
+        "name": "TsuruPDF-0.9.1-nightly.20261213.49-aarch64-apple-darwin.dmg",
+        "browser_download_url": "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.9.1-nightly.20261213.49/TsuruPDF-0.9.1-nightly.20261213.49-aarch64-apple-darwin.dmg",
+        "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      {
+        "name": "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe",
+        "browser_download_url": "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.9.1-nightly.20261213.49/TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe",
+        "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      {
+        "name": "SHA256SUMS",
+        "browser_download_url": "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.9.1-nightly.20261213.49/SHA256SUMS",
+        "digest": null
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.9.1-nightly.20261212.42",
+    "name": "TsuruPDF Nightly 0.9.1-nightly.20261212.42 (0f0e0d0)",
+    "prerelease": true,
+    "draft": false,
+    "published_at": "2026-12-12T18:08:31Z",
+    "assets": [
+      {
+        "name": "TsuruPDF-0.9.1-nightly.20261212.42-aarch64-apple-darwin.dmg",
+        "browser_download_url": "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.9.1-nightly.20261212.42/TsuruPDF-0.9.1-nightly.20261212.42-aarch64-apple-darwin.dmg",
+        "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      {
+        "name": "TsuruPDF-0.9.1-nightly.20261212.42-x86_64-pc-windows-msvc-setup.exe",
+        "browser_download_url": "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.9.1-nightly.20261212.42/TsuruPDF-0.9.1-nightly.20261212.42-x86_64-pc-windows-msvc-setup.exe",
+        "digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.9.1-preview.20261212.40",
+    "name": "TsuruPDF preview (0f0e0d0)",
+    "prerelease": true,
+    "draft": false,
+    "published_at": "2026-12-12T10:00:00Z",
+    "assets": [
+      {
+        "name": "TsuruPDF-0.9.1-preview.20261212.40-aarch64-apple-darwin.dmg",
+        "browser_download_url": "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.9.1-preview.20261212.40/TsuruPDF-0.9.1-preview.20261212.40-aarch64-apple-darwin.dmg",
+        "digest": null
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.9.0",
+    "name": "TsuruPDF v0.9.0",
+    "prerelease": false,
+    "draft": false,
+    "published_at": "2026-12-04T13:07:05Z",
+    "assets": [
+      {
+        "name": "TsuruPDF-0.9.0-aarch64-apple-darwin.dmg",
+        "browser_download_url": "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.9.0/TsuruPDF-0.9.0-aarch64-apple-darwin.dmg",
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  }
+]

@@ -75,6 +75,16 @@ Ainda não há build para Mac Intel nem Linux.
 
 **Code signing policy.** Quem assina uma release, como a assinatura é aprovada e o que ela garante ou não: [docs/code-signing.md](docs/code-signing.md).
 
+### Canal nightly (instável)
+
+O estável continua saindo só de tags `v*`. O nightly é uma segunda release, prerelease rolante, construída da `main` — até quatro vezes por dia, quando há commit novo e passaram pelo menos seis horas desde o último build:
+
+```bash
+bun run install:tsuro -- --nightly --install
+```
+
+Ele pega a prerelease `-nightly.<aaaammdd>.<run>` mais nova — a versão é o patch seguinte, a data UTC e o número da run do workflow, por exemplo `0.9.1-nightly.20261213.49` — confere o SHA-256 e instala do mesmo jeito que o estável. `--check` também funciona com `--nightly`. Builds nightly podem quebrar, não recebem correção e não têm suporte. Eles nunca viram `/releases/latest`, e a atualização dentro do app continua seguindo o canal estável, então para pegar o próximo nightly de uma instalação nightly é preciso rodar o instalador de novo.
+
 ## Atalhos
 
 `Cmd` no macOS, `Ctrl` nos outros sistemas, salvo menção. As teclas simples são ignoradas quando um campo de texto está focado.
