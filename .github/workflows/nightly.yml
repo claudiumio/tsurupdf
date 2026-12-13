@@ -27,9 +27,10 @@ permissions:
   contents: read
 
 # Um publisher por vez, nada cancela no meio: um run já começado termina com o
-# tag dele. O gate é que evita builds inúteis, não o cancelamento.
+# tag dele. O gate é que evita builds inúteis, não o cancelamento. Dry run de PR
+# tem grupo próprio: um PR iterando não pode ficar na frente do canal real.
 concurrency:
-  group: nightly
+  group: nightly-${{ github.event_name == 'pull_request' && 'dry-run' || 'channel' }}
   cancel-in-progress: false
 
 jobs:
