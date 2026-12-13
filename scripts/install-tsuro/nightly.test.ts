@@ -37,6 +37,11 @@ const fixtures = join(here, "../fixtures/releases");
 const resolver = join(repo, "scripts/nightly-release.ts");
 const publishScript = join(repo, "scripts/publish-nightly.sh");
 const hasBash = Bun.spawnSync(["bash", "--version"]).exitCode === 0;
+// O `gh` de mentira é um script bash sem extensão: o `Bun.spawn` do runner
+// Windows não o executa e cairia no `gh` de verdade (401). Os testes que
+// chamam o resolver direto ficam fora do Windows; o publish, que roda o stub
+// de dentro do bash, continua coberto lá.
+const canSpawnStubGh = hasBash && process.platform !== "win32";
 
 const mac = { ok: true as const, triple: "aarch64-apple-darwin" as const, os: "macos" as const };
 const win = { ok: true as const, triple: "x86_64-pc-windows-msvc" as const, os: "windows" as const };
@@ -190,7 +195,7 @@ function releaseSummary(tagName: string, publishedAt: string, isPrerelease = tru
 }
 
 describe("resolver no Actions", () => {
-  test.skipIf(!hasBash)("plan publica com commit novo e grava os outputs", () => {
+  test.skipIf(!canSpawnStubGh)("plan publica com commit novo e grava os outputs", () => {
     const stub = stubGh();
     try {
       writeFileSync(
@@ -224,7 +229,7 @@ describe("resolver no Actions", () => {
     }
   });
 
-  test.skipIf(!hasBash)("plan pula quando não há commit novo", () => {
+  test.skipIf(!canSpawnStubGh)("plan pula quando não há commit novo", () => {
     const stub = stubGh();
     try {
       writeFileSync(
@@ -251,7 +256,7 @@ describe("resolver no Actions", () => {
     }
   });
 
-  test.skipIf(!hasBash)("dry run em branch não exige a main", () => {
+  test.skipIf(!canSpawnStubGh)("dry run em branch não exige a main", () => {
     const stub = stubGh();
     try {
       writeFileSync(stub.releasesFile, JSON.stringify([]));
@@ -275,7 +280,7 @@ describe("resolver no Actions", () => {
     }
   });
 
-  test.skipIf(!hasBash)("dispatch real fora da main é recusado", () => {
+  test.skipIf(!canSpawnStubGh)("dispatch real fora da main é recusado", () => {
     const stub = stubGh();
     try {
       writeFileSync(stub.releasesFile, JSON.stringify([]));
@@ -294,7 +299,7 @@ describe("resolver no Actions", () => {
     }
   });
 
-  test.skipIf(!hasBash)("assert-order recusa publicar mais velho", () => {
+  test.skipIf(!canSpawnStubGh)("assert-order recusa publicar mais velho", () => {
     const stub = stubGh();
     try {
       writeFileSync(
@@ -404,6 +409,36 @@ describe("publish do nightly", () => {
       expect(notes).toContain("install:tsuro -- --nightly --install");
       expect(notes).toContain("What's Changed");
       expect(notes).toContain("compare/v0.9.1-nightly.20261212.42...v0.9.1-nightly.20261213.49");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasBash)("dry run monta os assets e imprime a nota sem tocar no GitHub", () => {
+    const f = fixture();
+    try {
+      const run = Bun.spawnSync(["bash", publishScript, "--dry-run", f.artifacts, f.out], {
+        cwd: f.root,
+        env: stubEnv(f.stub, {
+          GITHUB_SHA: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          TAG: "v0.9.1-nightly.20261213.49",
+          NAME: "TsuruPDF Nightly 0.9.1-nightly.20261213.49 (a1b2c3d)",
+          VERSION: "0.9.1-nightly.20261213.49",
+          PREVIOUS_TAG: "v0.9.1-nightly.20261212.42",
+          GITHUB_WORKSPACE: f.root,
+        }),
+      });
+      expect(run.stderr.toString()).toBe("");
+      expect(run.exitCode).toBe(0);
+      const log = readFileSync(f.stub.ghLog, "utf8");
+      expect(log).not.toContain("release create");
+      expect(log).not.toContain("release upload");
+      expect(log).not.toContain("release edit");
+      const stdout = run.stdout.toString();
+      expect(stdout).toContain("dry run: v0.9.1-nightly.20261213.49");
+      expect(stdout).toContain("TsuruPDF-0.9.1-nightly.20261213.49-aarch64-apple-darwin.dmg");
+      expect(stdout).toContain("SHA256SUMS");
+      expect(readdirSync(f.out)).toContain("SHA256SUMS");
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }

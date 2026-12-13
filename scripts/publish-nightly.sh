@@ -12,7 +12,11 @@
 #
 # Ambiente: GH_TOKEN, GITHUB_REPOSITORY, GITHUB_SHA, TAG, NAME, VERSION e
 # PREVIOUS_TAG (opcional, base das notas).
-# Uso: bash scripts/publish-nightly.sh [<pasta dos artefatos> [<pasta de saída>]]
+# Uso: bash scripts/publish-nightly.sh [--dry-run] [<pasta dos artefatos> [<pasta de saída>]]
+#
+# `--dry-run` monta os assets, o SHA256SUMS e a nota e imprime tudo, sem criar
+# tag nem release: é assim que o PR que mexe no workflow prova o publish antes
+# da main, onde a escrita de verdade acontece.
 set -euo pipefail
 
 : "${GH_TOKEN:?GH_TOKEN}"
@@ -23,6 +27,12 @@ set -euo pipefail
 : "${VERSION:?VERSION}"
 PREVIOUS_TAG="${PREVIOUS_TAG:-}"
 REPO=(-R "$GITHUB_REPOSITORY")
+
+DRY_RUN=false
+if [ "${1:-}" = "--dry-run" ]; then
+  DRY_RUN=true
+  shift
+fi
 
 WORKSPACE="${GITHUB_WORKSPACE:-$(pwd)}"
 ARTIFACTS="${1:-$WORKSPACE/artifacts}"
@@ -77,6 +87,15 @@ próximo build.
 SHA-256 em \`SHA256SUMS\`. Code signing policy:
 https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/code-signing.md
 EOF
+
+if [ "$DRY_RUN" = "true" ]; then
+  echo "dry run: $TAG não foi publicada"
+  echo "assets:"
+  ( cd "$OUT" && ls -1 )
+  echo "--- nota ---"
+  cat "$NOTES"
+  exit 0
+fi
 
 # Um rerun do mesmo run_number cai no mesmo tag: atualiza os assets em vez de
 # recriar tag ou release. Publicar, só no fim, com tudo no lugar.

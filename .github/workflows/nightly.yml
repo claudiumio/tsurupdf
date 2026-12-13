@@ -242,7 +242,10 @@ jobs:
   publish:
     name: Publicar
     needs: [plan, macos, windows]
-    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.dry_run != 'true'
+    # Em dry-run o job roda o publish inteiro contra os artefatos baixados e
+    # imprime a nota, mas não cria tag nem release: é a prova possível antes da
+    # main. A escrita de verdade só acontece na agenda/dispatch sem dry_run.
+    if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -271,4 +274,9 @@ jobs:
           NAME: ${{ needs.plan.outputs.name }}
           VERSION: ${{ needs.plan.outputs.version }}
           PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
-        run: bash scripts/publish-nightly.sh artifacts
+        run: |
+          if [ "${{ needs.plan.outputs.dry_run }}" = "true" ]; then
+            bash scripts/publish-nightly.sh --dry-run artifacts
+          else
+            bash scripts/publish-nightly.sh artifacts
+          fi
