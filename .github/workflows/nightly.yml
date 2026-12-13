@@ -25,6 +25,7 @@ on:
       - ".github/workflows/nightly.yml"
       - "scripts/nightly-release.ts"
       - "scripts/publish-nightly.sh"
+      - "scripts/bundle-linux.sh"
 
 permissions:
   contents: read

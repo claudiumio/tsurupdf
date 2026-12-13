@@ -64,10 +64,11 @@ Ou baixe o arquivo da release:
 
 - **Mac Apple Silicon** — `TsuruPDF-{versão}-aarch64-apple-darwin.dmg`. Abra o DMG e arraste TsuruPDF para Applications.
 - **Windows x64** — `TsuruPDF-{versão}-x86_64-pc-windows-msvc-setup.exe`. Instala em `%LOCALAPPDATA%\Programs\TsuruPDF`, sem admin. `/S` é a instalação silenciosa.
+- **Linux x86_64** — `TsuruPDF-{versão}-x86_64-unknown-linux-gnu.tar.xz`. Extraia e rode `TsuruPDF` da pasta (a biblioteca Pdfium vai junto), ou instale por usuário sem sudo: `bun run install:tsuro -- --install`. Bibliotecas de runtime que o binário precisa: `libcups.so.2` (impressão, ligada direto) e, no X11, `libxkbcommon-x11-0`.
 
 **Vindo do TsuroPDF.** O nome mudou para TsuruPDF e quem vem do 0.8.x atualiza sozinho nesta release: a release sai com os dois nomes, e o updater antigo baixa, confere a soma e instala. No Mac o app fica com a pasta de antes (`TsuroPDF.app`) até você arrastar o novo do DMG; no Windows o instalador remove a instalação antiga, corrige o atalho e reabre o TsuruPDF sozinho. Tema, recentes, favoritos e posições de leitura são migrados automaticamente.
 
-Ainda não há build para Mac Intel nem Linux.
+Ainda não há build para Mac Intel.
 
 **Primeira abertura no Mac.** A assinatura é ad-hoc (sem Apple Developer Program). O Gatekeeper avisa: clique com o botão direito em TsuruPDF → Abrir.
 

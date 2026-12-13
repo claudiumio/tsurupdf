@@ -123,6 +123,18 @@ describe("publish da release", () => {
     }
   });
 
+  test.skipIf(!hasBash)("sem o tarball Linux o publish falha antes de criar a release", () => {
+    const f = fixture();
+    try {
+      rmSync(join(f.artifacts, tarball));
+      const run = publish(f);
+      expect(run.exitCode).not.toBe(0);
+      expect(readFileSync(f.ghLog, "utf8")).not.toContain("release create");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
   test.skipIf(!hasBash)("nota do Windows assinado diz que o editor aparece identificado", () => {
     const f = fixture();
     try {

@@ -293,20 +293,51 @@ async function installWindows(exe: string): Promise<void> {
   console.log("Instalador NSIS (/S) concluído.");
 }
 
-async function installLinux(tarball: string): Promise<void> {
+/** Versão embutida no nome do asset (`TsuruPDF-<versão>-<triple>.tar.xz`). */
+export function linuxVersionFromAsset(assetName: string): string | null {
+  const match = /^TsuruPDF-(.+)-x86_64-unknown-linux-gnu\.tar\.xz$/.exec(assetName);
+  return match?.[1] ?? null;
+}
+
+export async function installLinux(tarball: string, assetName: string): Promise<void> {
   const dataDir = linuxDataDir();
   const dest = join(dataDir, LINUX_APP_DEST);
+  const version = linuxVersionFromAsset(assetName);
+  if (!version) throw new Error(`Nome de asset Linux inesperado: ${assetName}`);
   await mkdir(dest, { recursive: true });
+  // Upgrade: remove as instalações anteriores antes de extrair, como o
+  // installMac faz com o .app antigo. A pasta nova é derivada da versão do
+  // plano, nunca de readdir (cuja ordem não é contrato).
+  for (const entry of await readdir(dest)) {
+    if (entry.startsWith("TsuruPDF-")) {
+      await rm(join(dest, entry), { recursive: true, force: true });
+    }
+  }
   await run(["tar", "-xJf", tarball, "-C", dest]);
-  const versioned = (await readdir(dest)).find((name) => name.startsWith("TsuruPDF-"));
-  if (!versioned) throw new Error("O tarball não contém a pasta TsuruPDF-<versão>."); 
-  const appDir = join(dest, versioned);
-  const version = versioned.slice("TsuruPDF-".length);
+  const appDir = join(dest, `TsuruPDF-${version}`);
+  const { access } = await import("node:fs/promises");
+  try {
+    await access(join(appDir, "TsuruPDF"));
+  } catch {
+    throw new Error("O tarball não contém a pasta TsuruPDF-<versão>.");
+  }
   let desktop = await readFile(join(appDir, "tsurupdf.desktop"), "utf8");
   desktop = desktop.replace(
     /^Exec=TsuruPDF /m,
     `Exec=${join(appDir, "TsuruPDF")} `,
   );
+  // O tarball traz o ícone; ele vai para hicolor por usuário e o .desktop
+  // aponta para o arquivo instalado (nome temático continua absoluto).
+  const iconSrc = join(appDir, "tsurupdf.png");
+  try {
+    const icon = await readFile(iconSrc);
+    const iconsDir = join(dataDir, "icons", "hicolor", "512x512", "apps");
+    await mkdir(iconsDir, { recursive: true });
+    await writeFile(join(iconsDir, "tsurupdf.png"), icon);
+    desktop = desktop.replace(/^Icon=.*$/m, "Icon=tsurupdf");
+  } catch {
+    // Tarball sem ícone: mantém o Icon temático, sem quebrar a instalação.
+  }
   if (!/^X-TsuruPDF-Version=/m.test(desktop)) {
     desktop += `\nX-TsuruPDF-Version=${version}\n`;
   }
@@ -378,7 +409,7 @@ async function main() {
     if (plan.os === "macos") {
       await installMac(dest);
     } else if (plan.os === "linux") {
-      await installLinux(dest);
+      await installLinux(dest, plan.assetName);
     } else {
       await installWindows(dest);
     }
@@ -387,10 +418,14 @@ async function main() {
   }
 }
 
-await mkdir(tmpdir(), { recursive: true });
-try {
-  await main();
-} catch (err) {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
+// O teste importa installLinux/linuxVersionFromAsset sem rodar o CLI.
+const invokedDirectly = import.meta.main;
+if (invokedDirectly) {
+  await mkdir(tmpdir(), { recursive: true });
+  try {
+    await main();
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
 }

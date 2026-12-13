@@ -4,7 +4,8 @@
 # Saída:
 #   dist/TsuruPDF-{versão}-x86_64-unknown-linux-gnu.tar.xz
 #   (dentro: TsuruPDF-{versão}/TsuruPDF, TsuruPDF-{versão}/libpdfium.so,
-#    TsuruPDF-{versão}/tsurupdf.desktop, TsuruPDF-{versão}/LICENSE)
+#    TsuruPDF-{versão}/tsurupdf.desktop, TsuruPDF-{versão}/tsurupdf.png,
+#    TsuruPDF-{versão}/LICENSE)
 #
 # O engine procura a lib ao lado do binário por caminho absoluto ao
 # current_exe (pdfium_candidates_for), então nenhuma lib entra no loader do
@@ -47,6 +48,16 @@ mkdir -p "$STAGE"
 cp "$TARGET_DIR/release/TsuruPDF" "$STAGE/TsuruPDF"
 cp "$ROOT/libpdfium.so" "$STAGE/libpdfium.so"
 cp "$ROOT/LICENSE" "$STAGE/LICENSE"
+# Ícone temático: o instalador copia para hicolor por usuário.
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$ROOT/public/tsuru-app-icon-1024.png" "$STAGE/tsurupdf.png" <<'PY_EOF'
+import sys
+from PIL import Image
+Image.open(sys.argv[1]).resize((512, 512)).save(sys.argv[2])
+PY_EOF
+else
+  cp "$ROOT/public/tsuru-app-icon-1024.png" "$STAGE/tsurupdf.png"
+fi
 cat >"$STAGE/tsurupdf.desktop" <<DESKTOP_EOF
 [Desktop Entry]
 Type=Application
