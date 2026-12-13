@@ -48,8 +48,9 @@ mkdir -p "$STAGE"
 cp "$TARGET_DIR/release/TsuruPDF" "$STAGE/TsuruPDF"
 cp "$ROOT/libpdfium.so" "$STAGE/libpdfium.so"
 cp "$ROOT/LICENSE" "$STAGE/LICENSE"
-# Ícone temático: o instalador copia para hicolor por usuário.
-if command -v python3 >/dev/null 2>&1; then
+# Ícone temático: o instalador copia para hicolor por usuário. Sem Pillow
+# no runner, copia o mestre 1024 — o instalador o instala como está.
+if python3 -c "import PIL.Image" 2>/dev/null; then
   python3 - "$ROOT/public/tsuru-app-icon-1024.png" "$STAGE/tsurupdf.png" <<'PY_EOF'
 import sys
 from PIL import Image
