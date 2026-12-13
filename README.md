@@ -83,7 +83,7 @@ Stable keeps shipping from `v*` tags only. Nightly is a second, rolling prerelea
 bun run install:tsuro -- --nightly --install
 ```
 
-It picks the newest `-nightly.<yyyymmdd>.<run>` prerelease — the version is the next patch, the UTC date and the workflow run number, for example `0.9.1-nightly.20261213.49` — verifies the SHA-256 and installs the same way as stable. `--check` works with `--nightly` as well. Nightly builds can be broken, receive no fixes, and are not supported. They never become `/releases/latest`, and the in-app update keeps following the stable channel, so a nightly install gets the next build by running the installer again.
+It picks the newest `-nightly.<yyyymmdd>.<run>` prerelease — the version is the next patch, the UTC date and the workflow run number, for example `0.9.1-nightly.20261213.49` — verifies the SHA-256 and installs the same way as stable. `--check` accepts `--nightly` too, and it compares real SemVer: a stable `0.9.1` that is already installed is not older than `0.9.1-nightly.x`. Nightly builds can be broken, receive no fixes, and are not supported. They never become `/releases/latest`. A nightly install does not update from inside the app: the update check only understands stable versions, so a nightly build never gets an update offer — not even when the next stable ships. To move to the next nightly, or back to stable, run the installer again.
 
 ## Shortcuts
 

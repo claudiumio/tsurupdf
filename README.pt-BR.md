@@ -83,7 +83,7 @@ O estável continua saindo só de tags `v*`. O nightly é uma segunda release, p
 bun run install:tsuro -- --nightly --install
 ```
 
-Ele pega a prerelease `-nightly.<aaaammdd>.<run>` mais nova — a versão é o patch seguinte, a data UTC e o número da run do workflow, por exemplo `0.9.1-nightly.20261213.49` — confere o SHA-256 e instala do mesmo jeito que o estável. `--check` também funciona com `--nightly`. Builds nightly podem quebrar, não recebem correção e não têm suporte. Eles nunca viram `/releases/latest`, e a atualização dentro do app continua seguindo o canal estável, então para pegar o próximo nightly de uma instalação nightly é preciso rodar o instalador de novo.
+Ele pega a prerelease `-nightly.<aaaammdd>.<run>` mais nova — a versão é o patch seguinte, a data UTC e o número da run do workflow, por exemplo `0.9.1-nightly.20261213.49` — confere o SHA-256 e instala do mesmo jeito que o estável. `--check` também aceita `--nightly`, e compara SemVer de verdade: um estável `0.9.1` já instalado não é mais velho que `0.9.1-nightly.x`. Builds nightly podem quebrar, não recebem correção e não têm suporte. Eles nunca viram `/releases/latest`. Uma instalação nightly não se atualiza por dentro do app: a checagem de atualização só entende versão estável, então um build nightly nunca recebe convite de atualização — nem quando o próximo estável sai. Para pegar o próximo nightly, ou voltar ao estável, rode o instalador de novo.
 
 ## Atalhos
 

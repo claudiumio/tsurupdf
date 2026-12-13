@@ -19,9 +19,12 @@ on:
   pull_request:
     # O GitHub só aceita workflow_dispatch quando o arquivo está na default
     # branch, então a prova do nightly antes do merge é este gatilho: um PR que
-    # mexe neste workflow roda o mesmo build em dry-run. Fica como guarda.
+    # mexe neste workflow ou nos scripts que ele roda executa o mesmo build em
+    # dry-run. Fica como guarda.
     paths:
       - ".github/workflows/nightly.yml"
+      - "scripts/nightly-release.ts"
+      - "scripts/publish-nightly.sh"
 
 permissions:
   contents: read

@@ -219,9 +219,14 @@ describe("resolver no Actions", () => {
       expect(run.stderr.toString()).toBe("");
       expect(run.exitCode).toBe(0);
       const lines = readFileSync(output, "utf8").trim().split("\n");
+      // A base sai do manifesto real, não de um literal: o bump de versão de
+      // cada release estável não pode quebrar este teste (ele roda no pr.yml e
+      // no job macOS do nightly) e parar o canal.
+      const manifest = readFileSync(join(repo, "crates/tsuro/Cargo.toml"), "utf8");
+      const base = nextBaseVersion(manifestVersion(manifest));
       expect(lines).toContain("run=true");
-      expect(lines).toContain("version=0.9.1-nightly.20261213.49");
-      expect(lines).toContain("tag=v0.9.1-nightly.20261213.49");
+      expect(lines).toContain(`version=${base}-nightly.20261213.49`);
+      expect(lines).toContain(`tag=v${base}-nightly.20261213.49`);
       expect(lines).toContain("previous_tag=v0.9.1-nightly.20261212.42");
       expect(lines).toContain("dry_run=false");
     } finally {
@@ -469,6 +474,29 @@ describe("publish do nightly", () => {
       const run = publish(f);
       expect(run.exitCode).not.toBe(0);
       expect(readFileSync(f.stub.ghLog, "utf8")).not.toContain("release create");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasBash)("ignora o artefato sem assinatura da SignPath", () => {
+    const f = fixture();
+    try {
+      // `nightly-nsis-unsigned` é só entrada da SignPath e traz um arquivo com
+      // o mesmo basename do assinado: o que publica é o de `nightly-nsis`.
+      const unsigned = join(f.artifacts, "nightly-nsis-unsigned");
+      mkdirSync(unsigned, { recursive: true });
+      writeFileSync(
+        join(unsigned, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe"),
+        "unsigned",
+      );
+      const run = publish(f);
+      expect(run.exitCode).toBe(0);
+      const exe = readFileSync(
+        join(f.out, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe"),
+        "utf8",
+      );
+      expect(exe).toBe("exe");
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }
