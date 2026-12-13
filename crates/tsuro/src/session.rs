@@ -14802,6 +14802,62 @@ mod tests {
         }
     }
 
+    /// D5 travado: fechar (Esc) e reabrir o diálogo no MESMO documento
+    /// restaura intervalo/cópias/orientação/marcações; um documento novo
+    /// abre no padrão. Antes desta rodada, provado só visualmente
+    /// (TSUR-69); o caminho é o `print_prefs` do `Ready`.
+    #[test]
+    fn print_dialog_choices_survive_reopen_in_the_same_document() {
+        use crate::print::{PrintMarks, PrintOrientation};
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        apply(&mut session, Message::OpenPrintDialog);
+        apply(&mut session, Message::PrintSetRangeMode(RangeMode::Custom));
+        apply(&mut session, Message::PrintSetFromInput("2".into()));
+        apply(&mut session, Message::PrintSetToInput("3".into()));
+        apply(&mut session, Message::PrintCopiesPlus);
+        apply(&mut session, Message::PrintCopiesPlus);
+        apply(
+            &mut session,
+            Message::PrintSetOrientation(PrintOrientation::Landscape),
+        );
+        apply(&mut session, Message::PrintSetMarks(PrintMarks::Omit));
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(
+            active_ready(&session).print_dialog.is_none(),
+            "o Esc fechou o diálogo"
+        );
+        apply(&mut session, Message::OpenPrintDialog);
+        let dialog = active_ready(&session)
+            .print_dialog
+            .as_ref()
+            .expect("o diálogo reabriu");
+        assert_eq!(dialog.range_mode, RangeMode::Custom);
+        assert_eq!(dialog.from_input, "2");
+        assert_eq!(dialog.to_input, "3");
+        assert_eq!(dialog.copies, 3);
+        assert_eq!(dialog.orientation, PrintOrientation::Landscape);
+        assert_eq!(dialog.marks, PrintMarks::Omit);
+        // Documento novo nasce no padrão: sem prefs herdadas da aba anterior.
+        let Some(other) = sample_ready() else {
+            return;
+        };
+        assert!(
+            other.print_prefs.is_none(),
+            "documento novo nasce sem prefs"
+        );
+        let _ = session.begin_open(OpenSource::Path(sample_pdf()));
+        session.finish_open(Ok(other));
+        apply(&mut session, Message::OpenPrintDialog);
+        let dialog = active_ready(&session)
+            .print_dialog
+            .as_ref()
+            .expect("o diálogo abriu no documento novo");
+        assert_eq!(dialog.range_mode, RangeMode::All);
+        assert_eq!(dialog.copies, 1);
+        assert_eq!(dialog.orientation, PrintOrientation::Auto);
+        assert_eq!(dialog.marks, PrintMarks::Include);
+    }
+
     /// O `text_input` do iced 0.13 devolve `Captured` para toda tecla com o
     /// campo focado (menos Tab e ↑/↓). Os comandos de documento têm de passar
     /// por cima disso; copiar/colar e desfazer ficam no campo (#CLA-69).
@@ -18015,6 +18071,27 @@ mod tests {
             Status::Captured
         )
         .is_none());
+        // Espaço/D6: com foco no documento (Ignored, sem modificador)
+        // pagina para a frente; com campo focado (Captured) é texto e não
+        // pagina; com Shift a guarda de modificadores barra. As três
+        // classes travadas — a sonda da rodada 4 virou asserção (#288).
+        assert!(matches!(
+            keyboard_message(
+                Key::Named(Named::Space),
+                Modifiers::default(),
+                Status::Ignored
+            ),
+            Some(Message::Nav(NavCmd::Next))
+        ));
+        assert!(keyboard_message(
+            Key::Named(Named::Space),
+            Modifiers::default(),
+            Status::Captured
+        )
+        .is_none());
+        assert!(
+            keyboard_message(Key::Named(Named::Space), Modifiers::SHIFT, Status::Ignored).is_none()
+        );
     }
 
     #[test]

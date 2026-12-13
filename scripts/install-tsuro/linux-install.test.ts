@@ -240,6 +240,53 @@ describe("installLinux (upgrade)", () => {
         ).rejects.toThrow("tsurupdf.desktop");
         expect(readdirSync(dest)).toEqual([`TsuruPDF-${v1}`]);
         expect(readFileSync(join(dest, `TsuruPDF-${v1}`, "TsuruPDF"), "utf8")).toBe(`bin-${v1}`);
+        // Exec= com aspas literais também é rejeitado: o primeiro token tem
+        // de ser exatamente `TsuruPDF`, sem aspas. Antes o instalador
+        // aceitava e reescrevia um atalho relativo silenciosamente — launcher
+        // que resolve por PATH quebrava no primeiro clique.
+        const stage3 = join(root, `stage-quoted-exec-${v2}`);
+        const dir3 = join(stage3, `TsuruPDF-${v2}`);
+        mkdirSync(dir3, { recursive: true });
+        writeFileSync(join(dir3, "TsuruPDF"), `bin-${v2}`);
+        chmodSync(join(dir3, "TsuruPDF"), 0o755);
+        writeFileSync(join(dir3, "libpdfium.so"), "so");
+        writeFileSync(
+          join(dir3, "tsurupdf.desktop"),
+          '[Desktop Entry]\nType=Application\nName=TsuruPDF\nExec="TsuruPDF" %F\n',
+        );
+        const bad3 = join(root, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+        expect(Bun.spawnSync(["tar", "-cJf", bad3, "-C", stage3, `TsuruPDF-${v2}`]).exitCode).toBe(0);
+        await expect(
+          installLinux(bad3, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`),
+        ).rejects.toThrow("tsurupdf.desktop");
+        expect(readdirSync(dest)).toEqual([`TsuruPDF-${v1}`]);
+        expect(
+          readFileSync(join(dataHome, "applications", "tsurupdf.desktop"), "utf8"),
+        ).toBe(desktopV1);
+        // Exec=TsuruPDF pelado (sem %F): a reescrita para o absoluto é
+        // obrigatória e verificada antes do swap — o atalho instalado tem
+        // de constar como caminho absoluto, nunca relativo silencioso.
+        const stage4 = join(root, `stage-bare-exec-${v2}`);
+        const dir4 = join(stage4, `TsuruPDF-${v2}`);
+        mkdirSync(dir4, { recursive: true });
+        writeFileSync(join(dir4, "TsuruPDF"), `bin-${v2}`);
+        chmodSync(join(dir4, "TsuruPDF"), 0o755);
+        writeFileSync(join(dir4, "libpdfium.so"), "so");
+        writeFileSync(
+          join(dir4, "tsurupdf.desktop"),
+          "[Desktop Entry]\nType=Application\nName=TsuruPDF\nExec=TsuruPDF\nIcon=tsurupdf\n",
+        );
+        const bare = join(root, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+        expect(Bun.spawnSync(["tar", "-cJf", bare, "-C", stage4, `TsuruPDF-${v2}`]).exitCode).toBe(0);
+        await installLinux(bare, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+        const installedDesktop = readFileSync(
+          join(dataHome, "applications", "tsurupdf.desktop"),
+          "utf8",
+        );
+        expect(installedDesktop).toContain(
+          `Exec=${join(dest, `TsuruPDF-${v2}`, "TsuruPDF")} %F`,
+        );
+        expect(installedDesktop).not.toMatch(/^Exec=TsuruPDF\b/m);
       } finally {
         if (prev === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = prev;

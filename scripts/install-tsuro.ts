@@ -303,6 +303,10 @@ async function installWindows(exe: string): Promise<void> {
   console.log("Instalador NSIS (/S) concluído.");
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** Versão embutida no nome do asset (`TsuruPDF-<versão>-<triple>.tar.xz`). */
 export function linuxVersionFromAsset(assetName: string): string | null {
   const match = /^TsuruPDF-(.+)-x86_64-unknown-linux-gnu\.tar\.xz$/.exec(assetName);
@@ -332,17 +336,29 @@ export async function installLinux(tarball: string, assetName: string): Promise<
     }
     let desktop = await readFile(join(stagedApp, "tsurupdf.desktop"), "utf8");
     // O .desktop precisa ser ao menos um entry que o launcher aceite: grupo
-    // [Desktop Entry] e um Exec= cujo primeiro token é o binário staged.
-    // Sem isso a pasta entraria no swap e o atalho ficaria quebrado para
-    // sempre — a mesma classe de falha que a validação do binário já barra.
+    // [Desktop Entry] e um Exec= cujo primeiro token é EXATAMENTE o nome
+    // binário `TsuruPDF` — sem aspas, sem caminho — seguido de %F ou de
+    // nada (args são tokenizados pelo launcher, então só o token 1 tem
+    // de ser o nosso). `Exec="TsuruPDF" %F` (aspas literais) e
+    // `Exec=/outro/caminho` são rejeitados de cara; `Exec=TsuruPDF` pelado
+    // passa nesta checagem, mas a reescrita para o caminho absoluto é
+    // OBRIGATÓRIA e verificada abaixo, antes do swap: se o Exec não virar
+    // absoluto, a instalação aborta com o antigo intacto — atalho relativo
+    // nunca é instalado em silêncio.
     if (
       !/^\[Desktop Entry\]\s*$/m.test(desktop) ||
-      !/^Exec=(?:"(?:[^"\\]|\\.)*"|\S+)\s*(?:\s|$)/m.test(desktop) ||
-      !/^Exec=(?:"(?:[^"\\]|\\.)*"|TsuruPDF)(?:\s|$)/m.test(desktop)
+      !/^Exec=TsuruPDF(?:\s+%F)?\s*$/m.test(desktop)
     ) {
       throw new Error(
-        "O tarball não contém um tsurupdf.desktop válido ([Desktop Entry] e Exec= para o binário).",
+        "O tarball não contém um tsurupdf.desktop válido ([Desktop Entry] e Exec=TsuruPDF [%F]).",
       );
+    }
+    desktop = desktop.replace(
+      /^Exec=TsuruPDF(?:\s+%F)?\s*$/m,
+      `Exec=${join(dest, `TsuruPDF-${version}`, "TsuruPDF")} %F`,
+    );
+    if (!new RegExp(`^Exec=${escapeRegExp(join(dest, `TsuruPDF-${version}`, "TsuruPDF"))} %F$`, "m").test(desktop)) {
+      throw new Error("A reescrita do Exec= não produziu o caminho absoluto esperado.");
     }
     // O binário é validado executável; a lib que ele carrega ao lado também
     // precisa estar lá, senão o app abre mas o pdfium vira PDFIUM_MISSING.
@@ -373,10 +389,6 @@ export async function installLinux(tarball: string, assetName: string): Promise<
         await rm(join(dest, entry), { recursive: true, force: true });
       }
     }
-    desktop = desktop.replace(
-      /^Exec=TsuruPDF /m,
-      `Exec=${join(appDir, "TsuruPDF")} `,
-    );
     // O tarball traz o ícone; ele vai para hicolor por usuário e o .desktop
     // aponta para o arquivo instalado (nome temático continua absoluto).
     const iconSrc = join(appDir, "tsurupdf.png");
