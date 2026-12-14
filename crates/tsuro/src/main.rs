@@ -10,6 +10,22 @@ mod macos_window;
 mod native_open;
 
 fn main() -> iced::Result {
+    // Sem sessão gráfica o iced/winit panica com stack cru (exit 134);
+    // avisar em texto claro e sair 1 é o primeiro contato de quem roda
+    // o pacote Linux num terminal sem DISPLAY.
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+        if !has_display {
+            eprintln!(
+                "TsuruPDF: nenhuma sessão gráfica detectada (WAYLAND_DISPLAY e DISPLAY vazios). \
+                 Abra o aplicativo dentro de uma sessão Wayland ou X11."
+            );
+            std::process::exit(1);
+        }
+    }
     let session = match std::env::args().nth(1) {
         Some(path) => Session::open_path(PathBuf::from(path)),
         None => Session::empty(),
