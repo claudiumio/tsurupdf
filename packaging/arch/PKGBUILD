@@ -1,0 +1,47 @@
+# TsuruPDF para Arch Linux / Omarchy.
+#
+# Fonte: o tarball publicado na GitHub Release. O pacote so reparte o
+# artefato -- binario em /usr/lib/tsurupdf ao lado da libpdfium.so (o
+# engine procura a lib por caminho absoluto ao lado do exe, sem rpath),
+# atalho freedesktop, icone e LICENSE. Nada e compilado aqui.
+#
+# Bump por release (quem publica a tag):
+#   1. pkgver = versao sem o 'v'
+#   2. updpkgsums   (atualiza sha256sums a partir da release publicada)
+#   3. makepkg --printsrcinfo > .SRCINFO && git add PKGBUILD .SRCINFO
+# Antes do primeiro publish real, rode o passo 2 contra a release
+# v<pkgver> publicada; o sha abaixo e marcador ate la.
+pkgname=tsurupdf
+pkgver=0.9.1
+pkgrel=1
+pkgdesc="Leitor de PDF rapido e leve (ler, anotar, marcar, imprimir)"
+arch=('x86_64')
+url="https://github.com/claudiumio/tsurupdf"
+license=('MIT')
+# depends a partir do binario real (ldd/readelf/strings do tarball
+# x86_64-unknown-linux-gnu): NEEDED direto = libcups.so.2, libgcc_s.so.1,
+# libm.so.6, libc.so.6 -> cups, gcc-libs. O resto e dlopen do
+# winit/iced (Wayland primeiro, X11 depois) e do wgpu: libxkbcommon,
+# libxkbcommon-x11, libwayland-client/egl, libEGL/libGL (libglvnd), o
+# loader Vulkan e o driver mesa que o wgpu usa em runtime. libpdfium.so
+# so precisa de pthread/m/gcc/glibc.
+depends=('cups' 'gcc-libs' 'libglvnd' 'wayland' 'libxkbcommon'
+         'libxkbcommon-x11' 'mesa' 'vulkan-icd-loader')
+source=("${url}/releases/download/v${pkgver}/TsuruPDF-${pkgver}-x86_64-unknown-linux-gnu.tar.xz")
+sha256sums=('REPLACE_WITH_RELEASE_SHA256')
+
+package() {
+  local dir="${srcdir}/TsuruPDF-${pkgver}"
+  install -Dm755 "${dir}/TsuruPDF" "${pkgdir}/usr/lib/tsurupdf/TsuruPDF"
+  install -Dm644 "${dir}/libpdfium.so" "${pkgdir}/usr/lib/tsurupdf/libpdfium.so"
+  install -Dm644 "${dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${dir}/tsurupdf.png" "${pkgdir}/usr/share/pixmaps/tsurupdf.png"
+  install -Dm644 "${dir}/tsurupdf.desktop" "${pkgdir}/usr/share/applications/tsurupdf.desktop"
+  # O .desktop do tarball tem Exec=TsuruPDF (nome no PATH, para a
+  # instalacao por-usuario do instalador Bun). Aqui o binario mora em
+  # /usr/lib/tsurupdf/ porque o engine procura a libpdfium ao lado do
+  # exe; logo o Exec precisa ser esse caminho absoluto.
+  sed -i "s|^Exec=TsuruPDF|Exec=/usr/lib/tsurupdf/TsuruPDF|" "${pkgdir}/usr/share/applications/tsurupdf.desktop"
+  install -d "${pkgdir}/usr/bin"
+  ln -sf /usr/lib/tsurupdf/TsuruPDF "${pkgdir}/usr/bin/tsurupdf"
+}
