@@ -2557,10 +2557,29 @@ pub struct SettingsPanel {
     /// sucedido no canal escolhido instala a versão dele, inclusive uma mais
     /// antiga. Falha de rede mantém a troca pendente para o "Tentar de novo".
     pub(crate) switch_pending: bool,
+    /// Passo atrás à espera de confirmação (mesmo padrão do `forget_ask`):
+    /// com a pergunta aberta nada é baixado, e a troca de canal que a pediu
+    /// volta ao canal anterior se a pessoa cancelar.
+    pub(crate) downgrade_ask: Option<StepBackAsk>,
+    /// Tag cuja descida já foi confirmada: o "Tentar de novo" de uma
+    /// instalação que falhou não pergunta outra vez.
+    pub(crate) downgrade_ok: Option<String>,
     /// Configurações → Recuperação: "Esquecer diários" pede confirmação antes.
     pub(crate) forget_ask: bool,
     /// Resultado do último "Esquecer diários de recuperação".
     pub(crate) forget_status: Option<String>,
+}
+
+/// Pergunta antes de trocar a versão instalada por uma anterior: a oferta de
+/// "Voltar para" e a troca de canal que desce um degrau passam por aqui.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepBackAsk {
+    /// Versão para a qual a instalação desce.
+    pub tag: String,
+    /// Canal que estava escolhido antes do clique no seletor: cancelar
+    /// desfaz a troca. `None` quando a pergunta veio da oferta, que não muda
+    /// o canal.
+    pub revert_to: Option<Channel>,
 }
 
 impl SettingsPanel {
@@ -3593,6 +3612,10 @@ pub enum Message {
     UpdateChecked(Channel, Result<String, String>),
     /// Configurações → Atualizar agora: baixa e instala a tag.
     InstallUpdate(String),
+    /// Configurações → pergunta de passo atrás: "Instalar <tag>" confirmado.
+    ConfirmDowngrade,
+    /// "Cancelar" na pergunta de passo atrás: nada muda.
+    CancelDowngrade,
     UpdateInstalled(String, Result<PathBuf, UpdateError>),
     /// Fecha a janela (com a pergunta de marcações não salvas) e reabre o
     /// app já atualizado.
@@ -5050,6 +5073,20 @@ impl Session {
                     && switch_installs(current, &tag, channel)
                 {
                     settings.switch_pending = false;
+                    if step_back_needs_ask(settings, current, &tag) {
+                        // A troca desce um degrau: pergunta antes, com o canal
+                        // que a pediu guardado para desfazê-la no cancelar.
+                        let revert_to = match channel {
+                            Channel::Stable => Channel::Nightly,
+                            Channel::Nightly => Channel::Stable,
+                        };
+                        settings.downgrade_ask = Some(StepBackAsk {
+                            tag,
+                            revert_to: Some(revert_to),
+                        });
+                        settings.update = UpdateState::Idle;
+                        return Task::none();
+                    }
                     settings.update = UpdateState::Installing(tag.clone());
                     return Task::perform(install_update(tag.clone()), move |result| {
                         Message::UpdateInstalled(tag.clone(), result)
@@ -5066,10 +5103,50 @@ impl Session {
                 Task::none()
             }
             Message::InstallUpdate(tag) => {
-                self.settings_mut().update = UpdateState::Installing(tag.clone());
+                let current = env!("CARGO_PKG_VERSION");
+                let settings = self.settings_mut();
+                if step_back_needs_ask(settings, current, &tag) {
+                    settings.downgrade_ask = Some(StepBackAsk {
+                        tag,
+                        revert_to: None,
+                    });
+                    return Task::none();
+                }
+                settings.update = UpdateState::Installing(tag.clone());
                 Task::perform(install_update(tag.clone()), move |result| {
                     Message::UpdateInstalled(tag.clone(), result)
                 })
+            }
+            Message::ConfirmDowngrade => {
+                let Some(ask) = self.settings_mut().downgrade_ask.take() else {
+                    return Task::none();
+                };
+                // O portão já passou: este é o único caminho para uma tag
+                // anterior à instalada.
+                let settings = self.settings_mut();
+                settings.downgrade_ok = Some(ask.tag.clone());
+                settings.switch_pending = false;
+                settings.update = UpdateState::Installing(ask.tag.clone());
+                let tag = ask.tag;
+                Task::perform(install_update(tag.clone()), move |result| {
+                    Message::UpdateInstalled(tag.clone(), result)
+                })
+            }
+            Message::CancelDowngrade => {
+                let Some(ask) = self.settings_mut().downgrade_ask.take() else {
+                    return Task::none();
+                };
+                let Some(previous) = ask.revert_to else {
+                    // A oferta continua na tela: só a pergunta sai.
+                    return Task::none();
+                };
+                // Cancelar devolve o canal que estava escolhido antes do clique
+                // e recheca nele; a oferta da troca não fica pendente.
+                let settings = self.settings_mut();
+                settings.switch_pending = false;
+                settings.channel = previous;
+                let _ = save_channel(previous);
+                self.settings_mut().start_update_check()
             }
             Message::UpdateInstalled(tag, result) => {
                 self.settings_mut().update = match result {
@@ -5817,6 +5894,7 @@ impl Session {
                 // está até a pessoa tentar de novo.
                 settings.channel = channel;
                 settings.switch_pending = true;
+                settings.downgrade_ask = None;
                 let _ = save_channel(channel);
                 self.close_overflow();
                 self.settings_mut().start_update_check()
@@ -8008,10 +8086,11 @@ fn json_string(body: &str, start: usize) -> Option<(&str, usize)> {
 /// A troca de canal instala a versão que o canal escolhido publica, mesmo
 /// sendo anterior à instalada (nightly `0.9.2-nightly.…` → estável `0.9.1`):
 /// escolher o canal é o pedido explícito de sair da linha atual, como no
-/// t3code, onde a troca de track é um install completo por cima do app. A tag
-/// precisa ser do canal escolhido e diferente da instalada; o piso de versão é
-/// a própria versão instalada, então nada abaixo do que ficou instalado volta
-/// a ser oferecido por `update_available`.
+/// t3code, onde a troca de track é um install completo por cima do app. Descer
+/// um degrau ainda passa pela confirmação (`StepBackAsk`) antes do download.
+/// A tag precisa ser do canal escolhido e diferente da instalada; o piso de
+/// versão é a própria versão instalada, então nada abaixo do que ficou
+/// instalado volta a ser oferecido por `update_available`.
 /// Plataformas onde a troca consegue instalar por cima — as mesmas que
 /// `update::install_release` atende. Nas demais (Linux até a 1.0) a troca fica
 /// como oferta com a página da release, sem erro de instalação.
@@ -8032,6 +8111,25 @@ fn switch_installs(current: &str, latest: &str, channel: Channel) -> bool {
         Channel::Nightly => matches!(latest, Nightly(_)),
     };
     same_channel && latest != current
+}
+
+/// A tag desce abaixo da versão instalada? Mesma comparação usada no rótulo
+/// "Voltar para" (`view::offer_is_step_back`): a troca de canal e a oferta
+/// passam pela confirmação de `StepBackAsk` antes de qualquer download.
+pub(crate) fn is_step_back(installed: &str, tag: &str) -> bool {
+    matches!(
+        (
+            update::ReleaseVersion::parse(installed),
+            update::ReleaseVersion::parse(tag),
+        ),
+        (Some(installed), Some(offered)) if offered < installed
+    )
+}
+
+/// A instalação precisa perguntar antes? Sim quando desce um degrau e a
+/// pessoa ainda não confirmou esta tag.
+fn step_back_needs_ask(settings: &SettingsPanel, installed: &str, tag: &str) -> bool {
+    is_step_back(installed, tag) && settings.downgrade_ok.as_deref() != Some(tag)
 }
 
 /// Regra de atualização por canal, fora da troca deliberada, explícita e
@@ -14035,8 +14133,8 @@ mod tests {
             );
 
             // Volta para Estável: o canal publica uma versão anterior à
-            // instalada (nightly 0.9.2 → estável 0.9.1) e a troca instala
-            // mesmo assim, porque foi o pedido explícito.
+            // instalada (nightly 0.9.2 → estável 0.9.1). A troca foi pedida,
+            // mas descer de versão ainda pergunta antes de baixar.
             apply(&mut session, Message::SetChannel(Channel::Stable));
             assert_eq!(session.settings().update, UpdateState::Checking);
             apply(
@@ -14045,9 +14143,22 @@ mod tests {
             );
             assert_eq!(
                 session.settings().update,
-                UpdateState::Installing("v0.1.0".into())
+                UpdateState::Idle,
+                "nada é baixado antes da confirmação"
+            );
+            assert_eq!(
+                session.settings().downgrade_ask,
+                Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: Some(Channel::Nightly),
+                })
             );
             assert!(!session.settings().switch_pending);
+            apply(&mut session, Message::ConfirmDowngrade);
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
             apply(
                 &mut session,
                 Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
@@ -14063,6 +14174,173 @@ mod tests {
             );
         });
         let _ = std::fs::remove_file(&prefs);
+    }
+
+    /// O clique em Estável vindo de uma nightly só troca depois da
+    /// confirmação: cancelar devolve o canal, confirma instala, e o "Tentar de
+    /// novo" de uma troca já confirmada não pergunta outra vez.
+    #[test]
+    fn a_channel_switch_that_steps_back_asks_before_installing() {
+        // Só onde o app instala por conta própria (Linux fica na oferta).
+        if !can_install_in_app() {
+            return;
+        }
+        let prefs = std::env::temp_dir().join(format!(
+            "tsuro-prefs-unit-{}-step-back-ask",
+            std::process::id()
+        ));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            let nightly = "v0.9.9-nightly.20261214.1";
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing(nightly.into()),
+                "subir de canal continua em um clique"
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
+            );
+
+            // Estável publica uma versão anterior à instalada: pergunta.
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            assert_eq!(
+                session.settings().downgrade_ask,
+                Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: Some(Channel::Nightly),
+                })
+            );
+            assert_eq!(session.settings().update, UpdateState::Idle);
+
+            // Cancelar: canal anterior de volta, nada instalado.
+            apply(&mut session, Message::CancelDowngrade);
+            assert!(session.settings().downgrade_ask.is_none());
+            assert_eq!(session.settings().channel, Channel::Nightly);
+            assert_eq!(
+                crate::prefs::read_channel(),
+                Channel::Nightly,
+                "cancelar devolve o canal salvo"
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Checking,
+                "o canal anterior é checado de novo"
+            );
+
+            // De novo, agora confirmando: a escolha é salva e a versão baixa.
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            apply(&mut session, Message::ConfirmDowngrade);
+            assert_eq!(session.settings().channel, Channel::Stable);
+            assert_eq!(crate::prefs::read_channel(), Channel::Stable);
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+            // "Tentar de novo" de uma troca já confirmada não pergunta de novo.
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            assert!(session.settings().downgrade_ask.is_none());
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
+    /// A oferta "Voltar para" da linha de Atualização (build nightly, canal
+    /// Estável): o clique em instalar pergunta antes; cancelar deixa tudo como
+    /// estava e confirmar baixa.
+    #[test]
+    fn a_step_back_install_asks_before_installing_and_cancel_changes_nothing() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        let before = session.settings().update.clone();
+        apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+        assert_eq!(
+            session.settings().downgrade_ask,
+            Some(StepBackAsk {
+                tag: "v0.1.0".into(),
+                revert_to: None,
+            })
+        );
+        assert_eq!(
+            session.settings().update,
+            before,
+            "a pergunta não começa o download"
+        );
+        apply(&mut session, Message::CancelDowngrade);
+        assert!(session.settings().downgrade_ask.is_none());
+        assert_eq!(
+            session.settings().update,
+            before,
+            "cancelar não muda o estado nem o canal"
+        );
+        assert_eq!(session.settings().channel, crate::prefs::read_channel());
+
+        apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+        apply(&mut session, Message::ConfirmDowngrade);
+        assert!(session.settings().downgrade_ask.is_none());
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v0.1.0".into())
+        );
+    }
+
+    /// O caminho de sempre: versão mais nova instala em um clique.
+    #[test]
+    fn an_update_that_moves_forward_installs_in_one_click() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
+        apply(&mut session, Message::InstallUpdate("v99.0.0".into()));
+        assert!(session.settings().downgrade_ask.is_none());
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v99.0.0".into())
+        );
+    }
+
+    #[test]
+    fn step_back_means_the_offered_tag_is_older_than_the_installed_one() {
+        assert!(is_step_back("0.9.2-nightly.20261214.39", "v0.9.1"));
+        assert!(!is_step_back("0.9.2-nightly.20261214.39", "v0.9.2"));
+        assert!(!is_step_back(
+            "0.9.2-nightly.20261214.39",
+            "v0.9.2-nightly.20261215.1"
+        ));
+        assert!(!is_step_back("0.9.1", "v0.9.2-nightly.20261214.1"));
+        assert!(
+            !is_step_back("0.9.1", "v0.9.1"),
+            "mesma versão não é degrau"
+        );
+        assert!(is_step_back("0.9.1", "v0.1.0"));
+        assert!(
+            !is_step_back("banana", "v0.1.0"),
+            "versão que não se compara não pede confirmação"
+        );
     }
 
     #[test]

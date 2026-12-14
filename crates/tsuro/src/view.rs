@@ -22,12 +22,12 @@ use crate::session::CachedSurface;
 #[cfg(target_os = "macos")]
 use crate::session::PermissionsState;
 use crate::session::{
-    display_pt, display_rect, marker_side, page_pt_at, AnnotColor, AnnotKind, AnnotScope,
-    AnnotationRow, MenuCommand, MenuEntry, Message, NavCmd, NoteDraft, OpenSource, PaletteItem,
-    PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode, Ready, RecoveryState, Session,
-    SettingsPanel, SettingsSection, Signatures, Tabs, Tool, UpdateState, ViewMode, Zoom,
-    ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W,
-    THUMB_ROW,
+    display_pt, display_rect, is_step_back, marker_side, page_pt_at, AnnotColor, AnnotKind,
+    AnnotScope, AnnotationRow, MenuCommand, MenuEntry, Message, NavCmd, NoteDraft, OpenSource,
+    PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode, Ready, RecoveryState,
+    Session, SettingsPanel, SettingsSection, Signatures, StepBackAsk, Tabs, Tool, UpdateState,
+    ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W,
+    SIG_PANEL_W, THUMB_ROW,
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
@@ -35,7 +35,6 @@ use crate::ui::segmented::{
     Width as SegWidth,
 };
 use crate::ui::tooltip::{tip, Position};
-use crate::update;
 
 /// Altura da faixa de ferramentas (spec §5). No macOS é a barra unificada,
 /// `kiri::Metrics::bar_height` (botão + respiro em cima e embaixo); nas outras
@@ -535,15 +534,35 @@ fn home_button(t: Tokens, message: Message) -> Element<'static, Message> {
 }
 
 /// A oferta é um passo atrás? Acontece quando o app está numa nightly e o
-/// canal virou Estável: a estável publicada é numericamente anterior.
+/// canal virou Estável: a estável publicada é numericamente anterior. A mesma
+/// conta (`session::is_step_back`) é o portão que pede confirmação antes de
+/// instalar para trás, então rótulo e confirmação não divergem.
 fn offer_is_step_back(tag: &str) -> bool {
-    matches!(
-        (
-            update::ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
-            update::ReleaseVersion::parse(tag),
+    is_step_back(env!("CARGO_PKG_VERSION"), tag)
+}
+
+/// Texto da pergunta de passo atrás: diz o destino, a versão instalada que
+/// será substituída e, quando a pergunta veio do seletor, a troca de canal.
+fn step_back_ask_text(lang: Lang, ask: &StepBackAsk) -> String {
+    let installed = env!("CARGO_PKG_VERSION");
+    match (lang, ask.revert_to.is_some()) {
+        (Lang::Pt, true) => format!(
+            "Trocar para Estável e instalar {}? A versão instalada ({installed}) é mais nova e será substituída.",
+            ask.tag
         ),
-        (Some(installed), Some(offered)) if offered < installed
-    )
+        (Lang::En, true) => format!(
+            "Switch to Stable and install {}? The installed version ({installed}) is newer and will be replaced.",
+            ask.tag
+        ),
+        (Lang::Pt, false) => format!(
+            "Instalar {}? A versão instalada ({installed}) é mais nova e será substituída.",
+            ask.tag
+        ),
+        (Lang::En, false) => format!(
+            "Install {}? The installed version ({installed}) is newer and will be replaced.",
+            ask.tag
+        ),
+    }
 }
 
 /// Dica da linha Canal. Com instalação em curso ou reinício pendente o
@@ -4409,6 +4428,23 @@ fn settings_groups(
         )
         .hint(channel_hint(t, settings.update.install_in_flight())),
     ];
+    if let Some(ask) = &settings.downgrade_ask {
+        updates.push(SettingsRowSpec::new(
+            step_back_ask_text(t.lang, ask),
+            Some(SettingsControl::Buttons(vec![
+                (
+                    t.lang.pick("Cancelar", "Cancel").to_string(),
+                    Message::CancelDowngrade,
+                    false,
+                ),
+                (
+                    format!("{} {}", t.lang.pick("Instalar", "Install"), ask.tag),
+                    Message::ConfirmDowngrade,
+                    true,
+                ),
+            ])),
+        ));
+    }
     match &settings.update {
         UpdateState::Checking => updates.push(SettingsRowSpec::new(
             t.lang
@@ -4419,6 +4455,9 @@ fn settings_groups(
             t.lang.pick("Você está atualizado.", "You're up to date."),
             None,
         )),
+        // A pergunta de passo atrás já descreve o destino: repetir a linha da
+        // oferta prometeria a mesma descida duas vezes.
+        UpdateState::Available(_) if settings.downgrade_ask.is_some() => {}
         UpdateState::Available(tag) => {
             updates.push(SettingsRowSpec::new(
                 format!("{}: {tag}", offer_prefix(t, tag)),
@@ -7141,23 +7180,26 @@ fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
 mod tests {
     use super::{
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
-        outline_title, pager_field_width, pager_geometry_for, pager_pill_height, pager_text_box,
-        pager_v_pad, print_layout, settings_anchor, settings_column_width, settings_group_height,
-        settings_groups, swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge,
-        update_badge_label, SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP,
-        ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W,
-        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD,
-        PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP,
-        PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
-        SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP,
-        SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
-        SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
+        offer_is_step_back, outline_title, pager_field_width, pager_geometry_for,
+        pager_pill_height, pager_text_box, pager_v_pad, print_layout, settings_anchor,
+        settings_column_width, settings_group_height, settings_groups, swatch_spec, sweep_x,
+        sweep_x_eased, tool_group_width, update_badge, update_badge_label, SettingsControl,
+        SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH,
+        INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
+        MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H,
+        PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H,
+        PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE,
+        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
+        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H,
+        SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
     use crate::page::Viewport;
     use crate::prefs::Channel;
-    use crate::session::{Message, SettingsPanel, SettingsSection, UpdateState, ViewMode};
+    use crate::session::{
+        Message, SettingsPanel, SettingsSection, StepBackAsk, UpdateState, ViewMode,
+    };
 
     fn settings_tokens() -> Tokens {
         Tokens::for_theme(Theme::Dark, Lang::Pt)
@@ -7762,6 +7804,128 @@ mod tests {
     /// A altura declarada de cada linha é a que a coluna desenha: com dica 49,
     /// com interruptor 38, com segmentado 44, sem controle 32 e com par de
     /// botões 84.
+    /// A pergunta de passo atrás tem a forma do "Esquecer diários": texto que
+    /// diz o destino e a versão que será substituída, Cancelar / Instalar
+    /// <tag>, e nenhuma linha de oferta duplicada por cima.
+    #[test]
+    fn step_back_ask_renders_cancel_and_install_and_hides_the_offer() {
+        let installed = env!("CARGO_PKG_VERSION");
+        for (lang, cancel, install, switch_copy, offer_copy) in [
+            (
+                Lang::Pt,
+                "Cancelar",
+                "Instalar v0.1.0",
+                "Trocar para Estável e instalar v0.1.0?",
+                "Voltar para",
+            ),
+            (
+                Lang::En,
+                "Cancel",
+                "Install v0.1.0",
+                "Switch to Stable and install v0.1.0?",
+                "Switch to v0.1.0",
+            ),
+        ] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let settings = SettingsPanel {
+                channel: Channel::Stable,
+                update: UpdateState::Idle,
+                downgrade_ask: Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: Some(Channel::Nightly),
+                }),
+                ..SettingsPanel::default()
+            };
+            let rows = settings_groups(&settings, Some(ViewMode::Continuous), t)
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .collect::<Vec<_>>();
+            let row = rows
+                .iter()
+                .find(|row| matches!(row.control, Some(SettingsControl::Buttons(_))))
+                .expect("linha de confirmação");
+            assert!(
+                row.label.starts_with(switch_copy),
+                "a pergunta diz a troca e o destino: {:?}",
+                row.label
+            );
+            assert!(
+                row.label.contains(installed),
+                "a versão instalada que será substituída aparece: {:?}",
+                row.label
+            );
+            let Some(SettingsControl::Buttons(buttons)) = &row.control else {
+                unreachable!()
+            };
+            assert_eq!(buttons[0].0, cancel);
+            assert!(matches!(buttons[0].1, Message::CancelDowngrade));
+            assert!(!buttons[0].2, "cancelar não é o primário");
+            assert_eq!(buttons[1].0, install);
+            assert!(matches!(buttons[1].1, Message::ConfirmDowngrade));
+            assert!(buttons[1].2, "instalar é o primário");
+            assert!(
+                !rows.iter().any(|row| row.label.starts_with(offer_copy)),
+                "a oferta não se repete acima da pergunta: {:?}",
+                rows.iter()
+                    .map(|row| row.label.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Pergunta vinda da oferta: o canal não muda, e o texto não promete
+        // uma troca que não acontece.
+        let t = settings_tokens();
+        let settings = SettingsPanel {
+            update: UpdateState::Available("v0.1.0".into()),
+            downgrade_ask: Some(StepBackAsk {
+                tag: "v0.1.0".into(),
+                revert_to: None,
+            }),
+            ..SettingsPanel::default()
+        };
+        let rows = settings_groups(&settings, Some(ViewMode::Continuous), t)
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .collect::<Vec<_>>();
+        let ask = rows
+            .iter()
+            .find(|row| matches!(row.control, Some(SettingsControl::Buttons(_))))
+            .expect("linha de confirmação");
+        assert!(ask.label.starts_with("Instalar v0.1.0?"), "{:?}", ask.label);
+        assert!(
+            !ask.label.contains("Trocar para"),
+            "sem troca de canal não há troca no texto: {:?}",
+            ask.label
+        );
+        assert!(
+            rows.iter().all(|row| !row.label.starts_with("Voltar para")),
+            "a oferta some enquanto a pergunta está aberta"
+        );
+    }
+
+    /// Num canal nightly a checagem oferece a próxima nightly — o rótulo é o de
+    /// versão nova, nunca o "Voltar para" de um passo atrás.
+    #[test]
+    fn a_nightly_channel_offers_the_next_nightly_not_a_step_back() {
+        let t = settings_tokens();
+        let tag = "v0.9.9-nightly.20261214.1";
+        let (label, _) = update_badge_label(t, &UpdateState::Available(tag.into())).unwrap();
+        assert_eq!(label, format!("Nova versão {tag}"));
+        assert!(!offer_is_step_back(tag));
+        let settings = SettingsPanel {
+            channel: Channel::Nightly,
+            update: UpdateState::Available(tag.into()),
+            ..SettingsPanel::default()
+        };
+        let rows = settings_groups(&settings, Some(ViewMode::Continuous), t);
+        assert!(
+            rows.iter()
+                .flat_map(|group| &group.rows)
+                .all(|row| !row.label.starts_with("Voltar para")),
+            "canal nightly não anuncia volta para uma estável"
+        );
+    }
+
     #[test]
     fn settings_rows_keep_their_heights() {
         let t = settings_tokens();
