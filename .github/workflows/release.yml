@@ -222,7 +222,7 @@ jobs:
       - name: Dependências do sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libcups2-dev
+          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libcups2-dev rpm
       - uses: ./.github/actions/pdfium-test
         with:
           asset: pdfium-linux-x64.tgz
@@ -230,10 +230,22 @@ jobs:
           dests: target/debug/deps target/debug
       - name: Tarball
         run: ./scripts/bundle-linux.sh
+      - name: Pacotes .deb/.rpm
+        run: |
+          ./scripts/bundle-linux-packages.sh "dist/TsuruPDF-"*"-x86_64-unknown-linux-gnu.tar.xz" dist
+          test -n "$(ls dist/*.deb 2>/dev/null)"
+          test -n "$(ls dist/*.rpm 2>/dev/null)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-tarball
           path: dist/TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
 
   publish:

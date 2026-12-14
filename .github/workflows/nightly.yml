@@ -27,6 +27,9 @@ on:
       - "scripts/nightly-release.ts"
       - "scripts/publish-nightly.sh"
       - "scripts/bundle-linux.sh"
+      - "scripts/bundle-linux-packages.sh"
+      - "packaging/**"
+      - "scripts/publish-release.sh"
 
 permissions:
   contents: read
@@ -260,7 +263,7 @@ jobs:
       - name: Dependências do sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libcups2-dev
+          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libcups2-dev rpm
       - uses: ./.github/actions/pdfium-test
         with:
           asset: pdfium-linux-x64.tgz
@@ -273,19 +276,33 @@ jobs:
         run: bun scripts/nightly-release.ts apply --version "$VERSION"
       - name: Tarball
         run: ./scripts/bundle-linux.sh
+      - name: Pacotes .deb/.rpm
+        run: |
+          ./scripts/bundle-linux-packages.sh "dist/TsuruPDF-"*"-x86_64-unknown-linux-gnu.tar.xz" dist
+          test -n "$(ls dist/*.deb 2>/dev/null)"
+          test -n "$(ls dist/*.rpm 2>/dev/null)"
       - name: Conferir a versão
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           test -f "dist/TsuruPDF-$VERSION-x86_64-unknown-linux-gnu.tar.xz"
+          test -f "dist/TsuruPDF-$VERSION-x86_64.deb"
+          test -f "dist/TsuruPDF-$VERSION-x86_64.rpm"
           grep -a -q -- "$VERSION" "dist/TsuruPDF-$VERSION/TsuruPDF"
           echo "binário: $VERSION"
-          ls -l "dist/TsuruPDF-$VERSION-x86_64-unknown-linux-gnu.tar.xz"
+          ls -l "dist/TsuruPDF-$VERSION-x86_64-unknown-linux-gnu.tar.xz" dist/*.deb dist/*.rpm
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-tarball
           path: dist/TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
 
   publish:

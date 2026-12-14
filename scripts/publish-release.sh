@@ -25,12 +25,14 @@ if ! gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" >/dev/null 2>&1; then
   gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"
 fi
 
-find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' \) -exec cp {} "$OUT/" \;
+find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' -o -name '*.deb' -o -name '*.rpm' \) -exec cp {} "$OUT/" \;
 # A release sai com os três sistemas ou não sai: um .dmg duplicado não pode
 # mascarar um tarball Linux faltando (mesmas asserções do publish-nightly.sh).
 test "$(find "$OUT" -name '*.dmg' | wc -l)" -ge 1
 test "$(find "$OUT" -name '*.exe' | wc -l)" -ge 1
 test "$(find "$OUT" -name '*.tar.xz' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.deb' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.rpm' | wc -l)" -ge 1
 
 # Ponte do rename (uma release só): o updater de 0.8.x pede o asset com o nome
 # compilado e acha o checksum por nome de arquivo, então a cópia com o nome

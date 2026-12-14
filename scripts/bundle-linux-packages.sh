@@ -1,0 +1,107 @@
+#!/bin/bash
+# Empacota o tarball Linux em .deb (Debian/Ubuntu) e .rpm (Fedora/openSUSE).
+# Uso: ./scripts/bundle-linux-packages.sh <tarball.tar.xz> [pasta de saída]
+#
+# Os dois pacotes repartem o MESMO payload do PKGBUILD do Arch
+# (packaging/arch/): binário + libpdfium.so em /usr/lib/tsurupdf, symlink
+# /usr/bin/tsurupdf, .desktop com Exec absoluto, ícone hicolor e LICENSE.
+# Nada é compilado aqui — o pacote só abre o tarball e o reparte.
+#
+# Dependências derivadas do `readelf -d` do binário real (diretos:
+# libcups.so.2, libgcc_s.so.1, libm.so.6, libc.so.6; libpdfium.so soma
+# libpthread.so.0 e ld-linux). Onde o nome do pacote muda entre releases,
+# vai a alternativa: libcups2t64 | libcups2 (Debian 13/Ubuntu 24.04+
+# renomearam). As libs que o app só carrega via dlopen (winit/wgpu) vão
+# em Recommends — sem elas o app cai para X11/sem GL em vez de não abrir.
+# No .rpm, os Requisitos diretos são sonames (libcups.so.2()(64bit)),
+# que o Fedora resolve para cups-libs e o openSUSE para libcups2: um
+# único .rpm serve às duas famílias sem chute de nome de pacote.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARBALL="${1:?uso: bundle-linux-packages.sh <tarball.tar.xz> [saída]}"
+OUTDIR="${2:-$ROOT/dist}"
+mkdir -p "$OUTDIR"
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+# O tarball é a fonte única: extrai e confere o contrato de membros
+# (o mesmo que packaging/arch/PKGBUILD e o instalador Bun exigem).
+tar -xJf "$TARBALL" -C "$STAGE"
+SRCDIR="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+[ -n "$SRCDIR" ] && [ -f "$SRCDIR/TsuruPDF" ] || { echo "tarball sem a pasta TsuruPDF-<versão>/TsuruPDF: $TARBALL" >&2; exit 1; }
+VERSION="$(basename "$SRCDIR" | sed 's/^TsuruPDF-//')"
+for f in TsuruPDF libpdfium.so tsurupdf.desktop tsurupdf.png LICENSE; do
+  [ -f "$SRCDIR/$f" ] || { echo "membro faltando no tarball: $f" >&2; exit 1; }
+done
+EXTRA="$(find "$SRCDIR" -mindepth 1 -maxdepth 1 ! -name TsuruPDF ! -name libpdfium.so ! -name tsurupdf.desktop ! -name tsurupdf.png ! -name LICENSE | head -n 1)"
+[ -z "$EXTRA" ] || { echo "membro extra no tarball: $EXTRA" >&2; exit 1; }
+
+# Payload idêntico nos dois pacotes, com o Exec reescrito uma vez.
+PAYLOAD="$STAGE/payload"
+mkdir -p "$PAYLOAD/usr/lib/tsurupdf" "$PAYLOAD/usr/share/applications" \
+         "$PAYLOAD/usr/share/icons/hicolor/512x512/apps" \
+         "$PAYLOAD/usr/share/licenses/tsurupdf-bin" "$PAYLOAD/usr/bin"
+install -Dm755 "$SRCDIR/TsuruPDF" "$PAYLOAD/usr/lib/tsurupdf/TsuruPDF"
+install -Dm644 "$SRCDIR/libpdfium.so" "$PAYLOAD/usr/lib/tsurupdf/libpdfium.so"
+install -Dm644 "$SRCDIR/LICENSE" "$PAYLOAD/usr/share/licenses/tsurupdf-bin/LICENSE"
+install -Dm644 "$SRCDIR/tsurupdf.png" "$PAYLOAD/usr/share/icons/hicolor/512x512/apps/tsurupdf.png"
+install -Dm644 "$SRCDIR/tsurupdf.desktop" "$PAYLOAD/usr/share/applications/tsurupdf.desktop"
+ln -sf /usr/lib/tsurupdf/TsuruPDF "$PAYLOAD/usr/bin/tsurupdf"
+sed -i "s|^Exec=TsuruPDF|Exec=/usr/lib/tsurupdf/TsuruPDF|" "$PAYLOAD/usr/share/applications/tsurupdf.desktop"
+grep -qx 'Exec=/usr/lib/tsurupdf/TsuruPDF %F' "$PAYLOAD/usr/share/applications/tsurupdf.desktop" \
+  || { echo "Exec do tsurupdf.desktop nao conferiu depois da reescrita" >&2; exit 1; }
+
+control_template() {
+  local tmpl="$1"
+  sed \
+    -e "s/@VERSION@/$VERSION/g" \
+    -e "s/@ARCH@/$(dpkg --print-architecture 2>/dev/null || echo amd64)/g" \
+    "$tmpl"
+}
+
+# --- .deb -------------------------------------------------------------------
+DEBROOT="$STAGE/deb"
+mkdir -p "$DEBROOT/DEBIAN"
+cp -a "$PAYLOAD/." "$DEBROOT/"
+control_template "$ROOT/packaging/debian/control.in" > "$DEBROOT/DEBIAN/control"
+DEBOUT="$OUTDIR/TsuruPDF-${VERSION}-x86_64.deb"
+if command -v dpkg-deb >/dev/null 2>&1; then
+  dpkg-deb --root-owner-group --build "$DEBROOT" "$DEBOUT"
+else
+  dpkg-deb --build "$DEBROOT" "$DEBOUT"
+fi
+echo "Pronto: $DEBOUT"
+
+# --- .rpm -------------------------------------------------------------------
+# rpmbuild roda dentro de um HOME temporário: o script não depende da
+# configuração do usuário/runner (o erro clássico é %_topdir ausente).
+RPMROOT="$STAGE/rpm"
+mkdir -p "$RPMROOT"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+# rpmbuild recusa '-' no Version (era o mesmo motivo de o PKGBUILD não
+# nascer de nightly): a versão nightly vira Version base + Release com a
+# data e o run; a estável fica Version=versão, Release=1. O spec extrai
+# o tarball no %prep e reparte o payload — o BUILD nasce do %setup.
+BASE_VERSION="${VERSION%%-*}"
+case "$VERSION" in
+  *"-nightly."*)
+    NIGHTLY_SUFFIX="${VERSION#*-nightly.}"
+    RPM_RELEASE="${NIGHTLY_SUFFIX//./}"; RPM_RELEASE="${RPM_RELEASE%%[^0-9]*}"
+    RPM_RELEASE="${RPM_RELEASE:-1}nightly"
+    ;;
+  *) RPM_RELEASE="1" ;;
+esac
+cp "$TARBALL" "$RPMROOT/SOURCES/TsuruPDF-$BASE_VERSION-x86_64.tar.xz"
+sed -e "s/@VERSION@/$BASE_VERSION/g" -e "s/@RELEASE@/$RPM_RELEASE/g" \
+  "$ROOT/packaging/rpm/tsurupdf.spec.in" > "$RPMROOT/SPECS/tsurupdf.spec"
+RPMBUILD=(rpmbuild --define "_topdir $RPMROOT" --define "_build_id_links none" -bb)
+if command -v fakeroot >/dev/null 2>&1 && [ "$(id -u)" -ne 0 ]; then
+  fakeroot "${RPMBUILD[@]}" "$RPMROOT/SPECS/tsurupdf.spec"
+else
+  "${RPMBUILD[@]}" "$RPMROOT/SPECS/tsurupdf.spec"
+fi
+RPMOUT="$(find "$RPMROOT/RPMS" -name 'tsurupdf-bin-*.x86_64.rpm' | head -n 1)"
+[ -n "$RPMOUT" ] && [ -f "$RPMOUT" ] || { echo "rpmbuild nao produziu o .rpm" >&2; exit 1; }
+cp "$RPMOUT" "$OUTDIR/TsuruPDF-${VERSION}-x86_64.rpm"
+echo "Pronto: $OUTDIR/TsuruPDF-${VERSION}-x86_64.rpm"
