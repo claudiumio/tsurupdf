@@ -15,7 +15,7 @@ use crate::browse::{EmptyState, FsEntry, Thumb};
 use crate::i18n::Lang;
 use crate::kiri::{self, CheckSeverity, Theme, Tokens};
 use crate::page::{MediaBox, PageNo, Viewport};
-use crate::prefs::ThemePref;
+use crate::prefs::{Channel, ThemePref};
 use crate::print::{PrintMarks, PrintOrientation, MAX_COPIES};
 use crate::search::Search;
 use crate::session::CachedSurface;
@@ -35,6 +35,7 @@ use crate::ui::segmented::{
     Width as SegWidth,
 };
 use crate::ui::tooltip::{tip, Position};
+use crate::update;
 
 /// Altura da faixa de ferramentas (spec §5). No macOS é a barra unificada,
 /// `kiri::Metrics::bar_height` (botão + respiro em cima e embaixo); nas outras
@@ -533,22 +534,44 @@ fn home_button(t: Tokens, message: Message) -> Element<'static, Message> {
     )
 }
 
-/// Aviso de versão nova na barra, fora do menu: abre Configurações (onde
-/// está Atualizar agora) e, com a versão já instalada, reinicia.
-fn update_badge(t: Tokens, update: &UpdateState) -> Option<Element<'static, Message>> {
-    let (label, message) = match update {
-        UpdateState::Available(tag) => (
-            format!("{} {tag}", t.lang.pick("Nova versão", "New version")),
+/// Prefixo da oferta de versão. Voltar para uma estável mais antiga (o app
+/// estava numa nightly e o canal virou Estável) não é versão nova: o rótulo
+/// diz para onde vai.
+fn offer_prefix(t: Tokens, tag: &str) -> &'static str {
+    match (
+        update::ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+        update::ReleaseVersion::parse(tag),
+    ) {
+        (Some(installed), Some(offered)) if offered < installed => {
+            t.lang.pick("Voltar para", "Switch to")
+        }
+        _ => t.lang.pick("Nova versão", "New version"),
+    }
+}
+
+/// Rótulo do aviso de versão na barra e o clique dele: abre Configurações
+/// (onde está Atualizar agora) e, com a versão já instalada, reinicia. A
+/// largura reservada na barra sai daqui, então rótulo e orçamento não divergem.
+fn update_badge_label(t: Tokens, update: &UpdateState) -> Option<(String, Message)> {
+    match update {
+        UpdateState::Available(tag) => Some((
+            format!("{} {tag}", offer_prefix(t, tag)),
             Message::ToggleSettings,
-        ),
-        UpdateState::Installed(_) => (
+        )),
+        UpdateState::Installed(_) => Some((
             t.lang
                 .pick("Reiniciar para atualizar", "Restart to update")
                 .to_string(),
             Message::RestartToUpdate,
-        ),
-        _ => return None,
-    };
+        )),
+        _ => None,
+    }
+}
+
+/// Aviso de versão nova na barra, fora do menu: abre Configurações (onde
+/// está Atualizar agora) e, com a versão já instalada, reinicia.
+fn update_badge(t: Tokens, update: &UpdateState) -> Option<Element<'static, Message>> {
+    let (label, message) = update_badge_label(t, update)?;
     Some(
         container(
             button(text(label).size(12).color(t.accent))
@@ -1939,21 +1962,9 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
         let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
         let search_w = 20.0 + 150.0 + 16.0 + 20.0;
-        let badge_w = match &session.settings().update {
-            UpdateState::Available(tag) => {
-                crate::fit::width_px(&format!("Nova versão {tag}"), 12.0) + 20.0
-            }
-            UpdateState::Installed(_) => {
-                crate::fit::width_px("Reiniciar para atualizar", 12.0) + 20.0
-            }
-            _ => 0.0,
-        } + if matches!(
-            &session.settings().update,
-            UpdateState::Available(_) | UpdateState::Installed(_)
-        ) {
-            4.0
-        } else {
-            0.0
+        let badge_w = match update_badge_label(t, &session.settings().update) {
+            Some((label, _)) => crate::fit::width_px(&label, 12.0) + 20.0 + 4.0,
+            None => 0.0,
         };
         let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
         let budget = tab_pill_budget(ready, metrics);
@@ -4350,12 +4361,33 @@ fn settings_groups(
         rows: recovery,
     });
 
-    let mut updates = vec![SettingsRowSpec::new(
-        t.lang.pick("Versão", "Version"),
-        Some(SettingsControl::Value(
-            env!("CARGO_PKG_VERSION").to_string(),
+    let mut updates = vec![
+        SettingsRowSpec::new(
+            t.lang.pick("Versão", "Version"),
+            Some(SettingsControl::Value(
+                env!("CARGO_PKG_VERSION").to_string(),
+            )),
+        ),
+        SettingsRowSpec::new(
+            t.lang.pick("Canal", "Channel"),
+            Some(SettingsControl::Segments(vec![
+                (
+                    t.lang.pick("Estável", "Stable").to_string(),
+                    settings.channel == Channel::Stable,
+                    Message::SetChannel(Channel::Stable),
+                ),
+                (
+                    "Nightly".to_string(),
+                    settings.channel == Channel::Nightly,
+                    Message::SetChannel(Channel::Nightly),
+                ),
+            ])),
+        )
+        .hint(t.lang.pick(
+            "Estável: releases; Nightly: builds da main.",
+            "Stable: releases; Nightly: builds from main.",
         )),
-    )];
+    ];
     match &settings.update {
         UpdateState::Checking => updates.push(SettingsRowSpec::new(
             t.lang
@@ -4368,11 +4400,7 @@ fn settings_groups(
         )),
         UpdateState::Available(tag) => {
             updates.push(SettingsRowSpec::new(
-                format!(
-                    "{}: {tag}",
-                    t.lang
-                        .pick("Nova versão disponível", "New version available")
-                ),
+                format!("{}: {tag}", offer_prefix(t, tag)),
                 None,
             ));
             let (label, message) = if cfg!(any(target_os = "macos", target_os = "windows")) {
@@ -7073,19 +7101,21 @@ mod tests {
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
         outline_title, pager_field_width, pager_geometry_for, pager_pill_height, pager_text_box,
         pager_v_pad, print_layout, settings_anchor, settings_column_width, settings_group_height,
-        settings_groups, swatch_spec, sweep_x, sweep_x_eased, tool_group_width, SettingsControl,
-        SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH,
-        INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
-        MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H,
-        PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H,
-        PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE,
-        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
-        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
+        settings_groups, swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge,
+        update_badge_label, SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP,
+        ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W,
+        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD,
+        PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP,
+        PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
+        SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP,
+        SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
+        SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
     use crate::page::Viewport;
-    use crate::session::{SettingsPanel, SettingsSection, ViewMode};
+    use crate::prefs::Channel;
+    use crate::session::{Message, SettingsPanel, SettingsSection, UpdateState, ViewMode};
 
     fn settings_tokens() -> Tokens {
         Tokens::for_theme(Theme::Dark, Lang::Pt)
@@ -7456,6 +7486,127 @@ mod tests {
         // Dica: "Páginas emendadas, uma após a outra."
         assert_eq!(hits("emendadas"), vec!["Rolagem contínua"]);
         assert!(hits("nao existe").is_empty());
+    }
+
+    #[test]
+    fn settings_updates_channel_selector_reports_channel_in_both_languages() {
+        for (lang, label, hint, stable_label) in [
+            (
+                Lang::Pt,
+                "Canal",
+                "Estável: releases; Nightly: builds da main.",
+                "Estável",
+            ),
+            (
+                Lang::En,
+                "Channel",
+                "Stable: releases; Nightly: builds from main.",
+                "Stable",
+            ),
+        ] {
+            for channel in [Channel::Stable, Channel::Nightly] {
+                let t = Tokens::for_theme(Theme::Dark, lang);
+                let settings = SettingsPanel {
+                    channel,
+                    ..SettingsPanel::default()
+                };
+                let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+                let updates = groups
+                    .iter()
+                    .find(|group| group.section == SettingsSection::Updates)
+                    .expect("grupo Atualização");
+                let row = updates
+                    .rows
+                    .iter()
+                    .find(|row| row.label == label)
+                    .expect("linha Canal");
+                assert_eq!(row.hint, Some(hint));
+                assert_eq!(row.height(), SETTINGS_ROW_HINT_H);
+                let Some(SettingsControl::Segments(options)) = &row.control else {
+                    panic!("Canal deve ser segmentado");
+                };
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[0].0, stable_label);
+                assert_eq!(options[1].0, "Nightly");
+                assert_eq!(options[0].1, channel == Channel::Stable);
+                assert_eq!(options[1].1, channel == Channel::Nightly);
+                assert!(matches!(options[0].2, Message::SetChannel(Channel::Stable)));
+                assert!(matches!(
+                    options[1].2,
+                    Message::SetChannel(Channel::Nightly)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn update_badge_follows_the_channel_check_result() {
+        let t = settings_tokens();
+        assert!(update_badge(
+            t,
+            &UpdateState::Available("v0.9.2-nightly.20261214.1".into())
+        )
+        .is_some());
+        assert!(update_badge(t, &UpdateState::Current).is_none());
+        assert!(update_badge(t, &UpdateState::Checking).is_none());
+    }
+
+    /// Trocar de canal para uma estável mais antiga anuncia o destino, não uma
+    /// versão nova: o mesmo rótulo vale na barra e na linha de Atualização.
+    #[test]
+    fn update_offer_says_where_a_step_back_goes() {
+        let t = settings_tokens();
+        let (rail_pt, _) = update_badge_label(t, &UpdateState::Available("v0.1.0".into())).unwrap();
+        assert_eq!(rail_pt, "Voltar para v0.1.0");
+        let (ahead, _) = update_badge_label(t, &UpdateState::Available("v99.0.0".into())).unwrap();
+        assert_eq!(ahead, "Nova versão v99.0.0");
+        let en = Tokens::for_theme(Theme::Dark, Lang::En);
+        let (back, _) = update_badge_label(en, &UpdateState::Available("v0.1.0".into())).unwrap();
+        assert_eq!(back, "Switch to v0.1.0");
+        let settings = SettingsPanel {
+            update: UpdateState::Available("v0.1.0".into()),
+            ..SettingsPanel::default()
+        };
+        let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+        let row = groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Voltar para: v0.1.0")
+            .expect("linha de Atualização com o destino");
+        assert!(row.press.is_none(), "instalar é o botão abaixo");
+    }
+
+    /// A dica do Canal cabe numa linha na coluna da janela mínima: a linha
+    /// tem altura fixa (49), então quebrar em duas estouraria o poço.
+    #[test]
+    fn channel_hint_fits_the_minimum_window_column() {
+        let column = settings_column_width(Some(Viewport {
+            width: MIN_WINDOW_WIDTH,
+            height: 768.0,
+        }));
+        let body_size = crate::kiri::text_style(crate::kiri::TextKind::Body, false).size;
+        let callout_size = crate::kiri::text_style(crate::kiri::TextKind::Callout, false).size;
+        for lang in [Lang::Pt, Lang::En] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let settings = SettingsPanel::default();
+            let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+            let row = groups
+                .iter()
+                .flat_map(|group| &group.rows)
+                .find(|row| row.label == lang.pick("Canal", "Channel"))
+                .expect("linha Canal");
+            let stable = lang.pick("Estável", "Stable");
+            let control_w = crate::fit::width_px(stable, body_size)
+                + crate::fit::width_px("Nightly", body_size)
+                + 2.0 * 10.0 * 2.0
+                + 2.0 * SETTINGS_SEG_TRACK_PAD;
+            let text_w = column - 2.0 * SETTINGS_ROW_PAD - control_w - SETTINGS_ROW_CONTROL_GAP;
+            let hint_w = crate::fit::width_px(row.hint.expect("dica"), callout_size);
+            assert!(
+                hint_w <= text_w,
+                "{lang:?}: dica {hint_w:.1}px > texto {text_w:.1}px (coluna {column}px)"
+            );
+        }
     }
 
     /// A altura declarada de cada linha é a que a coluna desenha: com dica 49,

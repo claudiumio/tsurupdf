@@ -30,7 +30,10 @@ use crate::positions::{
     content_candidates, file_identity, find_position, migrate_position, read_positions,
     record_position, save_positions, DocPosition,
 };
-use crate::prefs::{read_lang, read_theme_pref, save_lang, save_theme_pref, ThemePref};
+use crate::prefs::{
+    read_channel, read_lang, read_theme_pref, save_channel, save_lang, save_theme_pref, Channel,
+    ThemePref,
+};
 use crate::print::{
     print_selection_pdf, print_source, write_and_open_print_pdf, PrintMarks, PrintOrientation,
     PrintRange, PrintSelection, MAX_COPIES,
@@ -38,7 +41,7 @@ use crate::print::{
 use crate::recovery::{self, Abandoned, Checkpoint, CheckpointJob, Journal};
 use crate::search::Search;
 use crate::spool::{list_printers, spool_pdf, PrinterInfo};
-use crate::update::{self, release_version, UpdateError};
+use crate::update::{self, UpdateError};
 use crate::view::annot_kind_label;
 
 /// Largura renderizada da miniatura: ~2x os 64 do rail, para a folha ficar
@@ -2536,6 +2539,8 @@ pub struct SettingsPanel {
     /// Theme preference (System/Dark/Light) chosen in Settings; the `theme`
     /// fields across the session states carry its resolution.
     pub(crate) theme_pref: ThemePref,
+    /// Stable/nightly channel chosen in Settings → Updates.
+    pub(crate) channel: Channel,
     /// Configurações → Recuperação: "Esquecer diários" pede confirmação antes.
     pub(crate) forget_ask: bool,
     /// Resultado do último "Esquecer diários de recuperação".
@@ -2549,8 +2554,17 @@ impl SettingsPanel {
         if self.update != UpdateState::Idle {
             return Task::none();
         }
+        self.start_update_check()
+    }
+
+    /// Dispara a checagem do canal atual, mesmo com estado já preenchido;
+    /// trocar o canal usa o mesmo caminho.
+    fn start_update_check(&mut self) -> Task<Message> {
         self.update = UpdateState::Checking;
-        Task::perform(fetch_latest_tag(), Message::UpdateChecked)
+        let channel = self.channel;
+        Task::perform(fetch_latest_tag(channel), move |result| {
+            Message::UpdateChecked(channel, result)
+        })
     }
 
     /// Abre ou fecha; ao abrir devolve as checagens a disparar (uma de
@@ -3554,8 +3568,10 @@ pub enum Message {
     /// Configurações → Permissões: abre os Ajustes do SO na tela certa
     /// (macOS; nas demais é no-op).
     OpenPrivacySettings,
-    /// Resposta da checagem de atualização (`Ok` = tag latest do GitHub).
-    UpdateChecked(Result<String, String>),
+    /// Resposta da checagem de atualização do canal consultado (`Ok` = tag).
+    /// O canal viaja junto para descartar resposta que chegou depois de uma
+    /// troca de canal.
+    UpdateChecked(Channel, Result<String, String>),
     /// Configurações → Atualizar agora: baixa e instala a tag.
     InstallUpdate(String),
     UpdateInstalled(String, Result<PathBuf, UpdateError>),
@@ -3679,6 +3695,7 @@ pub enum Message {
     /// Theme preference (System follows the OS appearance, Dark/Light pin it);
     /// resolved to the rendered `kiri::Theme` by `resolve_theme`.
     SetTheme(ThemePref),
+    SetChannel(Channel),
     SetLang(Lang),
     /// Janela informou tamanho + identidade: ajusta viewport e reconsulta o DPR.
     WindowMetrics {
@@ -3786,6 +3803,7 @@ impl Session {
             render_scale: 1.0,
             settings: SettingsPanel {
                 theme_pref: pref,
+                channel: read_channel(),
                 ..SettingsPanel::default()
             },
             ..EmptyState::default()
@@ -3804,6 +3822,7 @@ impl Session {
             phase: 0,
             settings: SettingsPanel {
                 theme_pref: pref,
+                channel: read_channel(),
                 ..SettingsPanel::default()
             },
         }
@@ -4995,13 +5014,20 @@ impl Session {
                 open_privacy_settings();
                 Task::none()
             }
-            Message::UpdateChecked(result) => {
+            Message::UpdateChecked(channel, result) => {
+                let settings = self.settings_mut();
+                if channel != settings.channel {
+                    return Task::none();
+                }
                 let current = env!("CARGO_PKG_VERSION");
-                self.settings_mut().update = match result {
-                    Ok(tag) if release_version(&tag).is_none() => UpdateState::Failed,
-                    Ok(tag) if update_available(current, &tag) => UpdateState::Available(tag),
-                    Ok(_) => UpdateState::Current,
-                    Err(_) => UpdateState::Failed,
+                settings.update = match result {
+                    Ok(tag) if update_available(current, &tag, channel) => {
+                        UpdateState::Available(tag)
+                    }
+                    Ok(tag) if update::ReleaseVersion::parse(&tag).is_some() => {
+                        UpdateState::Current
+                    }
+                    _ => UpdateState::Failed,
                 };
                 Task::none()
             }
@@ -5745,6 +5771,15 @@ impl Session {
                 self.close_overflow();
                 let _ = save_theme_pref(pref);
                 Task::none()
+            }
+            Message::SetChannel(channel) => {
+                if self.settings().channel == channel {
+                    return Task::none();
+                }
+                self.settings_mut().channel = channel;
+                let _ = save_channel(channel);
+                self.close_overflow();
+                self.settings_mut().start_update_check()
             }
             Message::SetLang(lang) => {
                 self.set_lang(lang);
@@ -7311,7 +7346,7 @@ fn the_app_sent_it(message: &Message) -> bool {
             | Message::PrintSubmitted { .. }
             | Message::PrintPdfOpened { .. }
             | Message::SaveCopyDone { .. }
-            | Message::UpdateChecked(_)
+            | Message::UpdateChecked(..)
             | Message::UpdateInstalled(..)
     )
 }
@@ -7781,17 +7816,22 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-/// Tag da latest release no GitHub, via curl do sistema (sem dep nova).
-/// Falha offline/via proxy: o chamador trata como silencioso.
-async fn fetch_latest_tag() -> Result<String, String> {
-    let out = tokio::task::spawn_blocking(|| {
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/claudiumio/tsuro-pdf/releases/latest";
+const NIGHTLY_RELEASES_URL: &str =
+    "https://api.github.com/repos/claudiumio/tsuro-pdf/releases?per_page=100";
+
+/// Tag do canal escolhido no GitHub, via curl do sistema (sem dep nova).
+/// Estável lê `/releases/latest`; nightly lê a lista e escolhe a maior
+/// nightly publicada. Falha offline/via proxy: o chamador trata como silencioso.
+async fn fetch_latest_tag(channel: Channel) -> Result<String, String> {
+    let url = match channel {
+        Channel::Stable => LATEST_RELEASE_URL,
+        Channel::Nightly => NIGHTLY_RELEASES_URL,
+    };
+    let out = tokio::task::spawn_blocking(move || {
         std::process::Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "15",
-                "https://api.github.com/repos/claudiumio/tsuro-pdf/releases/latest",
-            ])
+            .args(["-fsSL", "--max-time", "15", url])
             .output()
             .map_err(|e| e.to_string())
     })
@@ -7801,7 +7841,12 @@ async fn fetch_latest_tag() -> Result<String, String> {
         return Err(format!("http {}", out.status));
     }
     let body = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
-    parse_latest_tag(&body).ok_or_else(|| "sem tag_name".to_string())
+    match channel {
+        Channel::Stable => parse_latest_tag(&body).ok_or_else(|| "sem tag_name".to_string()),
+        Channel::Nightly => {
+            latest_nightly_tag(&body).ok_or_else(|| "sem nightly publicada".to_string())
+        }
+    }
 }
 
 /// Extrai `"tag_name": "vX.Y.Z"` do JSON sem serde (só este campo interessa).
@@ -7812,11 +7857,142 @@ fn parse_latest_tag(body: &str) -> Option<String> {
     Some(rest.split_once('"')?.0.to_string())
 }
 
-/// Unsupported versions never advertise an update.
-fn update_available(current: &str, latest: &str) -> bool {
-    match (release_version(current), release_version(latest)) {
-        (Some(current), Some(latest)) => latest > current,
-        _ => false,
+/// Tag da maior nightly publicada na lista JSON de `/releases`, pelo mesmo
+/// quadrado de `nightly-release.ts` (núcleo, data e run numéricos). Ignora
+/// estáveis, rascunhos e tags fora do formato.
+fn latest_nightly_tag(body: &str) -> Option<String> {
+    let mut best: Option<([u64; 5], String)> = None;
+    for (tag, draft) in parse_release_tags(body) {
+        if draft {
+            continue;
+        }
+        let Some(version) = update::nightly_version(&tag) else {
+            continue;
+        };
+        let newer = match &best {
+            Some((best, _)) => version > *best,
+            None => true,
+        };
+        if newer {
+            best = Some((version, tag));
+        }
+    }
+    best.map(|(_, tag)| tag)
+}
+
+/// Lê `(tag_name, draft)` de cada release da lista JSON sem serde: percorre
+/// o documento respeitando strings e escapes, e só olha os campos de
+/// primeiro nível de cada objeto da lista.
+fn parse_release_tags(body: &str) -> Vec<(String, bool)> {
+    let bytes = body.as_bytes();
+    let mut releases = Vec::new();
+    let mut depth = 0usize;
+    let mut tag: Option<String> = None;
+    let mut draft = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let Some((text, after)) = json_string(body, i) else {
+                break;
+            };
+            i = after;
+            let mut colon = after;
+            while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
+                colon += 1;
+            }
+            if colon < bytes.len() && bytes[colon] == b':' {
+                let mut value = colon + 1;
+                while value < bytes.len() && bytes[value].is_ascii_whitespace() {
+                    value += 1;
+                }
+                if depth == 1 && text == "tag_name" {
+                    if let Some((tag_text, after_tag)) = json_string(body, value) {
+                        tag = Some(tag_text.to_string());
+                        i = after_tag;
+                    }
+                } else if depth == 1 && text == "draft" {
+                    let rest = &body[value..];
+                    if rest.starts_with("true") {
+                        draft = true;
+                        i = value + "true".len();
+                    } else if rest.starts_with("false") {
+                        draft = false;
+                        i = value + "false".len();
+                    }
+                }
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    tag = None;
+                    draft = false;
+                }
+                i += 1;
+            }
+            b'}' => {
+                if depth == 1 {
+                    if let Some(tag) = tag.take() {
+                        releases.push((tag, draft));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    releases
+}
+
+/// String JSON que começa em `start` (índice da aspa de abertura): devolve o
+/// conteúdo cru e o índice depois da aspa de fechamento. `None` se não fecha.
+fn json_string(body: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = body.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some((&body[start + 1..i], i + 1)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Regra de atualização por canal, explícita e testada:
+///
+/// - **Estável**: só considera uma tag estável. Instalado estável só recebe
+///   estável mais nova (o mesmo contrato de antes). Instalado nightly recebe
+///   a estável publicada mesmo quando o número dela é menor: escolher Estável
+///   é o pedido explícito de sair da linha nightly (ex.: `0.9.2-nightly.…`
+///   volta para `0.9.1`).
+/// - **Nightly**: só considera uma tag nightly, e só quando ela é mais nova
+///   que a instalada, inclusive vindo de uma estável (`0.9.1` →
+///   `0.9.2-nightly`). No mesmo núcleo a estável ganha da prerelease
+///   (semver), então `0.9.2` instalada não é rebaixada para `0.9.2-nightly.…`.
+///
+/// Mesma versão instalada e publicada nunca oferece atualização, nos dois canais.
+fn update_available(current: &str, latest: &str, channel: Channel) -> bool {
+    let (Some(current), Some(latest)) = (
+        update::ReleaseVersion::parse(current),
+        update::ReleaseVersion::parse(latest),
+    ) else {
+        return false;
+    };
+    use update::ReleaseVersion::{Nightly, Stable};
+    match channel {
+        Channel::Stable => match (current, latest) {
+            (Nightly(_), Stable(_)) => true,
+            (Stable(_), Stable(_)) => latest > current,
+            _ => false,
+        },
+        Channel::Nightly => matches!(latest, Nightly(_)) && latest > current,
     }
 }
 
@@ -13319,7 +13495,10 @@ mod tests {
         // Segunda abertura não re-checa: Esc fecha, reabrir mantém o estado.
         apply(&mut session, Message::ClosePrintDialog);
         let current = format!("v{}", env!("CARGO_PKG_VERSION"));
-        apply(&mut session, Message::UpdateChecked(Ok(current)));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok(current)),
+        );
         apply(&mut session, Message::ToggleSettings);
         match &session {
             Session::Ready(r) => {
@@ -13366,7 +13545,10 @@ mod tests {
         // Abrir Configurações durante a checagem não dispara outra.
         apply(&mut session, Message::ToggleSettings);
         assert_eq!(session.settings().update, UpdateState::Checking);
-        apply(&mut session, Message::UpdateChecked(Ok("v99.0.0".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
         apply(&mut session, Message::ToggleSettings);
         apply(&mut session, Message::ToggleSettings);
         assert_eq!(
@@ -13382,7 +13564,10 @@ mod tests {
     fn update_install_moves_through_installed_and_failed() {
         let mut session = Session::empty();
         apply(&mut session, Message::ToggleSettings);
-        apply(&mut session, Message::UpdateChecked(Ok("v99.0.0".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
         assert_eq!(
             session.settings().update,
             UpdateState::Available("v99.0.0".into())
@@ -13464,7 +13649,10 @@ mod tests {
         isolated(|| {
             let mut session = Session::empty();
             apply(&mut session, Message::ToggleSettings);
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             apply(&mut session, Message::ClosePrintDialog);
             let _ = session.begin_open(OpenSource::Path(sample_pdf()));
             assert!(matches!(&session, Session::Loading { .. }));
@@ -13495,7 +13683,10 @@ mod tests {
         assert_eq!(tabs.settings.permissions, PermissionsState::Checking);
         assert_eq!(tabs.settings.update, UpdateState::Checking);
         apply(&mut session, Message::PermissionsChecked(Ok(())));
-        apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+        );
         apply(&mut session, Message::ClosePrintDialog);
         let Session::Ready(tabs) = &session else {
             panic!("expected ready tabs");
@@ -13564,7 +13755,10 @@ mod tests {
     fn update_checked_marks_available_current_and_failed() {
         let ready = sample_ready().expect("update regression requires fixture and Pdfium");
         let mut session = Session::Ready(Tabs::single(ready));
-        apply(&mut session, Message::UpdateChecked(Ok("v99.99.99".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.99.99".into())),
+        );
         assert_eq!(
             match &session {
                 Session::Ready(tabs) => &tabs.settings.update,
@@ -13572,7 +13766,10 @@ mod tests {
             },
             &UpdateState::Available("v99.99.99".into())
         );
-        apply(&mut session, Message::UpdateChecked(Err("offline".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Err("offline".into())),
+        );
         if let Session::Ready(tabs) = &session {
             assert_eq!(tabs.settings.update, UpdateState::Failed);
         } else {
@@ -13585,8 +13782,168 @@ mod tests {
         let body = r#"{"url":"x","tag_name":"v0.4.0","name":"TsuruPDF v0.4.0"}"#;
         assert_eq!(parse_latest_tag(body).as_deref(), Some("v0.4.0"));
         assert_eq!(parse_latest_tag("{}"), None);
-        assert!(!update_available("0.4.0", "v0.4.0"));
-        assert!(update_available("0.4.0", "v0.5.0"));
+        assert!(!update_available("0.4.0", "v0.4.0", Channel::Stable));
+        assert!(update_available("0.4.0", "v0.5.0", Channel::Stable));
+    }
+
+    #[test]
+    fn latest_nightly_tag_picks_highest_nightly_and_ignores_stable_and_drafts() {
+        let body = r#"
+        [
+          {
+            "tag_name": "v0.9.3-nightly.20261216.1",
+            "draft": true,
+            "body": "rascunho com \"tag_name\": \"v9.9.9-nightly.20261217.1\" e } dentro de string"
+          },
+          {
+            "tag_name": "v1.0.0",
+            "draft": false,
+            "prerelease": false
+          },
+          {
+            "tag_name": "v0.9.2-nightly.20261214.9",
+            "draft": false,
+            "prerelease": true,
+            "body": "nota com } e \"aspas\" soltas"
+          },
+          {
+            "tag_name": "v0.9.2-nightly.20261214.10",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{"name": "TsuruPDF-0.9.2-nightly.20261214.10-aarch64-apple-darwin.dmg", "url": "x"}]
+          },
+          {
+            "tag_name": "v0.9.1-nightly.20261215.99",
+            "draft": false,
+            "prerelease": true
+          }
+        ]
+        "#;
+        assert_eq!(
+            latest_nightly_tag(body).as_deref(),
+            Some("v0.9.2-nightly.20261214.10")
+        );
+        assert_eq!(latest_nightly_tag("[]"), None);
+        assert_eq!(
+            latest_nightly_tag(r#"[{"tag_name":"v1.0.0","draft":false}]"#),
+            None,
+            "estável não é nightly"
+        );
+        assert_eq!(
+            latest_nightly_tag(r#"[{"tag_name":"v0.9.2-nightly.20261214.1\"#),
+            None
+        );
+    }
+
+    #[test]
+    fn channel_update_rule_trades_channels_only_where_documented() {
+        let cases = [
+            (
+                "0.9.2-nightly.20261214.9",
+                "v0.9.2-nightly.20261214.10",
+                Channel::Nightly,
+                true,
+            ),
+            (
+                "0.9.1-nightly.20261215.99",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                true,
+            ),
+            ("0.9.1", "v0.9.2-nightly.20261214.1", Channel::Nightly, true),
+            ("0.9.2-nightly.20261214.1", "v0.9.1", Channel::Stable, true),
+            ("0.9.2-nightly.20261214.1", "v0.9.2", Channel::Stable, true),
+            ("0.9.1", "v0.9.1", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                false,
+            ),
+            (
+                "0.9.2",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                false,
+            ),
+            ("0.9.1", "v0.9.2-nightly.20261214.1", Channel::Stable, false),
+            ("0.9.1", "v0.9.2", Channel::Nightly, false),
+            ("0.9.3", "v0.9.2", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.10",
+                "v0.9.2-nightly.20261214.9",
+                Channel::Nightly,
+                false,
+            ),
+        ];
+        for (current, latest, channel, expected) in cases {
+            assert_eq!(
+                update_available(current, latest, channel),
+                expected,
+                "{current} vs {latest} ({channel:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn set_channel_persists_rechecks_immediately_and_ignores_stale_result() {
+        let prefs =
+            std::env::temp_dir().join(format!("tsuro-prefs-unit-{}-channel", std::process::id()));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            assert_eq!(session.settings().channel, Channel::Stable);
+            apply(&mut session, Message::ToggleSettings);
+            let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok(current_tag.clone())),
+            );
+            assert_eq!(session.settings().update, UpdateState::Current);
+
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            assert_eq!(session.settings().channel, Channel::Nightly);
+            assert_eq!(crate::prefs::read_channel(), Channel::Nightly);
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Checking,
+                "trocar o canal re-checa na hora"
+            );
+            assert_eq!(Session::empty().settings().channel, Channel::Nightly);
+
+            // Resposta da checagem antiga não sobrescreve o canal novo.
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+            );
+            assert_eq!(session.settings().update, UpdateState::Checking);
+
+            let next_minor = env!("CARGO_PKG_VERSION_MINOR").parse::<u64>().unwrap() + 1;
+            let nightly_tag = format!(
+                "v{}.{}.0-nightly.20261214.1",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                next_minor
+            );
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly_tag.clone())),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Available(nightly_tag.clone())
+            );
+
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            assert_eq!(session.settings().channel, Channel::Stable);
+            assert_eq!(session.settings().update, UpdateState::Checking);
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok(current_tag)),
+            );
+            assert_eq!(session.settings().update, UpdateState::Current);
+            assert_eq!(crate::prefs::read_channel(), Channel::Stable);
+        });
+        let _ = std::fs::remove_file(&prefs);
     }
 
     #[test]
@@ -13607,7 +13964,10 @@ mod tests {
         assert_eq!(tabs.active_index(), 1);
         assert_eq!(tabs.settings.update, UpdateState::Checking);
         apply(&mut session, Message::ToggleSettings);
-        apply(&mut session, Message::UpdateChecked(Ok("v99.99.99".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.99.99".into())),
+        );
         apply(&mut session, Message::ClosePrintDialog);
         apply(&mut session, Message::SelectTab(0));
         apply(&mut session, Message::ToggleSettings);
@@ -13649,7 +14009,10 @@ mod tests {
                 panic!("expected remaining tab");
             };
             assert_eq!(tabs.settings.update, UpdateState::Checking);
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("expected remaining tab");
             };
@@ -13659,7 +14022,10 @@ mod tests {
             assert!(matches!(session, Session::Empty(_)));
             // A checagem feita na aba segue para o Início: não se repete.
             assert_eq!(session.settings().update, UpdateState::Current);
-            apply(&mut session, Message::UpdateChecked(Ok("v99.99.99".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v99.99.99".into())),
+            );
             assert_eq!(
                 session.settings().update,
                 UpdateState::Available("v99.99.99".into())
@@ -13694,7 +14060,7 @@ mod tests {
             ("0.4.0-dev", "v1.0.0", false),
         ] {
             assert_eq!(
-                update_available(current, latest),
+                update_available(current, latest, Channel::Stable),
                 expected,
                 "{current} vs {latest}"
             );
@@ -13721,7 +14087,10 @@ mod tests {
             ("garbage", UpdateState::Failed),
             ("", UpdateState::Failed),
         ] {
-            apply(&mut session, Message::UpdateChecked(Ok(tag.into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok(tag.into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("expected ready tabs");
             };
@@ -13819,7 +14188,10 @@ mod tests {
             assert!(session.settings().open);
             apply(&mut session, Message::RotateView);
             assert_eq!(active_ready(&session).view_rotation, 0);
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("expected ready tabs");
             };
@@ -13853,7 +14225,10 @@ mod tests {
             );
             assert_eq!(tabs.settings.update, UpdateState::Checking);
             session.finish_open(Ok(second));
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("external delivery must open a new tab");
             };
