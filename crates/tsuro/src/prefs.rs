@@ -1,10 +1,12 @@
-//! Preferências do Tsuru (`theme=system|dark|light`, `lang=pt|en`).
+//! Preferências do Tsuru (`theme=system|dark|light`, `lang=pt|en`,
+//! `channel=stable|nightly`).
 //!
 //! Mesmo padrão de `recents_file()` em `browse.rs`: `TSURO_PREFS` vence,
 //! depois macOS `~/Library/Application Support/Tsuru/prefs`, `$XDG_DATA_HOME`,
 //! e os caminhos antigos (`Tsuro`) são adotados uma vez por `crate::legacy`.
 //! `~/.local/share`, por fim o temp dir. Leitura cega: qualquer erro → padrão.
-//! Arquivo antigo só com `theme=` continua válido (`lang` cai para PT).
+//! Arquivo antigo só com `theme=` continua válido (`lang` cai para PT,
+//! `channel` para stable).
 //! `theme` ausente ou inválido cai em `system` (o padrão), não mais em `dark`.
 
 #[cfg(test)]
@@ -22,6 +24,16 @@ pub enum ThemePref {
     System,
     Dark,
     Light,
+}
+
+/// Canal de atualização escolhido em Configurações → Atualização: `stable`
+/// consulta `/releases/latest`; `nightly` procura a maior prerelease
+/// `-nightly.` publicada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel {
+    #[default]
+    Stable,
+    Nightly,
 }
 
 #[cfg(test)]
@@ -90,7 +102,27 @@ pub fn read_theme_pref() -> ThemePref {
 }
 
 pub fn save_theme_pref(pref: ThemePref) -> std::io::Result<()> {
-    write_prefs(pref, read_lang(), read_annot_color_pref())
+    write_prefs(pref, read_lang(), read_annot_color_pref(), read_channel())
+}
+
+pub fn read_channel() -> Channel {
+    pairs()
+        .into_iter()
+        .find(|(k, _)| k == "channel")
+        .map(|(_, v)| match v.as_str() {
+            "nightly" => Channel::Nightly,
+            _ => Channel::Stable,
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_channel(channel: Channel) -> std::io::Result<()> {
+    write_prefs(
+        read_theme_pref(),
+        read_lang(),
+        read_annot_color_pref(),
+        channel,
+    )
 }
 
 pub fn read_lang() -> Lang {
@@ -106,7 +138,12 @@ pub fn read_lang() -> Lang {
 }
 
 pub fn save_lang(lang: Lang) -> std::io::Result<()> {
-    write_prefs(read_theme_pref(), lang, read_annot_color_pref())
+    write_prefs(
+        read_theme_pref(),
+        lang,
+        read_annot_color_pref(),
+        read_channel(),
+    )
 }
 
 /// Cor preferida para novas marcações (#132, F-MARC-05). `None` = sem
@@ -119,13 +156,13 @@ pub fn read_annot_color_pref() -> Option<crate::session::AnnotColor> {
 }
 
 pub fn save_annot_color_pref(color: crate::session::AnnotColor) -> std::io::Result<()> {
-    write_prefs(read_theme_pref(), read_lang(), Some(color))
+    write_prefs(read_theme_pref(), read_lang(), Some(color), read_channel())
 }
 
 /// "Padrão" no seletor de cor (#132): apaga a chave `annot_color` do prefs,
 /// para a próxima sessão voltar aos defaults por tipo.
 pub fn clear_annot_color_pref() -> std::io::Result<()> {
-    write_prefs(read_theme_pref(), read_lang(), None)
+    write_prefs(read_theme_pref(), read_lang(), None, read_channel())
 }
 
 fn pairs() -> Vec<(String, String)> {
@@ -146,6 +183,7 @@ fn write_prefs(
     pref: ThemePref,
     lang: Lang,
     annot_color: Option<crate::session::AnnotColor>,
+    channel: Channel,
 ) -> std::io::Result<()> {
     let file = prefs_file();
     if let Some(parent) = file.parent() {
@@ -160,7 +198,11 @@ fn write_prefs(
         Lang::Pt => "pt",
         Lang::En => "en",
     };
-    let mut body = format!("theme={theme}\nlang={lang}\n");
+    let channel = match channel {
+        Channel::Stable => "stable",
+        Channel::Nightly => "nightly",
+    };
+    let mut body = format!("theme={theme}\nlang={lang}\nchannel={channel}\n");
     if let Some(color) = annot_color {
         body.push_str(&format!("annot_color={}\n", color.as_str()));
     }
@@ -262,6 +304,38 @@ mod tests {
                 "prefs sem a chave depois do padrão: {saved:?}"
             );
             assert_eq!(read_theme_pref(), ThemePref::Light, "tema fica: {saved:?}");
+        });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn channel_roundtrips_and_defaults_to_stable() {
+        let path = temp_prefs("channel");
+        let _ = std::fs::remove_file(&path);
+        with_prefs_path(path.clone(), || {
+            assert_eq!(read_channel(), Channel::Stable, "sem arquivo, estável");
+            save_channel(Channel::Nightly).unwrap();
+            assert_eq!(read_channel(), Channel::Nightly);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("channel=nightly\n"), "{saved:?}");
+            // Salvar qualquer outra preferência não perde o canal.
+            save_theme_pref(ThemePref::Light).unwrap();
+            save_lang(Lang::En).unwrap();
+            assert_eq!(read_channel(), Channel::Nightly);
+            assert_eq!(read_theme_pref(), ThemePref::Light);
+            assert_eq!(read_lang(), Lang::En);
+            save_channel(Channel::Stable).unwrap();
+            assert_eq!(read_channel(), Channel::Stable);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("channel=stable\n"), "{saved:?}");
+            // Arquivo antigo só com theme= vale; canal desconhecido cai no padrão.
+            std::fs::write(&path, "theme=light\n").unwrap();
+            assert_eq!(read_theme_pref(), ThemePref::Light);
+            assert_eq!(read_channel(), Channel::Stable);
+            std::fs::write(&path, "theme=dark\nchannel=nightly\n").unwrap();
+            assert_eq!(read_channel(), Channel::Nightly);
+            std::fs::write(&path, "channel=banana\n").unwrap();
+            assert_eq!(read_channel(), Channel::Stable);
         });
         let _ = std::fs::remove_file(&path);
     }

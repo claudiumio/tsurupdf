@@ -197,6 +197,81 @@ pub(crate) fn release_version(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
+/// `[maior, menor, patch, data, run]` de `vX.Y.Z-nightly.<aaaammdd>.<run>`;
+/// `None` fora desse formato. Mesmo formato de `nightlyVersion()` em
+/// `scripts/nightly-release.ts`, com a data e o run comparados numericamente.
+pub(crate) fn nightly_version(tag: &str) -> Option<[u64; 5]> {
+    let rest = tag.strip_prefix('v').unwrap_or(tag);
+    let (core, meta) = rest.split_once("-nightly.")?;
+    let core = release_version(core)?;
+    let (date, run) = meta.split_once('.')?;
+    if date.len() != 8 || !date.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if run.is_empty() || !run.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some([
+        core[0],
+        core[1],
+        core[2],
+        date.parse().ok()?,
+        run.parse().ok()?,
+    ])
+}
+
+/// Versão de release que o app conhece: estável `X.Y.Z` ou nightly
+/// `X.Y.Z-nightly.<aaaammdd>.<run>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseVersion {
+    Stable([u64; 3]),
+    Nightly([u64; 5]),
+}
+
+impl ReleaseVersion {
+    pub(crate) fn parse(tag: &str) -> Option<Self> {
+        release_version(tag)
+            .map(Self::Stable)
+            .or_else(|| nightly_version(tag).map(Self::Nightly))
+    }
+
+    fn core(self) -> [u64; 3] {
+        match self {
+            Self::Stable(core) => core,
+            Self::Nightly(nightly) => [nightly[0], nightly[1], nightly[2]],
+        }
+    }
+
+    fn prerelease(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Stable(_) => None,
+            Self::Nightly(nightly) => Some((nightly[3], nightly[4])),
+        }
+    }
+}
+
+/// Semver entre canais: o núcleo decide primeiro; no mesmo núcleo o estável
+/// é mais novo que qualquer nightly (`X.Y.Z` > `X.Y.Z-nightly.…`); duas
+/// nightlies comparam data e run.
+impl Ord for ReleaseVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.core()
+            .cmp(&other.core())
+            .then_with(|| match (self.prerelease(), other.prerelease()) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(left), Some(right)) => left.cmp(&right),
+            })
+    }
+}
+
+impl PartialOrd for ReleaseVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Apaga de `update_dir` os instaladores com versão ≤ `current`: já aplicados
 /// ou obsoletos. Mantém os mais novos (instalação que falhou) e qualquer
 /// arquivo cujo nome ou versão não seja reconhecido.
@@ -694,6 +769,81 @@ mod tests {
         assert_eq!(
             source.sums_url,
             "https://github.com/claudiumio/tsuro-pdf/releases/download/v0.5.5/SHA256SUMS"
+        );
+        let tag = "v0.9.2-nightly.20261214.1";
+        let nightly = release_source(tag).expect("o instalador aceita tag nightly");
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                nightly.asset_name,
+                "TsuruPDF-0.9.2-nightly.20261214.1-aarch64-apple-darwin.dmg"
+            );
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(
+                nightly.asset_name,
+                "TsuruPDF-0.9.2-nightly.20261214.1-x86_64-pc-windows-msvc-setup.exe"
+            );
+        }
+        assert_eq!(
+            nightly.asset_url,
+            format!(
+                "https://github.com/claudiumio/tsuro-pdf/releases/download/{tag}/{}",
+                nightly.asset_name
+            )
+        );
+        assert_eq!(
+            nightly.sums_url,
+            format!("https://github.com/claudiumio/tsuro-pdf/releases/download/{tag}/SHA256SUMS")
+        );
+    }
+
+    #[test]
+    fn nightly_version_and_order_follow_nightly_release_script() {
+        assert_eq!(
+            nightly_version("v0.9.2-nightly.20261214.10"),
+            Some([0, 9, 2, 20261214, 10])
+        );
+        assert_eq!(
+            nightly_version("0.9.2-nightly.20261214.10"),
+            Some([0, 9, 2, 20261214, 10])
+        );
+        for bad in [
+            "v0.9.2",
+            "v0.9.2-nightly.2026121.1",
+            "v0.9.2-nightly.20261214",
+            "v0.9.2-nightly.20261214.x",
+            "v0.9.2-nightly.20261214.1.2",
+            "v0.9.2-rc1-nightly.20261214.1",
+            "v0.9.2-nightly.20261214.",
+            "v01.9.2-nightly.20261214.1",
+        ] {
+            assert_eq!(nightly_version(bad), None, "{bad}");
+        }
+        let v = |tag| ReleaseVersion::parse(tag).unwrap();
+        assert!(v("v0.9.2-nightly.20261214.10") > v("v0.9.2-nightly.20261214.9"));
+        assert!(v("v0.9.2-nightly.20261214.1") > v("v0.9.1-nightly.20261215.99"));
+        assert!(v("v0.9.2") > v("v0.9.2-nightly.20261214.10"));
+        assert!(v("v0.9.2-nightly.20261214.10") > v("v0.9.1"));
+        assert!(v("v0.9.2") > v("v0.9.1"));
+        assert_eq!(
+            v("v0.9.2-nightly.20261214.10"),
+            v("0.9.2-nightly.20261214.10")
+        );
+        assert_eq!(ReleaseVersion::parse("v0.9.2-rc.1"), None);
+    }
+
+    #[test]
+    fn installer_version_accepts_nightly_setup_names() {
+        assert_eq!(
+            installer_version("TsuruPDF-0.9.2-nightly.20261214.1-x86_64-pc-windows-msvc-setup.exe"),
+            Some("0.9.2-nightly.20261214.1")
+        );
+        let tag = "v0.9.2-nightly.20261214.1";
+        let plist =
+            "<key>CFBundleShortVersionString</key><string>0.9.2-nightly.20261214.1</string>";
+        assert_eq!(
+            plist_version(plist),
+            Some(tag.strip_prefix('v').unwrap()),
+            "o instalador macOS confere a versão do plist contra a tag sem v"
         );
     }
 
