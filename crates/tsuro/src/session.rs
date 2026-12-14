@@ -2491,7 +2491,7 @@ impl UpdateState {
     /// nem resposta de checagem pode sobrescrever esse estado — uma resposta
     /// atrasada reabriria o botão de instalar por cima de um `install_release`
     /// ainda rodando e apagaria o pedido de reinício.
-    fn install_in_flight(&self) -> bool {
+    pub(crate) fn install_in_flight(&self) -> bool {
         matches!(self, Self::Installing(_) | Self::Installed(_))
     }
 }

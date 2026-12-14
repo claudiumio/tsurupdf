@@ -546,6 +546,23 @@ fn offer_is_step_back(tag: &str) -> bool {
     )
 }
 
+/// Dica da linha Canal. Com instalação em curso ou reinício pendente o
+/// segmentado segue desenhado igual e o clique é ignorado (`SetChannel`), então
+/// a dica é quem responde ao clique dizendo que a troca está bloqueada.
+fn channel_hint(t: Tokens, blocked: bool) -> &'static str {
+    if blocked {
+        t.lang.pick(
+            "Aguarde a instalação terminar.",
+            "Wait for the install to finish.",
+        )
+    } else {
+        t.lang.pick(
+            "Estável: releases; Nightly: builds. Trocar instala.",
+            "Stable: releases; Nightly: main. Switching installs.",
+        )
+    }
+}
+
 /// Prefixo da oferta de versão. Voltar para uma estável mais antiga não é
 /// versão nova: o rótulo diz para onde vai.
 fn offer_prefix(t: Tokens, tag: &str) -> &'static str {
@@ -4390,10 +4407,7 @@ fn settings_groups(
                 ),
             ])),
         )
-        .hint(t.lang.pick(
-            "Estável: releases; Nightly: builds. Trocar instala.",
-            "Stable: releases; Nightly: main. Switching installs.",
-        )),
+        .hint(channel_hint(t, settings.update.install_in_flight())),
     ];
     match &settings.update {
         UpdateState::Checking => updates.push(SettingsRowSpec::new(
@@ -7518,17 +7532,19 @@ mod tests {
 
     #[test]
     fn settings_updates_channel_selector_reports_channel_in_both_languages() {
-        for (lang, label, hint, stable_label) in [
+        for (lang, label, hint, wait_hint, stable_label) in [
             (
                 Lang::Pt,
                 "Canal",
                 "Estável: releases; Nightly: builds. Trocar instala.",
+                "Aguarde a instalação terminar.",
                 "Estável",
             ),
             (
                 Lang::En,
                 "Channel",
                 "Stable: releases; Nightly: main. Switching installs.",
+                "Wait for the install to finish.",
                 "Stable",
             ),
         ] {
@@ -7563,6 +7579,26 @@ mod tests {
                     options[1].2,
                     Message::SetChannel(Channel::Nightly)
                 ));
+            }
+
+            // Instalação em curso ou reinício pendente: o segmentado é desenhado
+            // igual e o clique é ignorado, então a dica é quem avisa.
+            for update in [
+                UpdateState::Installing("v1.2.3".into()),
+                UpdateState::Installed("v1.2.3".into()),
+            ] {
+                let t = Tokens::for_theme(Theme::Dark, lang);
+                let settings = SettingsPanel {
+                    update,
+                    ..SettingsPanel::default()
+                };
+                let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+                let row = groups
+                    .iter()
+                    .flat_map(|group| &group.rows)
+                    .find(|row| row.label == label)
+                    .expect("linha Canal");
+                assert_eq!(row.hint, Some(wait_hint));
             }
         }
     }
@@ -7691,24 +7727,35 @@ mod tests {
         let callout_size = crate::kiri::text_style(crate::kiri::TextKind::Callout, false).size;
         for lang in [Lang::Pt, Lang::En] {
             let t = Tokens::for_theme(Theme::Dark, lang);
-            let settings = SettingsPanel::default();
-            let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
-            let row = groups
-                .iter()
-                .flat_map(|group| &group.rows)
-                .find(|row| row.label == lang.pick("Canal", "Channel"))
-                .expect("linha Canal");
             let stable = lang.pick("Estável", "Stable");
             let control_w = crate::fit::width_px(stable, body_size)
                 + crate::fit::width_px("Nightly", body_size)
                 + 2.0 * 10.0 * 2.0
                 + 2.0 * SETTINGS_SEG_TRACK_PAD;
             let text_w = column - 2.0 * SETTINGS_ROW_PAD - control_w - SETTINGS_ROW_CONTROL_GAP;
-            let hint_w = crate::fit::width_px(row.hint.expect("dica"), callout_size);
-            assert!(
-                hint_w <= text_w,
-                "{lang:?}: dica {hint_w:.1}px > texto {text_w:.1}px (coluna {column}px)"
-            );
+            // As duas dicas: a normal e a de espera, que aparece durante a
+            // instalação ou com o reinício pendente.
+            for update in [
+                UpdateState::Current,
+                UpdateState::Installing("v1.2.3".into()),
+            ] {
+                let settings = SettingsPanel {
+                    update,
+                    ..SettingsPanel::default()
+                };
+                let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+                let row = groups
+                    .iter()
+                    .flat_map(|group| &group.rows)
+                    .find(|row| row.label == lang.pick("Canal", "Channel"))
+                    .expect("linha Canal");
+                let hint = row.hint.expect("dica");
+                let hint_w = crate::fit::width_px(hint, callout_size);
+                assert!(
+                    hint_w <= text_w,
+                    "{lang:?}: dica \"{hint}\" {hint_w:.1}px > texto {text_w:.1}px (coluna {column}px)"
+                );
+            }
         }
     }
 
