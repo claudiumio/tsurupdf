@@ -6,7 +6,7 @@
 
 - `TsuruPDF` e `libpdfium.so`: ELFs mínimos com os mesmos `DT_NEEDED` do
   binário publicado (`libcups.so.2`, `libgcc_s.so.1`, `libm.so.6`,
-  `libc.so.6`, `libpthread.so.0`). Gerados com:
+  `libc.so.6`). O `libpdfium.so` fixture adiciona `libpthread.so.0`. Gerados com:
   - `gcc -O0 -s -o TsuruPDF main.c -Wl,--no-as-needed -l:libcups.so.2 -l:libm.so.6 -l:libgcc_s.so.1`
   - `gcc -shared -fPIC -O0 -s -o libpdfium.so lib.c -Wl,--no-as-needed -l:libpthread.so.0 -l:libm.so.6 -l:libgcc_s.so.1`
 - `tsurupdf.desktop`: cópia do `.desktop` que o bundle gera (`Exec=TsuruPDF %F`).

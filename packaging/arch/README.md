@@ -16,7 +16,7 @@ não existir. **O comando que funciona hoje:**
 # 1. baixe o artefato do branch/CI e coloque o .tar.xz NESTE diretório
 gh run download <run-do-branch> -n nightly-tarball -D .
 # 2. gere o sha real a partir do arquivo local
-updpkgsums          # ou: sed -i "s/REPLACE_WITH_RELEASE_SHA256/$(sha256sum TsuruPDF-*.tar.xz | cut -d' ' -f1)/" PKGBUILD
+updpkgsums          # so isto: reescreve so o array sha256sums
 # 3. construa e instale
 makepkg -si
 ```

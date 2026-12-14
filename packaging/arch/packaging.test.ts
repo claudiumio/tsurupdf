@@ -109,23 +109,27 @@ function walkFiles(dir: string, prefix = ""): string[] {
   return out;
 }
 
+// Linha do array sha256sums: a única que updpkgsums (e o procedimento
+// documentado) reescreve. Trocar o marcador sem âncora também reescrevia
+// a linha do guarda em package() — foi o achado 1 da revisão TSUR-72.
+const SHA_ARRAY_LINE = /^sha256sums=\('REPLACE_WITH_RELEASE_SHA256'\)$/m;
+
 /** Cópia do PKGBUILD com um sha válido qualquer: o gate de marcador é
  * testado à parte; os demais testes exercitam o package() de verdade. */
 function pkgbuildWithSha(): string {
   const src = readFileSync(PKGBUILD, "utf8");
   const digest = "a".repeat(64);
-  const text = src.includes(PLACEHOLDER_SHA) ? src.replace(PLACEHOLDER_SHA, digest) : src;
+  const text = SHA_ARRAY_LINE.test(src)
+    ? src.replace(SHA_ARRAY_LINE, `sha256sums=('${digest}')`)
+    : src;
   const dir = mkdtempSync(join(tmpdir(), "tsuro-arch-pkgbuild-"));
   const copy = join(dir, "PKGBUILD");
   writeFileSync(copy, text);
   return copy;
 }
 
-/** Roda package() com $srcdir já contendo TsuruPDF-<pkgver>. */
-function runPackage(file: string, srcdir: string): string {
-  const pkgdir = join(dirname(srcdir), "pkg");
-  mkdirSync(pkgdir, { recursive: true });
-  const run = Bun.spawnSync(
+function spawnPackage(file: string, srcdir: string, pkgdir: string) {
+  return Bun.spawnSync(
     [
       "bash",
       "--noprofile",
@@ -139,25 +143,40 @@ function runPackage(file: string, srcdir: string): string {
     ],
     { cwd: REPO },
   );
+}
+
+/** Roda package() com $srcdir já contendo TsuruPDF-<pkgver>. */
+function runPackage(file: string, srcdir: string): string {
+  const pkgdir = join(dirname(srcdir), "pkg");
+  mkdirSync(pkgdir, { recursive: true });
+  const run = spawnPackage(file, srcdir, pkgdir);
   if (run.exitCode !== 0) {
     throw new Error(`package() falhou: ${run.stderr.toString().trim()}`);
   }
   return pkgdir;
 }
 
-/** Monta o tarball sintético (mesmo layout da release) e roda package(). */
-function buildFromFixture(): { root: string; pkgdir: string } {
-  const root = mkdtempSync(join(tmpdir(), "tsuro-arch-"));
+/** Monta $root/src/TsuruPDF-<pkgver> com os membros da release; omit/extra
+ * montam o tarball fora do contrato para exercitar a recusa do package(). */
+function stageFixture(root: string, opts: { omit?: string; extra?: string } = {}): string {
   const version = pkgbuildScalar("pkgver");
   const srcdir = join(root, "src");
   const staged = join(srcdir, `TsuruPDF-${version}`);
   mkdirSync(staged, { recursive: true });
   for (const name of ARCHIVE_FILES) {
+    if (name === opts.omit) continue;
     const source = name === "LICENSE" ? join(REPO, "LICENSE") : join(FIXTURES, name);
     copyFileSync(source, join(staged, name));
   }
-  chmodSync(join(staged, "TsuruPDF"), 0o755);
-  return { root, pkgdir: runPackage(pkgbuildWithSha(), srcdir) };
+  if (opts.extra) writeFileSync(join(staged, opts.extra), "extra\n");
+  if (opts.omit !== "TsuruPDF") chmodSync(join(staged, "TsuruPDF"), 0o755);
+  return srcdir;
+}
+
+/** Monta o tarball sintético (mesmo layout da release) e roda package(). */
+function buildFromFixture(): { root: string; pkgdir: string } {
+  const root = mkdtempSync(join(tmpdir(), "tsuro-arch-"));
+  return { root, pkgdir: runPackage(pkgbuildWithSha(), stageFixture(root)) };
 }
 
 function withFixture<T>(fn: (built: { root: string; pkgdir: string }) => T): T {
@@ -346,6 +365,76 @@ describe.skipIf(!linux || !hasBash)("PKGBUILD Arch", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // Achados 1 e 3 da revisão TSUR-72 (request-changes em 17ec43d):
+  // 1) o procedimento documentado (updpkgsums) tem de trocar só o array
+  //    sha256sums — nunca a linha do guarda em package(); depois dele,
+  //    package() tem de funcionar sobre a cópia.
+  // 3) o guarda de conteúdo tem de recusar (exit != 0) um membro faltando
+  //    E um membro extra, também fora do modo artefato real.
+
+  test("o procedimento documentado troca so o array sha256sums e package() funciona", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-arch-doc-"));
+    try {
+      const src = readFileSync(PKGBUILD, "utf8");
+      // A regex do array casa EXATAMENTE uma vez, e o marcador continua
+      // presente na comparação do guarda: e isso que o fallback sed
+      // antigo destruia (trocava as duas ocorrencias).
+      expect(src.match(SHA_ARRAY_LINE)).toHaveLength(1);
+      const guardLines = src.split("\n").filter((l) => l.includes(PLACEHOLDER_SHA));
+      expect(guardLines).toHaveLength(2);
+      const digest = "b".repeat(64);
+      const updated = src.replace(SHA_ARRAY_LINE, `sha256sums=('${digest}')`);
+      expect(updated.split("\n").filter((l) => l.includes(PLACEHOLDER_SHA))).toHaveLength(1);
+      expect(updated).toContain('[ "${sha256sums[0]}" = "' + PLACEHOLDER_SHA + '" ]');
+
+      const copy = join(root, "PKGBUILD");
+      writeFileSync(copy, updated);
+      const srcdir = stageFixture(root);
+      const pkgdir = join(root, "pkg");
+      mkdirSync(pkgdir, { recursive: true });
+      const run = spawnPackage(copy, srcdir, pkgdir);
+      if (run.exitCode !== 0) {
+        throw new Error(`package() apos o procedimento documentado falhou: ${run.stderr.toString().trim()}`);
+      }
+      expect(statSync(join(pkgdir, "usr/lib/tsurupdf/TsuruPDF")).isFile()).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("package() recusa um membro faltando do tarball", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-arch-missing-"));
+    try {
+      const srcdir = stageFixture(root, { omit: "libpdfium.so" });
+      const pkgdir = join(root, "pkg");
+      mkdirSync(pkgdir, { recursive: true });
+      const run = spawnPackage(pkgbuildWithSha(), srcdir, pkgdir);
+      expect(run.exitCode).not.toBe(0);
+      const out = `${run.stdout.toString()}${run.stderr.toString()}`;
+      expect(out).toContain("tarball mudou");
+      expect(Bun.file(join(pkgdir, "usr/lib/tsurupdf/TsuruPDF")).size).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("package() recusa um membro extra do tarball", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-arch-extra-"));
+    try {
+      const srcdir = stageFixture(root, { extra: "surpresa.txt" });
+      const pkgdir = join(root, "pkg");
+      mkdirSync(pkgdir, { recursive: true });
+      const run = spawnPackage(pkgbuildWithSha(), srcdir, pkgdir);
+      expect(run.exitCode).not.toBe(0);
+      const out = `${run.stdout.toString()}${run.stderr.toString()}`;
+      expect(out).toContain("tarball mudou");
+      expect(Bun.file(join(pkgdir, "usr/lib/tsurupdf/TsuruPDF")).size).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 
   test.skipIf(RELEASE_TARBALL === undefined)(
     "sha256sums bate com o tarball publicado e com o nome da release",
