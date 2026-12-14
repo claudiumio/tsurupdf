@@ -1,57 +1,88 @@
 # TsuruPDF no Arch / Omarchy
 
 O tarball Linux é a fonte única: um único binário glibc-linked e a
-`libpdfium.so` ao lado, sem rpath (o engine carrega a lib por caminho
-absoluto ao lado do `current_exe`). Este diretório só reparte esse
-artefato como pacote Arch — nada é compilado aqui.
+`libpdfium.so` ao lado, sem rpath (o `pdfium_candidates_for` em
+`crates/tsuro/src/engine.rs` carrega a lib por caminho absoluto ao
+lado do `current_exe`). Este diretório só reparte esse artefato como
+pacote Arch — nada é compilado aqui.
 
-## Omarchy (comando exato)
+## Estado: preparatório até a primeira release com tarball Linux
+
+O `PKGBUILD` deste diretório aponta para a release `v${pkgver}`
+publicada e falha fechado (404 + sha marcador recusado) enquanto ela
+não existir. **O comando que funciona hoje:**
 
 ```sh
-omarchy pkg aur add tsurupdf   # após o primeiro publish no AUR
-# ou, do PKGBUILD deste diretório:
+# 1. baixe o artefato do branch/CI e coloque o .tar.xz NESTE diretório
+gh run download <run-do-branch> -n nightly-tarball -D .
+# 2. gere o sha real a partir do arquivo local
+updpkgsums          # ou: sed -i "s/REPLACE_WITH_RELEASE_SHA256/$(sha256sum TsuruPDF-*.tar.xz | cut -d' ' -f1)/" PKGBUILD
+# 3. construa e instale
 makepkg -si
 ```
+
+Depois que a release estável publicar o tarball Linux, o bump é:
+`pkgver` novo, `updpkgsums` contra a release publicada,
+`makepkg --printsrcinfo > .SRCINFO`. Feito por quem publica a tag.
+
+## Omarchy (depois do publish no AUR)
+
+```sh
+omarchy pkg aur add tsurupdf-bin
+```
+
+O pacote AUR nasce do `PKGBUILD` daqui (+ `.SRCINFO` gerado, commitado
+neste diretório). Nome `-bin` porque é um entregável pré-compilado
+cuja fonte está neste repo.
 
 O Omarchy é Arch + Hyprland/Wayland. O binário usa o backend Wayland
 do winit quando `WAYLAND_DISPLAY` está presente (Wayland primeiro, X11
 depois, ver `winit-0.30.13/src/platform_impl/linux/mod.rs`); sem
-Wayland, cai para X11/XWayland. O caminho X11 exige
-`libxkbcommon-x11`; o caminho Wayland, `libwayland-client`/`-egl` e o
-loader Vulkan/mesa — tudo declarado nos `depends`.
+Wayland, cai para X11. O caminho X11 exige `libxkbcommon-x11`,
+`libxcursor` e `libxi` (todos no `depends`, provados por remoção num
+container Arch limpo); o caminho Wayland, `libwayland-client`/`-egl`
+e `libxkbcommon`. `mesa` no Arch não traz ICD Vulkan (o software é o
+`vulkan-swrast`, não declarado): sem driver Vulkan o wgpu cai para
+GL/llvmpipe, que é o caminho provado. XWayland foi **um** caso
+observado de falha (`Surface::configure: Invalid surface` no labwc)
+— declarado, não prometido.
 
-## Por que PKGBUILD no repo, e não só AUR
+## Coexistência com a instalação por usuário (instalador Bun)
 
-O PKGBUILD aqui é a fonte revisada do pacote. Publicar no AUR é um
-push do mesmo arquivo (com o sha da release); o custo recorrente é o
-bump por release: `pkgver`, `updpkgsums` e `.SRCINFO` — três linhas,
-feitas por quem publica a tag. Sem o bump, o `makepkg` recusa o sha
-velho em vez de instalar um artefato errado, o que é o comportamento
-querido.
+O instalador Bun (`bun run install:tsuro -- --install`) instala na
+casa do usuário (`$XDG_DATA_HOME/tsurupdf`) e grava um
+`tsurupdf.desktop` **por usuário** com o mesmo desktop ID. Pela spec
+freedesktop, o `.desktop` do usuário sombreia o do sistema — é ele
+que abre no menu sempre que existe os dois. `command -v tsurupdf`
+continua sendo o do pacote (`/usr/bin`), porque por usuário não entra
+no PATH. Remova um dos dois para voltar ao outro (a remoção do pacote
+é `pacman -R tsurupdf-bin`; a do instalador é apagar a pasta e o
+`.desktop` do usuário).
 
-## Prova (Arch limpa, artefato do branch)
+## Prova (Arch limpa)
 
-Container `archlinux:base` com o tarball deste PR, GLIBC 2.44 do Arch
-(o binário exige no máximo GLIBC_2.39), sessão **Wayland nativa**
-(`WAYLAND_DISPLAY=wayland-0` presente, `DISPLAY` ausente, compositor
-headless via labwc/wlroots com mesa llvmpipe): o app abriu
-`guia-folio.pdf`, rendeu a página sem `PDFIUM_MISSING` e paginou
-(PageDown, diff 12,35%) na mesma sessão. O `makepkg` do PKGBUILD
-gerou o pacote, o `pacman -U` instalou e o `ldd` do instalado fechou
-sem "not found". Captura medida em
-`renders/TSUR-65/arch-wayland-native.png` (drive do Captain).
+Container `archlinux:base` (glibc 2.44; o binário pede no máximo
+GLIBC_2.39) com o artefato do PR #291, sessão **Wayland nativa**
+(`WAYLAND_DISPLAY=wayland-0` presente, `DISPLAY` ausente, labwc
+headless + mesa llvmpipe): o app abriu `guia-folio.pdf`, rendeu sem
+`PDFIUM_MISSING`, paginou (PageDown, diff 12,35%), zoom/abas/atalhos
+medidos, HiDPI 1.25/1.5/2 medido, reinstall/upgrade/`pacman -R` sem
+sobras. Matriz completa em `reports/TSUR-65-arch-audit.md` (drive do
+Captain). O pacote foi construído com `makepkg` a partir do mesmo
+`package()` e o `ldd` do instalado fechou sem "not found".
 
-## O que ficou sem provar
+## O que segue não provado
 
-- **Omarchy completo** (Quickshell, tema, `omarchy pkg aur add` fim a
-  fim): substituído por Arch + Wayland, como combinado. O comando AUR
-  só existe depois do primeiro publish do PKGBUILD.
-- **GPU real / driver**: a prova foi llvmpipe (software). Mesa real e
-  ICDs de vendor não foram exercitados.
-- **Impressão física via CUPS**: nenhuma impressora nesta bancada; a
-  dependência `libcups.so.2` resolve, o spool não foi provado.
-- **glibc mais nova que a do runner Ubuntu (2.39)**: o pedido máximo
-  do binário é GLIBC_2.39; Arch atual (2.44) roda. Rolling muito à
-  frente pode exigir rebuild do artefato no runner — o tarball é
-  reconstruído a cada release, então o risco é de uma release, não
-  permanente.
+- **Omarchy completo e AUR fim a fim** (Quickshell, tema,
+  `omarchy pkg aur add`): substituído por Arch + Wayland; o comando
+  AUR só existe depois do primeiro publish.
+- **GPU/Vulkan real**: prova em llvmpipe (software).
+- **Impressão física via CUPS**: sem impressora na bancada; o diálogo
+  mostra "Nenhuma impressora encontrada" e o `libcups` resolve.
+  Imprimir-para-PDF não tem caminho no app.
+- **Tema pelo portal**: `theme=system` no Linux é sempre escuro (o
+  portal não é consultado) — registrado, fora deste escopo.
+- **glibc mais nova que a do runner (2.39)**: binário antigo roda em
+  glibc mais nova (o Arch 2.44 provou); o risco é o contrário —
+  runner futuro pedir glibc maior que a do Arch — mitigado pelo
+  tarball refeito a cada release.
