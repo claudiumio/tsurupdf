@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "tsuro"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "iced",
  "miniz_oxide 0.8.9",
