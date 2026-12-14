@@ -13,6 +13,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rename,
@@ -313,12 +314,46 @@ export function linuxVersionFromAsset(assetName: string): string | null {
   return match?.[1] ?? null;
 }
 
+/** Cita um valor de Exec= (Desktop Entry Spec: aspas escapam `"$`¥ e `\`). */
+function quoteExecArg(s: string): string {
+  return '"' + s.replace(/[\\"$`]/g, "\\$&") + '"';
+}
+
 export async function installLinux(tarball: string, assetName: string): Promise<void> {
   const dataDir = linuxDataDir();
   const dest = join(dataDir, LINUX_APP_DEST);
   const version = linuxVersionFromAsset(assetName);
   if (!version) throw new Error(`Nome de asset Linux inesperado: ${assetName}`);
   await mkdir(dest, { recursive: true });
+  // Serializa instalações concorrentes: sem o lock, dois installs de
+  // versões diferentes se apagam no meio do swap (dest vazio ou .desktop
+  // apontando para binário removido). Espera ocupada com backoff curto.
+  const lockPath = join(dest, ".install.lock");
+  let lockHandle: Awaited<ReturnType<typeof open>> | undefined;
+  for (let attempt = 0; attempt < 200 && !lockHandle; attempt++) {
+    try {
+      lockHandle = await open(lockPath, "wx");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  if (!lockHandle) throw new Error("Outra instalação está em andamento; tente de novo.");
+  try {
+    return await installLinuxLocked(tarball, assetName, dataDir, dest, version);
+  } finally {
+    await rm(lockPath, { force: true }).catch(() => undefined);
+    await lockHandle.close().catch(() => undefined);
+  }
+}
+
+async function installLinuxLocked(
+  tarball: string,
+  assetName: string,
+  dataDir: string,
+  dest: string,
+  version: string,
+): Promise<void> {
   // Extração em temporário dentro do destino, validação e só então o swap:
   // uma extração que falha nunca apaga a instalação que funcionava. A pasta
   // nova é derivada da versão do plano, nunca da ordem de um readdir.
@@ -353,11 +388,17 @@ export async function installLinux(tarball: string, assetName: string): Promise<
         "O tarball não contém um tsurupdf.desktop válido ([Desktop Entry] e Exec=TsuruPDF [%F]).",
       );
     }
+    // Uma segunda chave Exec= seria a que o GLib executa (ele usa a
+    // última): rejeitar antes de qualquer reescrita.
+    if (desktop.split("\n").filter((l) => /^Exec\s*=/.test(l)).length !== 1) {
+      throw new Error("O tarball contém um tsurupdf.desktop com Exec= duplicado.");
+    }
+    const binAbs = join(dest, `TsuruPDF-${version}`, "TsuruPDF");
     desktop = desktop.replace(
       /^Exec=TsuruPDF(?:\s+%F)?\s*$/m,
-      `Exec=${join(dest, `TsuruPDF-${version}`, "TsuruPDF")} %F`,
+      () => `Exec=${quoteExecArg(binAbs)} %F`,
     );
-    if (!new RegExp(`^Exec=${escapeRegExp(join(dest, `TsuruPDF-${version}`, "TsuruPDF"))} %F$`, "m").test(desktop)) {
+    if (!new RegExp(`^Exec=${escapeRegExp(quoteExecArg(binAbs))} %F$`, "m").test(desktop)) {
       throw new Error("A reescrita do Exec= não produziu o caminho absoluto esperado.");
     }
     // O binário é validado executável; a lib que ele carrega ao lado também
