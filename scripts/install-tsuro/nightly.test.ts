@@ -111,7 +111,7 @@ describe("versão do nightly", () => {
 describe("gate do nightly", () => {
   const base = { event: "schedule", dryRun: false, paused: false, hasNightly: true, inGap: false, status: "ahead" };
 
-  test("agendado publica só com commit novo e 6 h de intervalo", () => {
+  test("agendado e merge na main publicam só com commit novo e 6 h de intervalo", () => {
     expect(decideNightly(base).run).toBe(true);
     expect(decideNightly({ ...base, inGap: true }).run).toBe(false);
     expect(decideNightly({ ...base, status: "identical" }).run).toBe(false);
@@ -120,11 +120,18 @@ describe("gate do nightly", () => {
     expect(decideNightly({ ...base, paused: true }).run).toBe(false);
   });
 
+  test("push na main passa pelo mesmo gate da agenda", () => {
+    expect(decideNightly({ ...base, event: "push" }).run).toBe(true);
+    expect(decideNightly({ ...base, event: "push", inGap: true }).run).toBe(false);
+    expect(decideNightly({ ...base, event: "push", status: "identical" }).run).toBe(false);
+    expect(decideNightly({ ...base, event: "push", paused: true }).run).toBe(false);
+  });
+
   test("dry run e dispatch manual constroem sempre; outros eventos não", () => {
     expect(decideNightly({ ...base, event: "pull_request", dryRun: true }).run).toBe(true);
     expect(decideNightly({ ...base, event: "workflow_dispatch", dryRun: true, inGap: true }).run).toBe(true);
     expect(decideNightly({ ...base, event: "workflow_dispatch", dryRun: false }).run).toBe(true);
-    expect(decideNightly({ ...base, event: "push" }).run).toBe(false);
+    expect(decideNightly({ ...base, event: "workflow_run" }).run).toBe(false);
   });
 });
 
