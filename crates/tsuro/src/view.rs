@@ -4391,8 +4391,8 @@ fn settings_groups(
             ])),
         )
         .hint(t.lang.pick(
-            "Estável: releases; Nightly: builds da main.",
-            "Stable: releases; Nightly: builds from main.",
+            "Estável: releases; Nightly: builds. Trocar instala.",
+            "Stable: releases; Nightly: main. Switching installs.",
         )),
     ];
     match &settings.update {
@@ -7522,13 +7522,13 @@ mod tests {
             (
                 Lang::Pt,
                 "Canal",
-                "Estável: releases; Nightly: builds da main.",
+                "Estável: releases; Nightly: builds. Trocar instala.",
                 "Estável",
             ),
             (
                 Lang::En,
                 "Channel",
-                "Stable: releases; Nightly: builds from main.",
+                "Stable: releases; Nightly: main. Switching installs.",
                 "Stable",
             ),
         ] {

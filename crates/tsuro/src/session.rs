@@ -2539,8 +2539,14 @@ pub struct SettingsPanel {
     /// Theme preference (System/Dark/Light) chosen in Settings; the `theme`
     /// fields across the session states carry its resolution.
     pub(crate) theme_pref: ThemePref,
-    /// Stable/nightly channel chosen in Settings → Updates.
+    /// Stable/nightly channel chosen in Settings → Updates. Escolher o outro
+    /// canal inicia a troca: a versão do canal escolhido é instalada por cima
+    /// da atual.
     pub(crate) channel: Channel,
+    /// Troca de canal à espera de uma checagem: o próximo resultado bem
+    /// sucedido no canal escolhido instala a versão dele, inclusive uma mais
+    /// antiga. Falha de rede mantém a troca pendente para o "Tentar de novo".
+    pub(crate) switch_pending: bool,
     /// Configurações → Recuperação: "Esquecer diários" pede confirmação antes.
     pub(crate) forget_ask: bool,
     /// Resultado do último "Esquecer diários de recuperação".
@@ -5018,19 +5024,34 @@ impl Session {
                 Task::none()
             }
             Message::UpdateChecked(channel, result) => {
+                let current = env!("CARGO_PKG_VERSION");
                 let settings = self.settings_mut();
                 if channel != settings.channel {
                     return Task::none();
                 }
-                let current = env!("CARGO_PKG_VERSION");
-                settings.update = match result {
-                    Ok(tag) if update_available(current, &tag, channel) => {
-                        UpdateState::Available(tag)
-                    }
-                    Ok(tag) if update::ReleaseVersion::parse(&tag).is_some() => {
-                        UpdateState::Current
-                    }
-                    _ => UpdateState::Failed,
+                let Ok(tag) = result else {
+                    // Rede fora ou canal vazio: o canal escolhido fica salvo e a
+                    // troca fica pendente, para o "Tentar de novo" retomá-la.
+                    settings.update = UpdateState::Failed;
+                    return Task::none();
+                };
+                if settings.switch_pending
+                    && can_install_in_app()
+                    && switch_installs(current, &tag, channel)
+                {
+                    settings.switch_pending = false;
+                    settings.update = UpdateState::Installing(tag.clone());
+                    return Task::perform(install_update(tag.clone()), move |result| {
+                        Message::UpdateInstalled(tag.clone(), result)
+                    });
+                }
+                settings.switch_pending = false;
+                settings.update = if update_available(current, &tag, channel) {
+                    UpdateState::Available(tag)
+                } else if update::ReleaseVersion::parse(&tag).is_some() {
+                    UpdateState::Current
+                } else {
+                    UpdateState::Failed
                 };
                 Task::none()
             }
@@ -5777,10 +5798,19 @@ impl Session {
             }
             Message::CheckUpdate => self.settings_mut().start_update_check(),
             Message::SetChannel(channel) => {
-                if self.settings().channel == channel {
+                let settings = self.settings_mut();
+                let busy = matches!(
+                    settings.update,
+                    UpdateState::Installing(_) | UpdateState::Installed(_)
+                );
+                if settings.channel == channel || busy {
                     return Task::none();
                 }
-                self.settings_mut().channel = channel;
+                // O canal salvo é a intenção: a troca instala a versão do canal
+                // escolhido por cima da atual e, se falhar, o app segue como
+                // está até a pessoa tentar de novo.
+                settings.channel = channel;
+                settings.switch_pending = true;
                 let _ = save_channel(channel);
                 self.close_overflow();
                 self.settings_mut().start_update_check()
@@ -7969,7 +7999,37 @@ fn json_string(body: &str, start: usize) -> Option<(&str, usize)> {
     None
 }
 
-/// Regra de atualização por canal, explícita e testada:
+/// A troca de canal instala a versão que o canal escolhido publica, mesmo
+/// sendo anterior à instalada (nightly `0.9.2-nightly.…` → estável `0.9.1`):
+/// escolher o canal é o pedido explícito de sair da linha atual, como no
+/// t3code, onde a troca de track é um install completo por cima do app. A tag
+/// precisa ser do canal escolhido e diferente da instalada; o piso de versão é
+/// a própria versão instalada, então nada abaixo do que ficou instalado volta
+/// a ser oferecido por `update_available`.
+/// Plataformas onde a troca consegue instalar por cima — as mesmas que
+/// `update::install_release` atende. Nas demais (Linux até a 1.0) a troca fica
+/// como oferta com a página da release, sem erro de instalação.
+fn can_install_in_app() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
+fn switch_installs(current: &str, latest: &str, channel: Channel) -> bool {
+    let (Some(current), Some(latest)) = (
+        update::ReleaseVersion::parse(current),
+        update::ReleaseVersion::parse(latest),
+    ) else {
+        return false;
+    };
+    use update::ReleaseVersion::{Nightly, Stable};
+    let same_channel = match channel {
+        Channel::Stable => matches!(latest, Stable(_)),
+        Channel::Nightly => matches!(latest, Nightly(_)),
+    };
+    same_channel && latest != current
+}
+
+/// Regra de atualização por canal, fora da troca deliberada, explícita e
+/// testada:
 ///
 /// - **Estável**: só considera uma tag estável. Instalado estável só recebe
 ///   estável mais nova (o mesmo contrato de antes). Instalado nightly recebe
@@ -13916,6 +13976,181 @@ mod tests {
     }
 
     #[test]
+    fn channel_switch_installs_a_step_back_and_a_failed_check_keeps_the_intent() {
+        // Só onde o app instala por conta própria; no Linux a troca vira oferta
+        // (teste `channel_switch_falls_back_to_the_offer_where_it_cannot_install`).
+        if !can_install_in_app() {
+            return;
+        }
+        let prefs = std::env::temp_dir().join(format!(
+            "tsuro-prefs-unit-{}-channel-switch",
+            std::process::id()
+        ));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            assert_eq!(session.settings().channel, Channel::Stable);
+
+            // Checagem falha durante a troca: o canal novo fica salvo, o app
+            // segue como está e a troca continua pendente para o retry.
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Err("http 404".into())),
+            );
+            assert_eq!(session.settings().update, UpdateState::Failed);
+            assert_eq!(session.settings().channel, Channel::Nightly);
+            assert_eq!(crate::prefs::read_channel(), Channel::Nightly);
+            assert!(session.settings().switch_pending, "troca segue pendente");
+            apply(&mut session, Message::CheckUpdate);
+            assert_eq!(session.settings().update, UpdateState::Checking);
+            let nightly = "v0.9.9-nightly.20261214.1";
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing(nightly.into()),
+                "o retry retoma a troca e instala"
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::InstallFailed(nightly.into(), UpdateError::Download)
+            );
+
+            // Volta para Estável: o canal publica uma versão anterior à
+            // instalada (nightly 0.9.2 → estável 0.9.1) e a troca instala
+            // mesmo assim, porque foi o pedido explícito.
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            assert_eq!(session.settings().update, UpdateState::Checking);
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::InstallFailed("v0.1.0".into(), UpdateError::Download)
+            );
+            assert_eq!(
+                crate::prefs::read_channel(),
+                Channel::Stable,
+                "a falha não desfaz o canal escolhido"
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
+    #[test]
+    fn channel_switch_rules_are_only_inside_the_deliberate_swap() {
+        for (current, latest, channel, expected) in [
+            // mesma linha, qualquer direção: instala
+            ("0.9.1", "v0.1.0", Channel::Stable, true),
+            ("0.9.1", "v9.9.9", Channel::Stable, true),
+            ("0.9.1", "v0.9.2-nightly.20261214.1", Channel::Nightly, true),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.2-nightly.20261214.10",
+                Channel::Nightly,
+                true,
+            ),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.1-nightly.20261213.2",
+                Channel::Nightly,
+                true,
+            ),
+            // já é a versão do canal: nada a instalar
+            ("0.9.1", "v0.9.1", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                false,
+            ),
+            // tag de outro canal não serve para a troca
+            ("0.9.1", "v9.9.9-nightly.20261214.1", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v9.9.9",
+                Channel::Nightly,
+                false,
+            ),
+            // lixo não instala
+            ("0.9.1", "garbage", Channel::Stable, false),
+            ("bad", "v0.1.0", Channel::Stable, false),
+        ] {
+            assert_eq!(
+                switch_installs(current, latest, channel),
+                expected,
+                "{current} vs {latest} ({channel:?})"
+            );
+        }
+    }
+
+    /// Linux até a 1.0: a troca de canal não instala nada (o auto-update é
+    /// `Unsupported`), então fica a oferta com o botão da página da release.
+    #[test]
+    fn channel_switch_falls_back_to_the_offer_where_it_cannot_install() {
+        if can_install_in_app() {
+            return;
+        }
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::SetChannel(Channel::Nightly));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Nightly, Ok("v0.9.9-nightly.20261214.1".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Available("v0.9.9-nightly.20261214.1".into())
+        );
+        assert_eq!(session.settings().channel, Channel::Nightly);
+    }
+
+    #[test]
+    fn channel_switch_is_ignored_while_an_install_runs() {
+        if !can_install_in_app() {
+            return;
+        }
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::SetChannel(Channel::Nightly));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Nightly, Ok("v0.9.9-nightly.20261214.1".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v0.9.9-nightly.20261214.1".into())
+        );
+        apply(&mut session, Message::SetChannel(Channel::Stable));
+        assert_eq!(
+            session.settings().channel,
+            Channel::Nightly,
+            "instalação em curso não muda de canal"
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v0.9.9-nightly.20261214.1".into())
+        );
+    }
+
+    #[test]
     fn set_channel_persists_rechecks_immediately_and_ignores_stale_result() {
         let prefs =
             std::env::temp_dir().join(format!("tsuro-prefs-unit-{}-channel", std::process::id()));
@@ -13954,18 +14189,34 @@ mod tests {
                 env!("CARGO_PKG_VERSION_MAJOR"),
                 next_minor
             );
+            // A troca de canal instala a versão do canal escolhido onde o app
+            // sabe instalar; nas outras plataformas fica a oferta.
             apply(
                 &mut session,
                 Message::UpdateChecked(Channel::Nightly, Ok(nightly_tag.clone())),
             );
-            assert_eq!(
-                session.settings().update,
-                UpdateState::Available(nightly_tag.clone())
-            );
+            if can_install_in_app() {
+                assert_eq!(
+                    session.settings().update,
+                    UpdateState::Installing(nightly_tag.clone())
+                );
+                // Instalação que falha não troca o app: o canal novo fica salvo.
+                apply(
+                    &mut session,
+                    Message::UpdateInstalled(nightly_tag, Err(UpdateError::Download)),
+                );
+            } else {
+                assert_eq!(
+                    session.settings().update,
+                    UpdateState::Available(nightly_tag)
+                );
+            }
+            assert_eq!(crate::prefs::read_channel(), Channel::Nightly);
 
             apply(&mut session, Message::SetChannel(Channel::Stable));
             assert_eq!(session.settings().channel, Channel::Stable);
             assert_eq!(session.settings().update, UpdateState::Checking);
+            // Já está nessa versão: a troca só persiste o canal, sem instalar.
             apply(
                 &mut session,
                 Message::UpdateChecked(Channel::Stable, Ok(current_tag)),
