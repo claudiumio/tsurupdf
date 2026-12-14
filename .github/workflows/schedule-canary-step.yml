@@ -1,0 +1,22 @@
+name: Schedule canary (step)
+
+# Canário: prova se o agendador deste host cria runs para `on.schedule` e se
+# aceita cron em forma de passo (`*/5`). Não toca no canal nightly.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/schedule-canary-*.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Tick
+        run: date -u
