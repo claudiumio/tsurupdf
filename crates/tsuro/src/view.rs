@@ -534,18 +534,25 @@ fn home_button(t: Tokens, message: Message) -> Element<'static, Message> {
     )
 }
 
-/// Prefixo da oferta de versão. Voltar para uma estável mais antiga (o app
-/// estava numa nightly e o canal virou Estável) não é versão nova: o rótulo
-/// diz para onde vai.
+/// A oferta é um passo atrás? Acontece quando o app está numa nightly e o
+/// canal virou Estável: a estável publicada é numericamente anterior.
+fn offer_is_step_back(tag: &str) -> bool {
+    matches!(
+        (
+            update::ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+            update::ReleaseVersion::parse(tag),
+        ),
+        (Some(installed), Some(offered)) if offered < installed
+    )
+}
+
+/// Prefixo da oferta de versão. Voltar para uma estável mais antiga não é
+/// versão nova: o rótulo diz para onde vai.
 fn offer_prefix(t: Tokens, tag: &str) -> &'static str {
-    match (
-        update::ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
-        update::ReleaseVersion::parse(tag),
-    ) {
-        (Some(installed), Some(offered)) if offered < installed => {
-            t.lang.pick("Voltar para", "Switch to")
-        }
-        _ => t.lang.pick("Nova versão", "New version"),
+    if offer_is_step_back(tag) {
+        t.lang.pick("Voltar para", "Switch to")
+    } else {
+        t.lang.pick("Nova versão", "New version")
     }
 }
 
@@ -4403,18 +4410,24 @@ fn settings_groups(
                 format!("{}: {tag}", offer_prefix(t, tag)),
                 None,
             ));
-            let (label, message) = if cfg!(any(target_os = "macos", target_os = "windows")) {
-                (
-                    t.lang.pick("Atualizar agora", "Update now"),
-                    Message::InstallUpdate(tag.clone()),
-                )
-            } else {
-                (
-                    t.lang
-                        .pick("Baixar na página da release", "Download from release page"),
-                    Message::OpenReleasePage(tag.clone()),
-                )
-            };
+            // O botão descreve a mesma direção da linha: um passo atrás instala
+            // a versão de destino, não "atualiza".
+            let (label, message): (String, Message) =
+                if cfg!(any(target_os = "macos", target_os = "windows")) {
+                    let label = if offer_is_step_back(tag) {
+                        format!("{} {tag}", t.lang.pick("Instalar", "Install"))
+                    } else {
+                        t.lang.pick("Atualizar agora", "Update now").to_string()
+                    };
+                    (label, Message::InstallUpdate(tag.clone()))
+                } else {
+                    (
+                        t.lang
+                            .pick("Baixar na página da release", "Download from release page")
+                            .to_string(),
+                        Message::OpenReleasePage(tag.clone()),
+                    )
+                };
             updates.push(SettingsRowSpec::new(label, None).press(message));
         }
         UpdateState::Installing(tag) => updates.push(SettingsRowSpec::new(
@@ -4455,7 +4468,22 @@ fn settings_groups(
                 .press(Message::OpenReleasePage(tag.clone())),
             );
         }
-        UpdateState::Idle | UpdateState::Failed => {}
+        // Sem rede, ou canal nightly antes do primeiro build: o painel diz que
+        // a checagem falhou e oferece repetir, em vez de ficar mudo.
+        UpdateState::Failed => {
+            updates.push(SettingsRowSpec::new(
+                t.lang.pick(
+                    "Não foi possível verificar a atualização.",
+                    "Could not check for updates.",
+                ),
+                None,
+            ));
+            updates.push(
+                SettingsRowSpec::new(t.lang.pick("Tentar de novo", "Try again"), None)
+                    .press(Message::CheckUpdate),
+            );
+        }
+        UpdateState::Idle => {}
     }
     groups.push(SettingsGroupSpec {
         section: SettingsSection::Updates,
@@ -7574,6 +7602,81 @@ mod tests {
             .find(|row| row.label == "Voltar para: v0.1.0")
             .expect("linha de Atualização com o destino");
         assert!(row.press.is_none(), "instalar é o botão abaixo");
+        // O botão abaixo diz a mesma coisa que a linha: instala o destino em
+        // vez de prometer uma atualização para a frente.
+        let button = groups
+            .iter()
+            .filter(|group| group.section == SettingsSection::Updates)
+            .flat_map(|group| &group.rows)
+            .find_map(|row| {
+                row.press
+                    .as_ref()
+                    .map(|press| (row.label.clone(), press.clone()))
+            })
+            .expect("botão da oferta");
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert_eq!(button.0, "Instalar v0.1.0");
+            assert!(matches!(button.1, Message::InstallUpdate(ref tag) if tag == "v0.1.0"));
+        } else {
+            assert_eq!(button.0, "Baixar na página da release");
+        }
+        let forward = SettingsPanel {
+            update: UpdateState::Available("v99.0.0".into()),
+            ..SettingsPanel::default()
+        };
+        let groups = settings_groups(&forward, Some(ViewMode::Continuous), t);
+        let button = groups
+            .iter()
+            .filter(|group| group.section == SettingsSection::Updates)
+            .flat_map(|group| &group.rows)
+            .find_map(|row| {
+                row.press
+                    .as_ref()
+                    .map(|press| (row.label.clone(), press.clone()))
+            })
+            .expect("botão da oferta");
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert_eq!(
+                button.0, "Atualizar agora",
+                "para a frente continua atualização"
+            );
+        }
+    }
+
+    /// Checagem que falhou não deixa o painel mudo: a linha diz isso e a
+    /// seguinte repete a checagem sem fechar e reabrir Configurações.
+    #[test]
+    fn failed_check_says_so_and_offers_a_retry() {
+        for (lang, status, retry) in [
+            (
+                Lang::Pt,
+                "Não foi possível verificar a atualização.",
+                "Tentar de novo",
+            ),
+            (Lang::En, "Could not check for updates.", "Try again"),
+        ] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let settings = SettingsPanel {
+                update: UpdateState::Failed,
+                ..SettingsPanel::default()
+            };
+            let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+            let updates = groups
+                .iter()
+                .find(|group| group.section == SettingsSection::Updates)
+                .expect("grupo Atualização");
+            let labels: Vec<&str> = updates.rows.iter().map(|row| row.label.as_str()).collect();
+            assert!(labels.contains(&status), "{lang:?}: {labels:?}");
+            let retry_row = updates
+                .rows
+                .iter()
+                .find(|row| row.label == retry)
+                .expect("linha de nova tentativa");
+            assert!(
+                matches!(retry_row.press, Some(Message::CheckUpdate)),
+                "{lang:?}: a linha repete a checagem"
+            );
+        }
     }
 
     /// A dica do Canal cabe numa linha na coluna da janela mínima: a linha

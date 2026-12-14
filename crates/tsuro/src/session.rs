@@ -3568,6 +3568,9 @@ pub enum Message {
     /// Configurações → Permissões: abre os Ajustes do SO na tela certa
     /// (macOS; nas demais é no-op).
     OpenPrivacySettings,
+    /// Configurações → Atualização: repete a checagem no canal atual (depois
+    /// de uma falha, sem fechar e reabrir o painel).
+    CheckUpdate,
     /// Resposta da checagem de atualização do canal consultado (`Ok` = tag).
     /// O canal viaja junto para descartar resposta que chegou depois de uma
     /// troca de canal.
@@ -5772,6 +5775,7 @@ impl Session {
                 let _ = save_theme_pref(pref);
                 Task::none()
             }
+            Message::CheckUpdate => self.settings_mut().start_update_check(),
             Message::SetChannel(channel) => {
                 if self.settings().channel == channel {
                     return Task::none();
@@ -13883,6 +13887,32 @@ mod tests {
                 "{current} vs {latest} ({channel:?})"
             );
         }
+    }
+
+    #[test]
+    fn failed_check_can_be_retried_from_settings() {
+        let mut session = Session::empty();
+        assert_eq!(session.settings().channel, Channel::Stable);
+        apply(&mut session, Message::ToggleSettings);
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Err("http 404".into())),
+        );
+        assert_eq!(session.settings().update, UpdateState::Failed);
+        // Reabrir a vista não refaz a checagem; o botão do painel refaz.
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::ToggleSettings);
+        assert_eq!(session.settings().update, UpdateState::Failed);
+        apply(&mut session, Message::CheckUpdate);
+        assert_eq!(session.settings().update, UpdateState::Checking);
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Available("v99.0.0".into())
+        );
     }
 
     #[test]
