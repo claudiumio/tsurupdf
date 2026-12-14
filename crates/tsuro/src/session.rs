@@ -2559,10 +2559,13 @@ pub struct SettingsPanel {
     pub(crate) switch_pending: bool,
     /// Passo atrás à espera de confirmação (mesmo padrão do `forget_ask`):
     /// com a pergunta aberta nada é baixado, e a troca de canal que a pediu
-    /// volta ao canal anterior se a pessoa cancelar.
+    /// volta ao canal anterior se a pessoa cancelar. Fechar Configurações
+    /// (Esc) mantém a pergunta: nada instala sem clique, o prefs fica com o
+    /// canal clicado, e reabrir mostra a mesma pergunta.
     pub(crate) downgrade_ask: Option<StepBackAsk>,
     /// Tag cuja descida já foi confirmada: o "Tentar de novo" de uma
-    /// instalação que falhou não pergunta outra vez.
+    /// instalação que falhou não pergunta outra vez. Zera em `SetChannel`,
+    /// porque escolher canal de novo é um pedido novo.
     pub(crate) downgrade_ok: Option<String>,
     /// Configurações → Recuperação: "Esquecer diários" pede confirmação antes.
     pub(crate) forget_ask: bool,
@@ -5894,7 +5897,10 @@ impl Session {
                 // está até a pessoa tentar de novo.
                 settings.channel = channel;
                 settings.switch_pending = true;
+                // Escolher de novo é pedido novo: a pergunta antiga e a
+                // confirmação que ela deu não valem para esta troca.
                 settings.downgrade_ask = None;
+                settings.downgrade_ok = None;
                 let _ = save_channel(channel);
                 self.close_overflow();
                 self.settings_mut().start_update_check()
@@ -8116,14 +8122,17 @@ fn switch_installs(current: &str, latest: &str, channel: Channel) -> bool {
 /// A tag desce abaixo da versão instalada? Mesma comparação usada no rótulo
 /// "Voltar para" (`view::offer_is_step_back`): a troca de canal e a oferta
 /// passam pela confirmação de `StepBackAsk` antes de qualquer download.
+/// Versão fora do formato (`0.9.1-rc.1`, `git describe`) não se compara, e aí
+/// a resposta é perguntar: um clique a mais é mais barato que trocar o app por
+/// um build que ninguém consegue ordenar.
 pub(crate) fn is_step_back(installed: &str, tag: &str) -> bool {
-    matches!(
-        (
-            update::ReleaseVersion::parse(installed),
-            update::ReleaseVersion::parse(tag),
-        ),
-        (Some(installed), Some(offered)) if offered < installed
-    )
+    match (
+        update::ReleaseVersion::parse(installed),
+        update::ReleaseVersion::parse(tag),
+    ) {
+        (Some(installed), Some(offered)) => offered < installed,
+        _ => true,
+    }
 }
 
 /// A instalação precisa perguntar antes? Sim quando desce um degrau e a
@@ -14306,6 +14315,118 @@ mod tests {
         );
     }
 
+    /// A confirmação vale para a troca que a pediu, não para sempre: depois
+    /// de um downgrade confirmado que falhou, trocar de canal e voltar a
+    /// Estável pergunta de novo (e o "Tentar de novo" não).
+    #[test]
+    fn a_confirmed_step_back_asks_again_after_switching_channels() {
+        if !can_install_in_app() {
+            return;
+        }
+        let prefs = std::env::temp_dir().join(format!(
+            "tsuro-prefs-unit-{}-consent-reset",
+            std::process::id()
+        ));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            let nightly = "v0.9.9-nightly.20261214.1";
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
+            );
+
+            // Estável mais antiga: pede e a pessoa confirma.
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            apply(&mut session, Message::ConfirmDowngrade);
+            assert_eq!(
+                session.settings().downgrade_ok.as_deref(),
+                Some("v0.1.0"),
+                "a tag confirmada fica registrada para o retry"
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+
+            // Mesma tag, outra troca de canal: a confirmação antiga não vale.
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            assert_eq!(session.settings().downgrade_ok, None);
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
+            );
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            assert_eq!(
+                session.settings().downgrade_ask,
+                Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: Some(Channel::Nightly),
+                }),
+                "a pergunta volta na troca nova"
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Idle,
+                "e nada baixa sozinho"
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
+    /// Fechar Configurações (Esc) com a pergunta aberta não instala nada e não
+    /// perde a pergunta: o prefs fica com o canal clicado e reabrir mostra a
+    /// mesma pergunta.
+    #[test]
+    fn closing_settings_keeps_the_question_and_installs_nothing() {
+        let prefs =
+            std::env::temp_dir().join(format!("tsuro-prefs-unit-{}-ask-close", std::process::id()));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            let ask = session.settings().downgrade_ask.clone();
+            assert!(ask.is_some());
+
+            apply(&mut session, Message::ClosePrintDialog);
+            assert!(!session.settings().open);
+            assert_eq!(session.settings().downgrade_ask, ask, "a pergunta fica");
+            assert_ne!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into()),
+                "Esc não instala"
+            );
+
+            // Reabrir mantém a pergunta e não começa download nenhum.
+            apply(&mut session, Message::ToggleSettings);
+            assert_eq!(session.settings().downgrade_ask, ask);
+            assert_ne!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
     /// O caminho de sempre: versão mais nova instala em um clique.
     #[test]
     fn an_update_that_moves_forward_installs_in_one_click() {
@@ -14338,9 +14459,14 @@ mod tests {
         );
         assert!(is_step_back("0.9.1", "v0.1.0"));
         assert!(
-            !is_step_back("banana", "v0.1.0"),
-            "versão que não se compara não pede confirmação"
+            is_step_back("0.9.1", "0.9.1-rc.1"),
+            "versão fora do formato não se ordena: pergunta"
         );
+        assert!(
+            is_step_back("banana", "v0.1.0"),
+            "versão instalada ilegível também pergunta"
+        );
+        assert!(is_step_back("0.9.1", "git-describe-abc123"));
     }
 
     #[test]

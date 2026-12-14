@@ -541,17 +541,28 @@ fn offer_is_step_back(tag: &str) -> bool {
     is_step_back(env!("CARGO_PKG_VERSION"), tag)
 }
 
+/// Nome do canal como o seletor o desenha.
+fn channel_label(lang: Lang, channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => lang.pick("Estável", "Stable"),
+        Channel::Nightly => "Nightly",
+    }
+}
+
 /// Texto da pergunta de passo atrás: diz o destino, a versão instalada que
-/// será substituída e, quando a pergunta veio do seletor, a troca de canal.
-fn step_back_ask_text(lang: Lang, ask: &StepBackAsk) -> String {
+/// será substituída e, quando a pergunta veio do seletor, a troca para o canal
+/// escolhido. O canal vem do painel (`settings.channel`, que a troca já moveu),
+/// não do estado da pergunta: a mesma frase serve para os dois canais.
+fn step_back_ask_text(lang: Lang, channel: Channel, ask: &StepBackAsk) -> String {
     let installed = env!("CARGO_PKG_VERSION");
+    let target = channel_label(lang, channel);
     match (lang, ask.revert_to.is_some()) {
         (Lang::Pt, true) => format!(
-            "Trocar para Estável e instalar {}? A versão instalada ({installed}) é mais nova e será substituída.",
+            "Trocar para {target} e instalar {}? A versão instalada ({installed}) é mais nova e será substituída.",
             ask.tag
         ),
         (Lang::En, true) => format!(
-            "Switch to Stable and install {}? The installed version ({installed}) is newer and will be replaced.",
+            "Switch to {target} and install {}? The installed version ({installed}) is newer and will be replaced.",
             ask.tag
         ),
         (Lang::Pt, false) => format!(
@@ -4430,7 +4441,7 @@ fn settings_groups(
     ];
     if let Some(ask) = &settings.downgrade_ask {
         updates.push(SettingsRowSpec::new(
-            step_back_ask_text(t.lang, ask),
+            step_back_ask_text(t.lang, settings.channel, ask),
             Some(SettingsControl::Buttons(vec![
                 (
                     t.lang.pick("Cancelar", "Cancel").to_string(),
@@ -7901,6 +7912,36 @@ mod tests {
             rows.iter().all(|row| !row.label.starts_with("Voltar para")),
             "a oferta some enquanto a pergunta está aberta"
         );
+
+        // O canal do texto vem do painel, não do estado da pergunta: trocar
+        // para Nightly não fala em Estável em nenhum dos idiomas.
+        for (lang, copy) in [
+            (
+                Lang::Pt,
+                "Trocar para Nightly e instalar v0.9.1-nightly.20261213.2?",
+            ),
+            (
+                Lang::En,
+                "Switch to Nightly and install v0.9.1-nightly.20261213.2?",
+            ),
+        ] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let settings = SettingsPanel {
+                channel: Channel::Nightly,
+                update: UpdateState::Idle,
+                downgrade_ask: Some(StepBackAsk {
+                    tag: "v0.9.1-nightly.20261213.2".into(),
+                    revert_to: Some(Channel::Stable),
+                }),
+                ..SettingsPanel::default()
+            };
+            let ask = settings_groups(&settings, Some(ViewMode::Continuous), t)
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .find(|row| matches!(row.control, Some(SettingsControl::Buttons(_))))
+                .expect("linha de confirmação");
+            assert!(ask.label.starts_with(copy), "{:?}", ask.label);
+        }
     }
 
     /// Num canal nightly a checagem oferece a próxima nightly — o rótulo é o de
