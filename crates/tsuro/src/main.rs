@@ -35,11 +35,23 @@ fn main() -> iced::Result {
 
 #[cfg(not(target_os = "macos"))]
 fn run(session: Session) -> iced::Result {
+    // app_id Wayland casa com o basename do .desktop (tsurupdf.desktop):
+    // sem ele o compositor não agrupa a janela com o ícone do launcher.
+    // No X11 o winit usa o mesmo nome como WM_CLASS (instância/classe);
+    // StartupWMClass no .desktop continua sendo a âncora X11.
+    #[cfg(target_os = "linux")]
+    let platform_specific = iced::window::settings::PlatformSpecific {
+        application_id: "tsurupdf".to_string(),
+        override_redirect: false,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let platform_specific = Default::default();
     iced::application("TsuruPDF", Session::update, Session::view)
         .subscription(Session::subscription)
         .default_font(tsuro::font::INTER)
         .window(iced::window::Settings {
             min_size: Some(iced::Size::new(tsuro::view::MIN_WINDOW_WIDTH, 0.0)),
+            platform_specific,
             ..iced::window::Settings::default()
         })
         .exit_on_close_request(false)
