@@ -296,25 +296,36 @@ describe("installLinux (upgrade)", () => {
   );
 
   test.skipIf(!hasTar || process.platform === "win32")(
-    "duas instalações concorrentes de versões diferentes nunca deixam o conjunto inconsistente",
+    "duas instalações concorrentes em processos reais nunca deixam o conjunto inconsistente",
     async () => {
+      // O lock é entre PROCESSOS: o teste roda dois workers `bun`
+      // concorrentes de verdade. Remover o lock (ou trocar wx por w)
+      // deixa este teste vermelho — provado por mutação na rodada 6.
       const root = mkdtempSync(join(tmpdir(), "tsuro-linux-race-"));
       const dataHome = join(root, "data");
-      const prev = process.env.XDG_DATA_HOME;
-      process.env.XDG_DATA_HOME = dataHome;
+      const worker = join(import.meta.dir, "install-worker.ts");
       try {
         const v1 = "0.9.0";
         const v2 = "0.9.1";
         const t1 = fakeTarball(root, v1);
         const t2 = fakeTarball(root, v2);
         const dest = join(dataHome, "tsurupdf");
+        const env = { ...process.env, XDG_DATA_HOME: dataHome };
         for (let i = 0; i < 30; i++) {
-          const results = await Promise.allSettled([
-            installLinux(t1, `TsuruPDF-${v1}-x86_64-unknown-linux-gnu.tar.xz`),
-            installLinux(t2, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`),
+          const run = (tarball: string, asset: string) =>
+            Bun.spawn(["bun", worker, tarball, asset], { env, stdout: "ignore", stderr: "pipe" });
+          const p1 = run(t1, `TsuruPDF-${v1}-x86_64-unknown-linux-gnu.tar.xz`);
+          const p2 = run(t2, `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`);
+          const [e1, e2] = await Promise.all([
+            p1.exited,
+            p2.exited,
+            p1.stderr?.text(),
+            p2.stderr?.text(),
           ]);
-          expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
-          const dirs = readdirSync(dest).filter((e) => e.startsWith("TsuruPDF-"));
+          expect([e1, e2]).toEqual([0, 0]);
+          const dirs = readdirSync(dest).filter((e) =>
+            e.startsWith("TsuruPDF-"),
+          );
           expect(dirs).toHaveLength(1);
           const desktop = readFileSync(
             join(dataHome, "applications", "tsurupdf.desktop"),
@@ -329,8 +340,6 @@ describe("installLinux (upgrade)", () => {
           expect(existsSync(binPath)).toBe(true);
         }
       } finally {
-        if (prev === undefined) delete process.env.XDG_DATA_HOME;
-        else process.env.XDG_DATA_HOME = prev;
         rmSync(root, { recursive: true, force: true });
       }
     },
@@ -407,6 +416,44 @@ describe("installLinux (upgrade)", () => {
         expect(
           readFileSync(join(dataHome, "applications", "tsurupdf.desktop"), "utf8"),
         ).toBe(desktopV1);
+      } finally {
+        if (prev === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prev;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(!hasTar || process.platform === "win32")(
+    "caminho com aspa, cifrão e crase sai escapado no Exec= e volta pelo desescape",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "tsuro-linux-escape-"));
+      const evil = 'Com "Aspa" $HOME `tick`';
+      const dataHome = join(root, evil);
+      const prev = process.env.XDG_DATA_HOME;
+      process.env.XDG_DATA_HOME = dataHome;
+      try {
+        const v2 = "0.9.1";
+        await installLinux(
+          fakeTarball(root, v2),
+          `TsuruPDF-${v2}-x86_64-unknown-linux-gnu.tar.xz`,
+        );
+        const desktop = readFileSync(
+          join(dataHome, "applications", "tsurupdf.desktop"),
+          "utf8",
+        );
+        const execLine =
+          desktop.split("\n").find((l) => l.startsWith("Exec=")) ?? "";
+        const binAbs = join(dataHome, "tsurupdf", `TsuruPDF-${v2}`, "TsuruPDF");
+        // Forma exata esperada (literal independente, não recalcula via o código):
+        const expected =
+          'Exec="' +
+          binAbs.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`") +
+          '" %F';
+        expect(execLine).toBe(expected);
+        const quoted = /^Exec="(.*)" %F$/.exec(execLine)!;
+        expect(quoted[1]!.replace(/\\(.)/g, "$1")).toBe(binAbs);
+        expect(existsSync(binAbs)).toBe(true);
       } finally {
         if (prev === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = prev;
