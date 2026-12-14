@@ -6,6 +6,9 @@ on:
   schedule:
     - cron: "1,31 * * * *"
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/schedule-canary-*.yml"
 
 permissions:
   contents: read
