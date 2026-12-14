@@ -2486,6 +2486,16 @@ pub enum UpdateState {
     Failed,
 }
 
+impl UpdateState {
+    /// Instalação em curso ou já feita esperando reinício: nem troca de canal
+    /// nem resposta de checagem pode sobrescrever esse estado — uma resposta
+    /// atrasada reabriria o botão de instalar por cima de um `install_release`
+    /// ainda rodando e apagaria o pedido de reinício.
+    fn install_in_flight(&self) -> bool {
+        matches!(self, Self::Installing(_) | Self::Installed(_))
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum PermissionsState {
@@ -5026,7 +5036,7 @@ impl Session {
             Message::UpdateChecked(channel, result) => {
                 let current = env!("CARGO_PKG_VERSION");
                 let settings = self.settings_mut();
-                if channel != settings.channel {
+                if channel != settings.channel || settings.update.install_in_flight() {
                     return Task::none();
                 }
                 let Ok(tag) = result else {
@@ -5799,11 +5809,7 @@ impl Session {
             Message::CheckUpdate => self.settings_mut().start_update_check(),
             Message::SetChannel(channel) => {
                 let settings = self.settings_mut();
-                let busy = matches!(
-                    settings.update,
-                    UpdateState::Installing(_) | UpdateState::Installed(_)
-                );
-                if settings.channel == channel || busy {
+                if settings.channel == channel || settings.update.install_in_flight() {
                     return Task::none();
                 }
                 // O canal salvo é a intenção: a troca instala a versão do canal
@@ -14015,6 +14021,10 @@ mod tests {
                 UpdateState::Installing(nightly.into()),
                 "o retry retoma a troca e instala"
             );
+            assert!(
+                !session.settings().switch_pending,
+                "a instalação consumiu a troca pendente"
+            );
             apply(
                 &mut session,
                 Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
@@ -14037,6 +14047,7 @@ mod tests {
                 session.settings().update,
                 UpdateState::Installing("v0.1.0".into())
             );
+            assert!(!session.settings().switch_pending);
             apply(
                 &mut session,
                 Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
@@ -14150,6 +14161,52 @@ mod tests {
         );
     }
 
+    /// A checagem do mesmo canal pode responder depois de o install começar
+    /// (A→B→A em segundos, ou a checagem de boot ainda em voo). A resposta
+    /// atrasada não pode reabrir o botão por cima do `install_release` em curso
+    /// nem apagar o pedido de reinício depois de instalada.
+    #[test]
+    fn late_same_channel_reply_does_not_reopen_or_erase_an_install() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::InstallUpdate("v1.2.3".into()));
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v1.2.3".into())
+        );
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v1.2.3".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v1.2.3".into()),
+            "resposta atrasada não reabre a instalação"
+        );
+
+        apply(
+            &mut session,
+            Message::UpdateInstalled(
+                "v1.2.3".into(),
+                Ok(PathBuf::from("/nonexistent/TsuruPDF.app")),
+            ),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installed("v1.2.3".into())
+        );
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v1.2.3".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installed("v1.2.3".into()),
+            "instalada continua pedindo reinício"
+        );
+        update::disarm_relaunch();
+    }
+
     #[test]
     fn set_channel_persists_rechecks_immediately_and_ignores_stale_result() {
         let prefs =
@@ -14222,6 +14279,10 @@ mod tests {
                 Message::UpdateChecked(Channel::Stable, Ok(current_tag)),
             );
             assert_eq!(session.settings().update, UpdateState::Current);
+            assert!(
+                !session.settings().switch_pending,
+                "mesma versão encerra a troca pendente"
+            );
             assert_eq!(crate::prefs::read_channel(), Channel::Stable);
         });
         let _ = std::fs::remove_file(&prefs);
