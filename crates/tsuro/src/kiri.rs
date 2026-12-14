@@ -55,9 +55,10 @@ pub struct Tokens {
     pub danger_ink: Color,
     /// Folha PDF — sempre branca, qualquer tema.
     pub page: Color,
-    /// Highlight de busca.
+    /// Hit da busca; a tinta entra no bitmap, não no canvas (CLA-85).
     pub mark: Color,
-    /// Hit atual da busca (Enter/F3) — âmbar cheio sobre o amarelo claro.
+    /// Hit atual da busca (Enter/F3) — amarelo mais saturado que o do hit, e
+    /// claro o bastante para a glifa que ele cobre (CLA-85).
     pub mark_current: Color,
     // v0.9 — papéis do redesign (ver Roles).
     pub sumi_2: Color,
@@ -104,7 +105,7 @@ impl Tokens {
             danger_ink: r.red_ink,
             page: r.page,
             mark: hex(0xfd, 0xe6, 0x8a),
-            mark_current: hex(0xf5, 0x9e, 0x0b),
+            mark_current: hex(0xfa, 0xdc, 0x32),
             sumi_2: r.sumi_2,
             rail: r.rail,
             panel: r.panel,
@@ -887,12 +888,27 @@ pub fn annot_stroke(color: AnnotColor) -> Color {
 /// Cor do PDF salvo para highlight e ícone de nota. O arquivo guarda a tinta
 /// opaca: o leitor que pinta highlight com multiply chega ao pastel do papel.
 pub fn annot_pdf_fill(color: AnnotColor) -> (u8, u8, u8) {
-    annot_pdf_rgb(annot_fill_rgb(color))
+    opaque_rgb(annot_fill_rgb(color))
 }
 
 /// Cor do PDF salvo para as linhas (`/C` de sublinhado e riscado).
 pub fn annot_pdf_stroke(color: AnnotColor) -> (u8, u8, u8) {
-    annot_pdf_rgb(annot_stroke_rgb(color))
+    opaque_rgb(annot_stroke_rgb(color))
+}
+
+/// Tinta do hit de busca que é multiplicada no bitmap da página (CLA-85), como
+/// o highlight: pintado opaco no canvas, o retângulo cobria a palavra que o
+/// usuário procurou. O `warn` do chrome clareia demais o papel e o âmbar cheio
+/// escurece a glifa; o amarelo saturado do hit atual mede 4,8:1 para a glifa
+/// que cobre no `guia-folio.pdf` e ainda separa do hit pelo matiz, não só pela
+/// luz.
+pub fn search_hit_ink(tokens: Tokens, current: bool) -> (u8, u8, u8) {
+    let ink = if current {
+        tokens.mark_current
+    } else {
+        tokens.mark
+    };
+    opaque_rgb((ink.r, ink.g, ink.b))
 }
 
 fn annot_fill_rgb(color: AnnotColor) -> (f32, f32, f32) {
@@ -921,7 +937,7 @@ fn annot_stroke_rgb(color: AnnotColor) -> (f32, f32, f32) {
     }
 }
 
-fn annot_pdf_rgb((r, g, b): (f32, f32, f32)) -> (u8, u8, u8) {
+fn opaque_rgb((r, g, b): (f32, f32, f32)) -> (u8, u8, u8) {
     let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     (byte(r), byte(g), byte(b))
 }
@@ -1597,27 +1613,29 @@ pub fn panel_card_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::S
     }
 }
 
+/// WCAG relative luminance of an sRGB color, and the contrast ratio between two
+/// luminances. Shared by the contrast tests, including the search hit in
+/// `session.rs`, which measures the pixels the reader actually sees.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// WCAG relative luminance of an sRGB color, and the contrast ratio
-    /// between two luminances. Shared by the contrast tests.
-    fn linear(v: f32) -> f32 {
+pub(crate) fn luminance(c: Color) -> f32 {
+    let linear = |v: f32| {
         if v <= 0.04045 {
             v / 12.92
         } else {
             ((v + 0.055) / 1.055).powf(2.4)
         }
-    }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
 
-    fn luminance(c: Color) -> f32 {
-        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-    }
+#[cfg(test)]
+pub(crate) fn ratio(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
 
-    fn ratio(a: f32, b: f32) -> f32 {
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn platform_metrics_follow_the_spec_table() {

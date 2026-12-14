@@ -8324,18 +8324,37 @@ impl Ready {
         inks
     }
 
-    /// Identidade dos highlights da página. Só o highlight entra no bitmap, e
-    /// ele guarda a marca multiplicada dentro: qualquer alta, remoção ou
-    /// desfazer invalida a superfície em cache, e o próximo
-    /// `request_visible_render` re-rasteriza. Sublinhado, riscado e nota são
-    /// desenhados no canvas e não mexem no bitmap.
+    /// Tinta e retângulos dos hits de busca da página, no mesmo caminho do
+    /// highlight (CLA-85): multiplicados no bitmap, a glifa continua preta e a
+    /// palavra procurada legível. `current` é o hit do Enter/F3, que leva o
+    /// âmbar para se distinguir dos demais.
+    fn search_ink(&self, page: PageNo) -> Vec<(u8, u8, u8, Quad)> {
+        let tokens = crate::kiri::Tokens::for_theme(self.theme, self.lang);
+        let current = self.search.current();
+        self.search
+            .hits()
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| hit.page == page)
+            .map(|(i, hit)| {
+                let (r, g, b) = crate::kiri::search_hit_ink(tokens, current == Some(i));
+                (r, g, b, hit.quad)
+            })
+            .collect()
+    }
+
+    /// Identidade da tinta que vive no bitmap da página: highlights salvos e
+    /// hits da busca. A superfície guarda a tinta multiplicada dentro, então
+    /// qualquer alta, remoção, desfazer ou tecla digitada na busca invalida o
+    /// cache, e o próximo `request_visible_render` re-rasteriza. Sublinhado,
+    /// riscado e nota são desenhados no canvas e não mexem no bitmap.
     fn marks_fingerprint(&self, page: PageNo) -> u64 {
         use std::hash::{Hash, Hasher};
         let marks = self
             .annotations
             .iter()
             .filter(|m| m.page == page && m.kind == AnnotKind::Highlight);
-        // Página sem highlight vale 0: é a impressão das superfícies cruas
+        // Página sem tinta vale 0: é a impressão das superfícies cruas
         // (miniaturas e prévia de impressão guardam com 0).
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let mut any = false;
@@ -8349,14 +8368,62 @@ impl Ready {
                 }
             }
         }
+        let current = self.search.current();
+        for (i, hit) in self.search.hits().iter().enumerate() {
+            if hit.page != page {
+                continue;
+            }
+            any = true;
+            (current == Some(i)).hash(&mut hasher);
+            for value in [hit.quad.x0, hit.quad.y0, hit.quad.x1, hit.quad.y1] {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
         if !any {
             return 0;
         }
         hasher.finish()
     }
 
-    /// Guarda a superfície já com o highlight multiplicado e a impressão
-    /// digital das marcas que entraram nela.
+    /// Multiplica na folha a tinta que vive no bitmap: highlights salvos e
+    /// hits da busca.
+    fn paint_sheet(&self, page: PageNo, rotation: u8, surface: &mut PageSurface) {
+        let Some(media) = self.loaded_media(page) else {
+            return;
+        };
+        let mut inks = self.highlight_ink(page);
+        inks.extend(self.search_ink(page));
+        if inks.is_empty() {
+            return;
+        }
+        let page_px = if surface.region.is_none() {
+            (surface.bitmap.width, surface.bitmap.height)
+        } else {
+            let media = if rotation & 1 == 1 {
+                MediaBox {
+                    width: media.height,
+                    height: media.width,
+                }
+            } else {
+                media
+            };
+            (
+                (media.width * surface.scale.factor()).round() as u32,
+                (media.height * surface.scale.factor()).round() as u32,
+            )
+        };
+        multiply_highlights(
+            &mut surface.bitmap,
+            media,
+            rotation & 3,
+            &inks,
+            page_px,
+            surface.region.map_or((0, 0), |r| (r.left, r.top)),
+        );
+    }
+
+    /// Guarda a superfície já com a tinta da página multiplicada e a
+    /// impressão digital do que entrou nela.
     fn cache_surface(
         &mut self,
         page: PageNo,
@@ -8364,35 +8431,7 @@ impl Ready {
         rotation: u8,
         mut surface: PageSurface,
     ) {
-        if let Some(media) = self.loaded_media(page) {
-            let highlights = self.highlight_ink(page);
-            if !highlights.is_empty() {
-                let page_px = if surface.region.is_none() {
-                    (surface.bitmap.width, surface.bitmap.height)
-                } else {
-                    let media = if rotation & 1 == 1 {
-                        MediaBox {
-                            width: media.height,
-                            height: media.width,
-                        }
-                    } else {
-                        media
-                    };
-                    (
-                        (media.width * surface.scale.factor()).round() as u32,
-                        (media.height * surface.scale.factor()).round() as u32,
-                    )
-                };
-                multiply_highlights(
-                    &mut surface.bitmap,
-                    media,
-                    rotation & 3,
-                    &highlights,
-                    page_px,
-                    surface.region.map_or((0, 0), |r| (r.left, r.top)),
-                );
-            }
-        }
+        self.paint_sheet(page, rotation, &mut surface);
         let marks = self.marks_fingerprint(page);
         self.surfaces.insert(page, scale, rotation, marks, surface);
     }
@@ -23407,6 +23446,218 @@ mod tests {
                 .as_deref()
                 .is_some_and(|status| status.contains("indisponível")),
             "avisa pela linha de status"
+        );
+    }
+
+    /// CLA-85: o hit chega à folha — o bitmap que a view desenha — e a glifa
+    /// sob ele continua legível, no hit comum e no hit atual. Antes do conserto
+    /// a tinta era um `frame.fill` opaco no canvas e a medida era outra:
+    /// `guia-folio.pdf`, busca "leitor", escala 2×, 954 px de hit com 0 px de
+    /// tinta (1,00:1) e 444 px de hit atual também chapados.
+    #[test]
+    fn search_hit_is_painted_on_the_sheet_and_keeps_the_glyph() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::SearchChanged("leitor".into()));
+
+        // (px de tinta, contraste glifa × fundo do hit, fundo do hit × papel)
+        let measure = |session: &mut Session| -> Option<(usize, f32, f32)> {
+            let Session::Ready(tabs) = session else {
+                return None;
+            };
+            let ready = tabs.active_mut();
+            let page = PageNo::first();
+            let hit = *ready.search.hits().iter().find(|h| h.page == page)?;
+            let scale = Scale::from_factor(2.0);
+            let mut surface = ready.engine.render(page, scale, 0).expect("render");
+            ready.paint_sheet(page, 0, &mut surface);
+            let [x, y, w, h] = display_rect(
+                hit.quad,
+                ready.media(page),
+                0,
+                surface.bitmap.width as f32,
+                surface.bitmap.height as f32,
+            );
+            let px = |row: u32, col: u32| {
+                let i = (row * surface.bitmap.width + col) as usize * 4;
+                iced::Color::from_rgb8(
+                    surface.bitmap.rgba[i],
+                    surface.bitmap.rgba[i + 1],
+                    surface.bitmap.rgba[i + 2],
+                )
+            };
+            let mut tint = iced::Color::WHITE;
+            let mut seen = 0usize;
+            let mut darkest = 1.0f32;
+            let mut ink = 0usize;
+            for row in y as u32..(y + h) as u32 {
+                for col in x as u32..(x + w) as u32 {
+                    let p = px(row, col);
+                    // O fundo do hit é a cor mais comum do retângulo: o papel
+                    // e a glifa são casos raros.
+                    let count = (y as u32..(y + h) as u32)
+                        .flat_map(|r| (x as u32..(x + w) as u32).map(move |c| (r, c)))
+                        .filter(|&(r, c)| px(r, c) == p)
+                        .count();
+                    if count > seen {
+                        seen = count;
+                        tint = p;
+                    }
+                }
+            }
+            let on_tint = crate::kiri::luminance(tint);
+            // Glyph ink is ~40% darker than the tint: on a pastel hit the
+            // paper-tinted pixels sit at 0.6–0.9 and the letters at 0.01–0.2.
+            for row in y as u32..(y + h) as u32 {
+                for col in x as u32..(x + w) as u32 {
+                    let l = crate::kiri::luminance(px(row, col));
+                    if l < on_tint * 0.5 {
+                        ink += 1;
+                        darkest = darkest.min(l);
+                    }
+                }
+            }
+            Some((
+                ink,
+                crate::kiri::ratio(on_tint, darkest),
+                crate::kiri::ratio(on_tint, crate::kiri::luminance(iced::Color::WHITE)),
+            ))
+        };
+
+        let (ink, on_hit, over_paper) = measure(&mut session).expect("hit na página 1");
+        assert!(ink >= 40, "{ink} px de tinta sob o hit: a palavra some");
+        assert!(
+            on_hit >= 4.5,
+            "glifa sob o hit em {on_hit:.2}:1, abaixo de 4,5:1"
+        );
+        assert!(
+            over_paper >= 1.2,
+            "o hit não pinta o papel: a folha saiu como se não houvesse busca"
+        );
+
+        // A folha em cache carrega o hit: Enter muda o hit atual, a impressão
+        // digital muda e a superfície antiga (sem a tinta do atual) não vale.
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        let ready = tabs.active_mut();
+        let scale = Scale::from_factor(2.0);
+        let surface = ready
+            .engine
+            .render(PageNo::first(), scale, 0)
+            .expect("render");
+        ready.cache_surface(PageNo::first(), scale, 0, surface);
+        assert!(
+            ready.surface(PageNo::first(), scale).is_some(),
+            "folha guardada"
+        );
+        apply(&mut session, Message::SearchSubmit);
+        let Session::Ready(tabs) = &session else {
+            unreachable!()
+        };
+        assert!(
+            tabs.active().surface(PageNo::first(), scale).is_none(),
+            "o hit atual mudou e a folha em cache continua a antiga"
+        );
+        // O hit atual é o mesmo retângulo, com a tinta âmbar: a glifa também
+        // tem que ler.
+        let (ink, on_hit, _) = measure(&mut session).expect("hit atual");
+        assert!(
+            ink >= 40,
+            "{ink} px de tinta sob o hit atual: a palavra some"
+        );
+        assert!(
+            on_hit >= 4.5,
+            "glifa sob o hit atual em {on_hit:.2}:1, abaixo de 4,5:1"
+        );
+    }
+
+    /// CLA-85: o hit da busca é tinta no bitmap da página, e a glifa sob ele
+    /// continua legível. A medida é do que o leitor vê: os pixels da folha
+    /// depois do multiply que o cache aplica.
+    ///
+    /// Antes (`frame.fill` opaco no canvas, `guia-folio.pdf`, busca "leitor",
+    /// escala 2×): 444 px no retângulo do hit, 0 px de tinta — o retângulo
+    /// chapado cobria a palavra, 1,00:1 de contraste. É o mesmo erro que o
+    /// CLA-64 já tinha corrigido para o highlight, que a busca não usava.
+    #[test]
+    fn search_hit_is_multiplied_into_the_sheet_and_the_glyph_stays_readable() {
+        let media = MediaBox {
+            width: 100.0,
+            height: 100.0,
+        };
+        // Folha branca com um "texto": barras escuras dentro do quad do hit
+        // (espaço do papel, 1 px = 1 pt), como a glifa que o Pdfium rasteriza.
+        let glyph = |x: u32| if x % 8 < 4 { 26 } else { 255 };
+        let mut bitmap = Bitmap {
+            width: 100,
+            height: 100,
+            rgba: vec![255; 100 * 100 * 4],
+        };
+        for y in 40..60 {
+            for x in 10..90 {
+                let i = (y * 100 + x) as usize * 4;
+                let ink = glyph(x);
+                bitmap.rgba[i..i + 3].copy_from_slice(&[ink, ink, ink]);
+            }
+        }
+        // Quad do hit no espaço da página (Y para cima): tela em 10..90 × 40..60.
+        let quad = Quad::from_rect(10.0, 40.0, 90.0, 60.0);
+        let tokens = crate::kiri::Tokens::for_theme(Theme::Light, Lang::Pt);
+
+        let paint = |current: bool| {
+            let mut sheet = bitmap.clone();
+            let (r, g, b) = crate::kiri::search_hit_ink(tokens, current);
+            multiply_highlights(&mut sheet, media, 0, &[(r, g, b, quad)], (100, 100), (0, 0));
+            sheet
+        };
+        let grayscale = |px: &[u8]| iced::Color::from_rgb8(px[0], px[1], px[2]);
+        let paper = crate::kiri::luminance(iced::Color::WHITE);
+
+        for current in [false, true] {
+            let sheet = paint(current);
+            let mut ink = Vec::new();
+            let mut bg = 0.0f32;
+            for y in 40..60 {
+                for x in 10..90 {
+                    let i = (y * 100 + x) as usize * 4;
+                    let l = crate::kiri::luminance(grayscale(&sheet.rgba[i..i + 4]));
+                    bg = bg.max(l);
+                    if l < 0.5 {
+                        ink.push(l);
+                    }
+                }
+            }
+            // Metade do retângulo é glifa (o "texto" sintético): o hit não
+            // pode apagar a palavra.
+            assert!(
+                ink.len() * 4 >= 1600,
+                "página {current}: {} px de tinta sob o hit, a palavra sumiu",
+                ink.len()
+            );
+            let on_hit = crate::kiri::ratio(bg, ink.iter().cloned().fold(1.0f32, f32::min));
+            assert!(
+                on_hit >= 4.5,
+                "página {current}: glifa sob o hit em {on_hit:.2}:1, abaixo de 4,5:1"
+            );
+            // A tinta tem que aparecer: o hit pinta o papel, não o deixa branco.
+            assert!(
+                crate::kiri::ratio(bg, paper) >= 1.2,
+                "página {current}: hit indistinguível do papel"
+            );
+        }
+        // O hit atual se separa do resto pelo matiz, não por escurecer a
+        // glifa: as duas tintas ficam a ~33 de distância perceptual (ΔE) no
+        // papel, com a luz quase igual (1,1:1).
+        let hit = crate::kiri::search_hit_ink(tokens, false);
+        let current = crate::kiri::search_hit_ink(tokens, true);
+        let d = |a: u8, b: u8| (f32::from(a) - f32::from(b)).powi(2);
+        let apart = (d(hit.0, current.0) + d(hit.1, current.1) + d(hit.2, current.2)).sqrt();
+        assert!(
+            apart >= 60.0,
+            "o hit atual some no meio dos hits: {apart:.0} de distância RGB"
         );
     }
 }
