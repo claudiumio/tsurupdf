@@ -62,7 +62,10 @@ function fixture(withNote = true): Fixture {
     [
       "#!/bin/bash",
       `echo "$*" >>"${ghLog.replaceAll("\\", "/")}"`,
+      // A tag ainda não existe; a leitura de volta devolve o commit construído,
+      // ou o `STUB_TAG_SHA` quando o teste quer simular uma tag no lugar errado.
       'case "$*" in *"/git/refs/tags/"*) exit 1 ;; esac',
+      'case "$*" in *"/git/ref/tags/"*) echo "${STUB_TAG_SHA:-$GITHUB_SHA}"; exit 0 ;; esac',
       // Guarda a nota que o publish passou, para o teste ler sem traduzir o
       // caminho do `mktemp` do bash.
       'case "$*" in *"release create"*)',
@@ -142,6 +145,38 @@ describe("publish da release", () => {
       );
       // Os assets já estão montados, mas `gh release create` não chegou a rodar.
       expect(readdirSync(f.out).sort()).toEqual(["SHA256SUMS", oldDmg, oldExe, dmg, exe]);
+      expect(readFileSync(f.ghLog, "utf8")).not.toContain("release create");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasBash)("a tag é criada no commit construído e o release a fixa com --target", () => {
+    const f = fixture();
+    try {
+      expect(publish(f).exitCode).toBe(0);
+      const log = readFileSync(f.ghLog, "utf8").trim().split("\n");
+      // `--method POST` é parte do contrato: sem ele a criação da ref não acontece.
+      const refCreate = log.find((line) => line.includes("ref=refs/tags/v0.9.0"));
+      expect(refCreate).toContain("--method POST");
+      expect(refCreate).toContain("ref=refs/tags/v0.9.0");
+      expect(refCreate).toContain("sha=0123456789abcdef");
+      // A segunda trava: mesmo que a ref não pegue, o release fixa a tag.
+      const releaseCreate = log.find((line) => line.includes("release create"));
+      expect(releaseCreate).toContain("--target 0123456789abcdef");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasBash)("tag apontando para outro commit aborta antes de criar a release", () => {
+    const f = fixture();
+    try {
+      const run = publish(f, { STUB_TAG_SHA: "deadbeefdeadbeef" });
+      expect(run.exitCode).not.toBe(0);
+      expect(run.stderr.toString()).toContain(
+        "::error::v0.9.0 aponta para deadbeefdeadbeef, não para o commit construído 0123456789abcdef",
+      );
       expect(readFileSync(f.ghLog, "utf8")).not.toContain("release create");
     } finally {
       rmSync(f.root, { recursive: true, force: true });
