@@ -338,7 +338,12 @@ export async function installLinux(tarball: string, assetName: string): Promise<
       await new Promise((r) => setTimeout(r, 25));
     }
   }
-  if (!lockHandle) throw new Error("Outra instalação está em andamento; tente de novo.");
+  if (!lockHandle) {
+    throw new Error(
+      `Outra instalação parece estar em andamento (lock preso por 5s). ` +
+        `Se não houver instalação rodando, remova o lock órfão: ${lockPath}`,
+    );
+  }
   try {
     return await installLinuxLocked(tarball, assetName, dataDir, dest, version);
   } finally {
