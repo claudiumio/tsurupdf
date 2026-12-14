@@ -1,0 +1,19 @@
+name: Schedule canary (list)
+
+# Canário: mesma prova, mas com cron em forma de lista (`1,31`), que é a forma
+# usada pelo Nightly. Se o scheduler funciona e a lista não, o problema é o parse.
+on:
+  schedule:
+    - cron: "1,31 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Tick
+        run: date -u
