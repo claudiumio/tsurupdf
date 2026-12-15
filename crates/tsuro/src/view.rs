@@ -5883,7 +5883,7 @@ fn single_pane(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             ready,
             ready.visible,
             sw,
-            page_bitmap(surface, sw, sh, rotated),
+            page_bitmap(ready, ready.visible, surface, sw, sh, rotated),
             t,
         ),
         // Sem bitmap: caixa do tamanho da folha (mesma geometria do
@@ -5988,7 +5988,13 @@ fn doc_cell(ready: &Ready, page: PageNo, t: Tokens) -> Element<'_, Message> {
     let rotated = ready.rotated_media(page);
     let sh = sw * rotated.height.max(1.0) / rotated.width.max(1.0);
     let inner: Element<'_, Message> = match ready.page_surface(page) {
-        Some(surface) => with_marks(ready, page, sw, page_bitmap(surface, sw, sh, rotated), t),
+        Some(surface) => with_marks(
+            ready,
+            page,
+            sw,
+            page_bitmap(ready, page, surface, sw, sh, rotated),
+            t,
+        ),
         None => {
             let h = sh.max(1.0);
             container(
@@ -6340,17 +6346,34 @@ pub fn clear_focus() -> Task<Message> {
     operate(ClearFocus)
 }
 
+/// Amostragem da folha: vizinho mais próximo quando o bitmap tem exatamente os
+/// pixels físicos da folha — o texel vai à tela sem reamostrar. O linear do
+/// iced amostra com deslocamento de subpixel e engorda a borda do glifo
+/// (CLA-102); ele fica para bitmap de outra escala, enquanto o render novo não
+/// chega, onde o vizinho mais próximo ampliaria degraus de 1 px.
+fn page_filter(device: f32, surface: f32) -> iced::widget::image::FilterMethod {
+    if (surface - device).abs() < 0.001 {
+        iced::widget::image::FilterMethod::Nearest
+    } else {
+        iced::widget::image::FilterMethod::Linear
+    }
+}
+
 /// Folha com overlay: imagem em tamanho fixo + canvas transparente da mesma
 /// medida (view e canvas dividem `cw`/`ch`, então o mapeamento alinha).
 /// Folha desenhada: bitmap da página inteira preenche a caixa; recorte ocupa
 /// só o pedaço que lhe toca, deslocado pela origem e cortado na borda da folha.
 fn page_bitmap<'a>(
+    ready: &Ready,
+    page: PageNo,
     surface: &CachedSurface,
     sw: f32,
     sh: f32,
     rotated: MediaBox,
 ) -> Element<'a, Message> {
-    let image = image(surface.image.clone());
+    let device = ready.sheet_css(page) * ready.render_scale.max(1.0);
+    let image =
+        image(surface.image.clone()).filter_method(page_filter(device, surface.scale.factor()));
     let Some(region) = surface.region else {
         return image
             .width(Length::Fixed(sw))
@@ -7192,7 +7215,7 @@ fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
 mod tests {
     use super::{
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
-        offer_is_step_back, outline_title, pager_field_width, pager_geometry_for,
+        offer_is_step_back, outline_title, page_filter, pager_field_width, pager_geometry_for,
         pager_pill_height, pager_text_box, pager_v_pad, print_layout, settings_anchor,
         settings_column_width, settings_group_height, settings_groups, swatch_spec, sweep_x,
         sweep_x_eased, tool_group_width, update_badge, update_badge_label, SettingsControl,
@@ -7258,6 +7281,18 @@ mod tests {
         let home = chrome_rows(false, true);
         assert_eq!(home.above, crate::view::tab_strip_height());
         assert_eq!(home.below, 0.0, "o Início não ganha barra de estado");
+    }
+
+    #[test]
+    fn page_filter_snaps_only_when_the_bitmap_is_one_to_one() {
+        use iced::widget::image::FilterMethod;
+        // Retina a 100%: bitmap de 2× cai nos mesmos px físicos da folha.
+        assert_eq!(page_filter(2.0, 2.0), FilterMethod::Nearest);
+        // O arredondamento do alvo (1191 px para 1190,6) não muda a decisão.
+        assert_eq!(page_filter(2.0, 2.001), FilterMethod::Nearest);
+        // Bitmap da escala anterior (stale-while-revalidate): linear.
+        assert_eq!(page_filter(2.0, 1.0), FilterMethod::Linear);
+        assert_eq!(page_filter(0.5, 1.0), FilterMethod::Linear);
     }
 
     /// O grupo de ferramenta (issue #274) mora no mesmo bloco que escoa:
