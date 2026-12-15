@@ -5,9 +5,10 @@
 //! depois macOS `~/Library/Application Support/Tsuru/prefs`, `$XDG_DATA_HOME`,
 //! e os caminhos antigos (`Tsuro`) são adotados uma vez por `crate::legacy`.
 //! `~/.local/share`, por fim o temp dir. Leitura cega: qualquer erro → padrão.
-//! Arquivo antigo só com `theme=` continua válido (`lang` cai para PT,
-//! `channel` para stable).
+//! Arquivo antigo só com `theme=` continua válido (`lang` cai para PT).
 //! `theme` ausente ou inválido cai em `system` (o padrão), não mais em `dark`.
+//! `channel` ausente segue o build instalado (`channel_of_version`): um
+//! `-nightly.` recém-instalado, sem escolha salva, abre no canal nightly.
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -102,18 +103,45 @@ pub fn read_theme_pref() -> ThemePref {
 }
 
 pub fn save_theme_pref(pref: ThemePref) -> std::io::Result<()> {
-    write_prefs(pref, read_lang(), read_annot_color_pref(), read_channel())
+    write_prefs(
+        pref,
+        read_lang(),
+        read_annot_color_pref(),
+        read_channel_pref(),
+    )
 }
 
-pub fn read_channel() -> Channel {
+/// Canal escolhido em Configurações → Atualização, como está no arquivo.
+/// `None` = nada escolhido (chave ausente ou valor desconhecido): o canal
+/// padrão vem do build instalado. Distinguir "sem chave" de `channel=stable`
+/// é o que deixa a escolha explícita mandar sobre a derivação.
+pub fn read_channel_pref() -> Option<Channel> {
     pairs()
         .into_iter()
         .find(|(k, _)| k == "channel")
-        .map(|(_, v)| match v.as_str() {
-            "nightly" => Channel::Nightly,
-            _ => Channel::Stable,
+        .and_then(|(_, v)| match v.as_str() {
+            "nightly" => Some(Channel::Nightly),
+            "stable" => Some(Channel::Stable),
+            _ => None,
         })
-        .unwrap_or_default()
+}
+
+/// Canal que o build instalado implica sem escolha salva: build
+/// `-nightly.` consulta as nightlies, qualquer outra versão a estável —
+/// como o `desktopUpdateChannelOf(appVersion)` do t3code. Sem isso um build
+/// nightly recém-instalado, ainda sem `channel=` no prefs, abriria em
+/// Estável e ofereceria "voltar" para a release anterior.
+pub fn channel_of_version(version: &str) -> Channel {
+    if crate::update::nightly_version(version).is_some() {
+        Channel::Nightly
+    } else {
+        Channel::Stable
+    }
+}
+
+/// Canal efetivo: a escolha salva manda; sem ela, o canal do build instalado.
+pub fn read_channel() -> Channel {
+    read_channel_pref().unwrap_or_else(|| channel_of_version(env!("CARGO_PKG_VERSION")))
 }
 
 pub fn save_channel(channel: Channel) -> std::io::Result<()> {
@@ -121,7 +149,7 @@ pub fn save_channel(channel: Channel) -> std::io::Result<()> {
         read_theme_pref(),
         read_lang(),
         read_annot_color_pref(),
-        channel,
+        Some(channel),
     )
 }
 
@@ -142,7 +170,7 @@ pub fn save_lang(lang: Lang) -> std::io::Result<()> {
         read_theme_pref(),
         lang,
         read_annot_color_pref(),
-        read_channel(),
+        read_channel_pref(),
     )
 }
 
@@ -156,13 +184,18 @@ pub fn read_annot_color_pref() -> Option<crate::session::AnnotColor> {
 }
 
 pub fn save_annot_color_pref(color: crate::session::AnnotColor) -> std::io::Result<()> {
-    write_prefs(read_theme_pref(), read_lang(), Some(color), read_channel())
+    write_prefs(
+        read_theme_pref(),
+        read_lang(),
+        Some(color),
+        read_channel_pref(),
+    )
 }
 
 /// "Padrão" no seletor de cor (#132): apaga a chave `annot_color` do prefs,
 /// para a próxima sessão voltar aos defaults por tipo.
 pub fn clear_annot_color_pref() -> std::io::Result<()> {
-    write_prefs(read_theme_pref(), read_lang(), None, read_channel())
+    write_prefs(read_theme_pref(), read_lang(), None, read_channel_pref())
 }
 
 fn pairs() -> Vec<(String, String)> {
@@ -183,7 +216,7 @@ fn write_prefs(
     pref: ThemePref,
     lang: Lang,
     annot_color: Option<crate::session::AnnotColor>,
-    channel: Channel,
+    channel: Option<Channel>,
 ) -> std::io::Result<()> {
     let file = prefs_file();
     if let Some(parent) = file.parent() {
@@ -198,11 +231,16 @@ fn write_prefs(
         Lang::Pt => "pt",
         Lang::En => "en",
     };
-    let channel = match channel {
-        Channel::Stable => "stable",
-        Channel::Nightly => "nightly",
-    };
-    let mut body = format!("theme={theme}\nlang={lang}\nchannel={channel}\n");
+    let mut body = format!("theme={theme}\nlang={lang}\n");
+    // Sem escolha salva a chave não é gravada: gravar o canal derivado do
+    // build transformaria a derivação em escolha explícita para sempre.
+    if let Some(channel) = channel {
+        let channel = match channel {
+            Channel::Stable => "stable",
+            Channel::Nightly => "nightly",
+        };
+        body.push_str(&format!("channel={channel}\n"));
+    }
     if let Some(color) = annot_color {
         body.push_str(&format!("annot_color={}\n", color.as_str()));
     }
@@ -309,11 +347,15 @@ mod tests {
     }
 
     #[test]
-    fn channel_roundtrips_and_defaults_to_stable() {
+    fn channel_roundtrips_and_defaults_to_the_installed_build() {
         let path = temp_prefs("channel");
         let _ = std::fs::remove_file(&path);
         with_prefs_path(path.clone(), || {
-            assert_eq!(read_channel(), Channel::Stable, "sem arquivo, estável");
+            assert_eq!(
+                read_channel(),
+                channel_of_version(env!("CARGO_PKG_VERSION")),
+                "sem arquivo manda o build instalado"
+            );
             save_channel(Channel::Nightly).unwrap();
             assert_eq!(read_channel(), Channel::Nightly);
             let saved = std::fs::read_to_string(&path).unwrap();
@@ -328,14 +370,52 @@ mod tests {
             assert_eq!(read_channel(), Channel::Stable);
             let saved = std::fs::read_to_string(&path).unwrap();
             assert!(saved.contains("channel=stable\n"), "{saved:?}");
-            // Arquivo antigo só com theme= vale; canal desconhecido cai no padrão.
+            // Arquivo antigo só com theme= vale; canal desconhecido não é
+            // escolha, então volta para a derivação do build.
             std::fs::write(&path, "theme=light\n").unwrap();
             assert_eq!(read_theme_pref(), ThemePref::Light);
-            assert_eq!(read_channel(), Channel::Stable);
+            assert_eq!(read_channel_pref(), None);
             std::fs::write(&path, "theme=dark\nchannel=nightly\n").unwrap();
             assert_eq!(read_channel(), Channel::Nightly);
             std::fs::write(&path, "channel=banana\n").unwrap();
-            assert_eq!(read_channel(), Channel::Stable);
+            assert_eq!(read_channel_pref(), None);
+            assert_eq!(
+                read_channel(),
+                channel_of_version(env!("CARGO_PKG_VERSION"))
+            );
+        });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Sem `channel=` salvo o canal é o do build: um `-nightly.` recém-instalado
+    /// já consulta as nightlies (e não oferece "voltar" para a release antiga),
+    /// e uma escolha explícita por `stable` continua mandando mesmo assim.
+    #[test]
+    fn channel_without_a_saved_choice_follows_the_installed_build() {
+        assert_eq!(
+            channel_of_version("0.9.2-nightly.20261214.39"),
+            Channel::Nightly
+        );
+        assert_eq!(channel_of_version("0.9.1"), Channel::Stable);
+        assert_eq!(channel_of_version("v0.9.1"), Channel::Stable, "tag com v");
+        assert_eq!(channel_of_version("banana"), Channel::Stable);
+
+        let path = temp_prefs("channel-derive");
+        let _ = std::fs::remove_file(&path);
+        with_prefs_path(path.clone(), || {
+            assert_eq!(read_channel_pref(), None, "sem arquivo, sem escolha");
+            std::fs::write(&path, "channel=stable\n").unwrap();
+            assert_eq!(
+                read_channel_pref(),
+                Some(Channel::Stable),
+                "escolha explícita se distingue de chave ausente"
+            );
+            // Gravar outra preferência não materializa o canal derivado: a
+            // chave só nasce de uma escolha no seletor.
+            std::fs::write(&path, "theme=dark\n").unwrap();
+            save_theme_pref(ThemePref::Light).unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("channel="));
+            assert_eq!(read_channel_pref(), None);
         });
         let _ = std::fs::remove_file(&path);
     }
