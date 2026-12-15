@@ -5884,7 +5884,6 @@ fn single_pane(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             ready.visible,
             sw,
             page_bitmap(surface, sw, sh, rotated),
-            t,
         ),
         // Sem bitmap: caixa do tamanho da folha (mesma geometria do
         // placeholder do contínuo) — sem salto de layout quando chega.
@@ -5988,7 +5987,7 @@ fn doc_cell(ready: &Ready, page: PageNo, t: Tokens) -> Element<'_, Message> {
     let rotated = ready.rotated_media(page);
     let sh = sw * rotated.height.max(1.0) / rotated.width.max(1.0);
     let inner: Element<'_, Message> = match ready.page_surface(page) {
-        Some(surface) => with_marks(ready, page, sw, page_bitmap(surface, sw, sh, rotated), t),
+        Some(surface) => with_marks(ready, page, sw, page_bitmap(surface, sw, sh, rotated)),
         None => {
             let h = sh.max(1.0);
             container(
@@ -6029,22 +6028,19 @@ fn doc_cell(ready: &Ready, page: PageNo, t: Tokens) -> Element<'_, Message> {
 
 /// Retângulo desenhável (px CSS, espaço exibido); `kind: None` = seleção ativa.
 /// `marker: true` = quadrado compacto de nota (não segue o traço do kind).
-/// `search: true` = hit da busca (amarelo; `current` = âmbar do hit atual).
 struct DrawMark {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     kind: Option<AnnotKind>,
-    /// Cor nomeada da marcação (#132); `None` = seleção ou busca (sem cor própria).
+    /// Cor nomeada da marcação (#132); `None` = seleção (sem cor própria).
     color: Option<crate::session::AnnotColor>,
     marker: bool,
     /// Candidato do arrasto de nota: contorno claro pontilhado (o original
     /// segue sólido até o soltar).
     ghost: bool,
     selected: bool,
-    search: bool,
-    current: bool,
 }
 
 /// Camada transparente sobre a folha (issue #30): desenha marcações/seleção
@@ -6055,8 +6051,6 @@ struct MarkLayer {
     rotation: u8,
     size: Size,
     marks: Vec<DrawMark>,
-    mark: Color,
-    mark_current: Color,
 }
 
 #[derive(Default)]
@@ -6198,20 +6192,8 @@ impl Program<Message> for MarkLayer {
                 }
                 continue;
             }
-            // Busca: amarelo claro nos hits, âmbar no atual (#43).
-            if m.search {
-                frame.fill(
-                    &rect,
-                    if m.current {
-                        self.mark_current
-                    } else {
-                        self.mark
-                    },
-                );
-                continue;
-            }
             // Cor da marcação: usa a cor nomeada (#132) quando disponível;
-            // seleção e busca mantêm as cores históricas (sem AnnotColor).
+            // a seleção mantém a cor histórica (sem AnnotColor).
             let annot_color = m.color;
             match m.kind {
                 None => frame.fill(&rect, Color::from_rgba(0.25, 0.45, 1.0, 0.30)),
@@ -6386,34 +6368,12 @@ fn with_marks<'a>(
     page: PageNo,
     cw: f32,
     sheet: Element<'a, Message>,
-    t: Tokens,
 ) -> Element<'a, Message> {
     let media = ready.media(page);
     let rotated = ready.rotated_media(page);
     let ch = cw * rotated.height.max(1.0) / rotated.width.max(1.0);
     let size = Size::new(cw, ch);
     let mut marks = Vec::new();
-    // Busca (#43): hits amarelos + atual âmbar, sob seleção e marcas.
-    let current = ready.search.current();
-    for (i, hit) in ready.search.hits().iter().enumerate() {
-        if hit.page != page {
-            continue;
-        }
-        let [x, y, w, h] = display_rect(hit.quad, media, ready.view_rotation, cw, ch);
-        marks.push(DrawMark {
-            x,
-            y,
-            w,
-            h,
-            kind: None,
-            color: None,
-            marker: false,
-            ghost: false,
-            selected: false,
-            search: true,
-            current: Some(i) == current,
-        });
-    }
     if let Some((sel_page, quads)) = ready.selection_quads() {
         if sel_page == page {
             for quad in &quads {
@@ -6428,8 +6388,6 @@ fn with_marks<'a>(
                     marker: false,
                     ghost: false,
                     selected: false,
-                    search: false,
-                    current: false,
                 });
             }
         }
@@ -6448,8 +6406,6 @@ fn with_marks<'a>(
                 marker: false,
                 ghost: false,
                 selected,
-                search: false,
-                current: false,
             });
             // Nota: marcador compacto — na origem do primeiro quad ou onde o
             // arrasto o deixou (`Annotation::marker`); o trecho não se move.
@@ -6466,8 +6422,6 @@ fn with_marks<'a>(
                     marker: true,
                     ghost: false,
                     selected,
-                    search: false,
-                    current: false,
                 });
             }
         }
@@ -6488,8 +6442,6 @@ fn with_marks<'a>(
                 marker: true,
                 ghost: true,
                 selected: false,
-                search: false,
-                current: false,
             });
         }
     }
@@ -6499,8 +6451,6 @@ fn with_marks<'a>(
         rotation: ready.view_rotation,
         size,
         marks,
-        mark: t.mark,
-        mark_current: t.mark_current,
     };
     stack![
         sheet,
