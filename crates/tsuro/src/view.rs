@@ -4457,6 +4457,10 @@ fn settings_groups(
         ));
     }
     match &settings.update {
+        // A pergunta de passo atrás já descreve o destino: repetir a linha da
+        // oferta prometeria a mesma descida duas vezes, e "Você está
+        // atualizado" ao lado dela diria o contrário do que a pergunta pede.
+        UpdateState::Available(_) | UpdateState::Current if settings.downgrade_ask.is_some() => {}
         UpdateState::Checking => updates.push(SettingsRowSpec::new(
             t.lang
                 .pick("Verificando atualização…", "Checking for updates…"),
@@ -4466,9 +4470,6 @@ fn settings_groups(
             t.lang.pick("Você está atualizado.", "You're up to date."),
             None,
         )),
-        // A pergunta de passo atrás já descreve o destino: repetir a linha da
-        // oferta prometeria a mesma descida duas vezes.
-        UpdateState::Available(_) if settings.downgrade_ask.is_some() => {}
         UpdateState::Available(tag) => {
             updates.push(SettingsRowSpec::new(
                 format!("{}: {tag}", offer_prefix(t, tag)),
@@ -7911,6 +7912,29 @@ mod tests {
         assert!(
             rows.iter().all(|row| !row.label.starts_with("Voltar para")),
             "a oferta some enquanto a pergunta está aberta"
+        );
+
+        // Com a pergunta aberta, "Você está atualizado" não aparece ao lado
+        // dela: a linha afirmaria que não há nada a fazer.
+        let current = SettingsPanel {
+            update: UpdateState::Current,
+            downgrade_ask: Some(StepBackAsk {
+                tag: "v0.1.0".into(),
+                revert_to: None,
+            }),
+            ..SettingsPanel::default()
+        };
+        let rows = settings_groups(&current, Some(ViewMode::Continuous), t)
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .collect::<Vec<_>>();
+        assert!(
+            rows.iter()
+                .all(|row| !row.label.starts_with("Você está atualizado")),
+            "sem status contraditório ao lado da pergunta: {:?}",
+            rows.iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>()
         );
 
         // O canal do texto vem do painel, não do estado da pergunta: trocar

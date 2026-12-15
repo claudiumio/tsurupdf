@@ -14315,14 +14315,12 @@ mod tests {
         );
     }
 
-    /// A confirmação vale para a troca que a pediu, não para sempre: depois
-    /// de um downgrade confirmado que falhou, trocar de canal e voltar a
-    /// Estável pergunta de novo (e o "Tentar de novo" não).
+    /// A confirmação vale para a troca que a pediu, não para sempre: o
+    /// "Tentar de novo" da mesma instalação não pergunta, mas escolher canal
+    /// de novo apaga o consentimento e a mesma tag volta a perguntar. Sem
+    /// depender de instalação in-app, que o Linux não tem.
     #[test]
     fn a_confirmed_step_back_asks_again_after_switching_channels() {
-        if !can_install_in_app() {
-            return;
-        }
         let prefs = std::env::temp_dir().join(format!(
             "tsuro-prefs-unit-{}-consent-reset",
             std::process::id()
@@ -14331,23 +14329,7 @@ mod tests {
             let _ = std::fs::remove_file(&prefs);
             let mut session = Session::empty();
             apply(&mut session, Message::ToggleSettings);
-            apply(&mut session, Message::SetChannel(Channel::Nightly));
-            let nightly = "v0.9.9-nightly.20261214.1";
-            apply(
-                &mut session,
-                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
-            );
-            apply(
-                &mut session,
-                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
-            );
-
-            // Estável mais antiga: pede e a pessoa confirma.
-            apply(&mut session, Message::SetChannel(Channel::Stable));
-            apply(
-                &mut session,
-                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
-            );
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
             apply(&mut session, Message::ConfirmDowngrade);
             assert_eq!(
                 session.settings().downgrade_ok.as_deref(),
@@ -14359,33 +14341,34 @@ mod tests {
                 Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
             );
 
-            // Mesma tag, outra troca de canal: a confirmação antiga não vale.
+            // Mesma tag, mesma troca: o retry não pergunta de novo.
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            assert!(session.settings().downgrade_ask.is_none());
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+
+            // Escolher canal de novo é pedido novo: o consentimento antigo não
+            // vale e a mesma tag pergunta outra vez.
             apply(&mut session, Message::SetChannel(Channel::Nightly));
             assert_eq!(session.settings().downgrade_ok, None);
-            apply(
-                &mut session,
-                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
-            );
-            apply(
-                &mut session,
-                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
-            );
-            apply(&mut session, Message::SetChannel(Channel::Stable));
-            apply(
-                &mut session,
-                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
-            );
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
             assert_eq!(
                 session.settings().downgrade_ask,
                 Some(StepBackAsk {
                     tag: "v0.1.0".into(),
-                    revert_to: Some(Channel::Nightly),
+                    revert_to: None,
                 }),
-                "a pergunta volta na troca nova"
+                "a pergunta volta depois da troca de canal"
             );
             assert_eq!(
                 session.settings().update,
-                UpdateState::Idle,
+                UpdateState::Checking,
                 "e nada baixa sozinho"
             );
         });
