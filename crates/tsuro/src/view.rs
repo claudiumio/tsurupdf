@@ -3847,9 +3847,11 @@ fn progress(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             background: Some(Background::Color(t.track)),
             ..container::Style::default()
         });
+    if ready.annotations.is_empty() {
+        return base.into();
+    }
     let marks = ProgressMarks {
-        annotations: ready.annotations.clone(),
-        page_count: n,
+        buckets: progress_buckets(&ready.annotations, n),
         filled: filled as f32 / 1000.0,
         tokens: t,
     };
@@ -3862,13 +3864,30 @@ fn progress(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     .into()
 }
 
-/// Tinta de presença das marcações na barra de progresso (CLA-57). Uma faixa
+const PROGRESS_BUCKETS: usize = 160;
+
+/// Agrupa marcações em `PROGRESS_BUCKETS` faixas pela fração `(page + 1) / page_count`.
+/// Faixa com mais de uma marcação colapsa em um único traço de presença.
+fn progress_buckets(
+    annotations: &[crate::session::Annotation],
+    page_count: u32,
+) -> [Option<AnnotColor>; PROGRESS_BUCKETS] {
+    let n = page_count.max(1) as f32;
+    let mut buckets = [None; PROGRESS_BUCKETS];
+    for a in annotations {
+        let frac = (a.page.index() + 1) as f32 / n;
+        let bucket = ((frac * PROGRESS_BUCKETS as f32).floor() as usize).min(PROGRESS_BUCKETS - 1);
+        buckets[bucket] = Some(a.color);
+    }
+    buckets
+}
+
+/// Tinta de presença das marcações na barra de progresso (F-MARC-04). Uma faixa
 /// por fração de página; bucket com mais de uma marcação vira um traço único.
 /// Marca sobre o preenchimento `accent` ganha borda de 1px `ink` (WCAG 1.4.11);
 /// sobre o trilho, traço puro. Sem hit-test: `Program` não trata eventos.
 struct ProgressMarks {
-    annotations: Vec<crate::session::Annotation>,
-    page_count: u32,
+    buckets: [Option<AnnotColor>; PROGRESS_BUCKETS],
     filled: f32,
     tokens: Tokens,
 }
@@ -3884,31 +3903,24 @@ impl Program<Message> for ProgressMarks {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        const BUCKETS: u32 = 160;
         const TICK_W: f32 = 3.0;
+        const BORDER: f32 = 1.0;
         let y = (kiri::PROGRESS_HEIGHT - TICK_W) / 2.0;
         let mut frame = Frame::new(renderer, bounds.size());
-        let mut occupied = [false; BUCKETS as usize];
-        let mut colors = [None; BUCKETS as usize];
-        for a in &self.annotations {
-            let frac = (a.page.index() + 1) as f32 / self.page_count as f32;
-            let bucket = ((frac * BUCKETS as f32).floor() as usize).min(BUCKETS as usize - 1);
-            occupied[bucket] = true;
-            colors[bucket] = Some(a.color);
-        }
-        let bucket_w = bounds.width / BUCKETS as f32;
+        let bucket_w = bounds.width / PROGRESS_BUCKETS as f32;
         let accent_end = bounds.width * self.filled;
-        for (i, on) in occupied.iter().enumerate() {
-            if !on {
+        for (i, slot) in self.buckets.iter().enumerate() {
+            let Some(annot_color) = slot else {
                 continue;
-            }
-            let x = i as f32 * bucket_w;
-            let color = kiri::annot_stroke(colors[i].unwrap_or(AnnotColor::Yellow));
-            let on_accent = x + TICK_W <= accent_end;
-            if on_accent {
+            };
+            let x = (i as f32 * bucket_w).min((bounds.width - TICK_W).max(0.0));
+            let color = kiri::annot_stroke(*annot_color);
+            if x < accent_end {
+                let bx = (x - BORDER).max(0.0);
+                let bw = (x + TICK_W + BORDER).min(bounds.width) - bx;
                 let border = Path::rectangle(
-                    Point::new(x - 0.5, y - 0.5),
-                    Size::new(TICK_W + 1.0, TICK_W + 1.0),
+                    Point::new(bx, y - BORDER),
+                    Size::new(bw, TICK_W + 2.0 * BORDER),
                 );
                 frame.fill(&border, self.tokens.ink);
             }
@@ -6144,14 +6156,14 @@ fn pager_widths(pages: u32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        dot_alpha, outline_title, pager_widths, print_layout, settings_anchor,
+        dot_alpha, outline_title, pager_widths, print_layout, progress_buckets, settings_anchor,
         settings_column_width, settings_group_height, settings_groups, sweep_x, sweep_x_eased,
-        SettingsControl, SettingsRowSpec, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
+        AnnotColor, SettingsControl, SettingsRowSpec, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
         PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H,
         PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H,
-        PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
-        SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H,
-        SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
+        PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, PROGRESS_BUCKETS, SENDING_DOT_CYCLE,
+        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
+        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -6566,6 +6578,40 @@ mod tests {
             search_count_text(&two, false, Lang::Pt).as_deref(),
             Some("2 de 2")
         );
+    }
+
+    fn dummy_annot(id: u64, page_index: u32, color: AnnotColor) -> crate::session::Annotation {
+        crate::session::Annotation {
+            id,
+            page: crate::page::PageNo::from_index(page_index),
+            range: crate::session::TextRange { start: 0, end: 1 },
+            quads: Vec::new(),
+            kind: crate::session::AnnotKind::Highlight,
+            color,
+            text: String::new(),
+            marker: None,
+        }
+    }
+
+    #[test]
+    fn progress_buckets_maps_pages_and_collapses_dense_buckets() {
+        assert!(progress_buckets(&[], 10).iter().all(Option::is_none));
+
+        let annots = vec![
+            dummy_annot(1, 0, AnnotColor::Yellow),
+            dummy_annot(2, 0, AnnotColor::Blue),
+            dummy_annot(3, 9, AnnotColor::Red),
+        ];
+        let buckets = progress_buckets(&annots, 10);
+        // Página 1 de 10 -> fração 0.1 -> faixa 16; duas marcas na mesma página colapsam.
+        assert_eq!(buckets[16], Some(AnnotColor::Blue));
+        // Última página -> fração 1.0 -> faixa 159 (nunca estoura).
+        assert_eq!(buckets[PROGRESS_BUCKETS - 1], Some(AnnotColor::Red));
+        assert_eq!(buckets.iter().filter(|b| b.is_some()).count(), 2);
+
+        // Documento de 1 página (ou page_count = 0 clampado em 1) cai na última faixa.
+        let single = progress_buckets(&[dummy_annot(4, 0, AnnotColor::Green)], 0);
+        assert_eq!(single[PROGRESS_BUCKETS - 1], Some(AnnotColor::Green));
     }
 }
 
