@@ -8556,17 +8556,21 @@ impl Ready {
     ///
     /// Um recorte só serve enquanto cobre a moldura: um salto (PgDn, sumário,
     /// arrastar a barra) maior que a margem pintaria o pedaço velho e deixaria o
-    /// resto sem bitmap. O fallback só aceita página inteira — recorte de outra
-    /// escala, esticado para a folha nova, cairia no lugar errado.
+    /// resto sem bitmap. A reserva aceita página inteira (esticada, numa escala
+    /// nova) ou o recorte da mesma escala que ainda cubra a moldura: a tinta
+    /// muda sem o raster mudar (hit da busca, CLA-85), e é o recorte velho que
+    /// segura a folha até o novo render — sem ele a página piscaria para o
+    /// placeholder a cada tecla digitada na busca.
     pub(crate) fn page_surface(&self, page: PageNo) -> Option<&CachedSurface> {
         let scale = self.page_scale(page);
         let needed = self.pane_region(page, scale, self.view_rotation);
         self.surface(page, scale)
             .filter(|surface| needed.is_none_or(|needed| surface.covers(needed)))
             .or_else(|| {
-                self.surfaces
-                    .fallback_for_page(page)
-                    .filter(|surface| surface.is_full_page())
+                let stale = self.surfaces.fallback_for_page(page)?;
+                let same_view = stale.scale == scale && stale.rotation == self.view_rotation & 3;
+                let covers = needed.is_none_or(|needed| stale.covers(needed));
+                (stale.is_full_page() || (same_view && covers)).then_some(stale)
             })
     }
 
@@ -23658,6 +23662,58 @@ mod tests {
         assert!(
             apart >= 60.0,
             "o hit atual some no meio dos hits: {apart:.0} de distância RGB"
+        );
+    }
+    /// CLA-85, achado do revisor: em zoom de recorte a folha em cache é um
+    /// tile, e a busca muda a impressão digital sem mudar o raster. O tile
+    /// velho tem que continuar servindo a moldura — senão cada tecla digitada
+    /// trocava a página pelo "Renderizando página…".
+    #[test]
+    fn stale_tile_keeps_the_sheet_on_screen_while_the_hit_set_changes() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        let ready = tabs.active_mut();
+        let page = PageNo::first();
+        // Zoom em que a página inteira não cabe no teto do bitmap: o render
+        // vira recorte da moldura.
+        ready.zoom = Zoom::Manual(ZoomFactor::new(5.0));
+        let scale = ready.page_scale(page);
+        let region = ready.pane_region(page, scale, 0).expect("recorte");
+        let surface = PageSurface {
+            bitmap: Bitmap {
+                width: region.width,
+                height: region.height,
+                rgba: vec![255; (region.width * region.height * 4) as usize],
+            },
+            scale,
+            region: Some(region),
+        };
+        let marks = ready.marks_fingerprint(page);
+        ready.surfaces.insert(page, scale, 0, marks, surface);
+        assert!(ready.page_surface(page).is_some(), "tile na tela");
+
+        apply(&mut session, Message::SearchChanged("leitor".into()));
+        let Session::Ready(tabs) = &session else {
+            unreachable!()
+        };
+        let ready = tabs.active();
+        assert_ne!(
+            ready.marks_fingerprint(page),
+            marks,
+            "a busca mudou a tinta"
+        );
+        assert!(
+            ready.page_surface(page).is_some(),
+            "o tile velho sumiu da tela: a página pisca a cada tecla"
+        );
+        assert!(
+            ready.surface(page, scale).is_none(),
+            "a superfície antiga não vale como atual: o próximo render repinta"
         );
     }
 }
