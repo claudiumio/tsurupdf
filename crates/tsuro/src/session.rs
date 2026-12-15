@@ -8580,7 +8580,9 @@ impl Ready {
     /// Escala de render em px físicos: zoom CSS × DPR da janela.
     /// Guarda <1.0 (campo ainda desconhecido) como 1.0.
     /// Ajuste usa a mídia girada: 90°/270° trocam largura ↔ altura.
-    fn page_scale(&self, page: PageNo) -> Scale {
+    /// É a escala em que o bitmap foi rasterizado e o lado esquerdo do
+    /// `page_filter` (`view.rs`); sem o DPR o Retina desenharia 2× em `Linear`.
+    pub(crate) fn page_scale(&self, page: PageNo) -> Scale {
         let css = self.sheet_css(page);
         let dpr = if self.render_scale >= 1.0 {
             self.render_scale
@@ -10677,7 +10679,7 @@ impl Ready {
 pub type Document = Ready;
 
 impl Document {
-    fn from_bytes(source: OpenSource, bytes: Arc<[u8]>) -> Result<Ready, OpenError> {
+    pub(crate) fn from_bytes(source: OpenSource, bytes: Arc<[u8]>) -> Result<Ready, OpenError> {
         let engine =
             PdfiumEngine::open(bytes.clone()).map_err(|e| OpenError::Engine(e.to_string()))?;
         let pages = PageCatalog::extract_first(&engine)?;

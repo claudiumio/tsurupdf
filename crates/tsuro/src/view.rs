@@ -14,7 +14,7 @@ use tsuro_sign::{SignatureInfo, SignatureStatus};
 use crate::browse::{EmptyState, FsEntry, Thumb};
 use crate::i18n::Lang;
 use crate::kiri::{self, CheckSeverity, Theme, Tokens};
-use crate::page::{MediaBox, PageNo, Viewport};
+use crate::page::{MediaBox, PageNo, Scale, Viewport};
 use crate::prefs::{Channel, ThemePref};
 use crate::print::{PrintMarks, PrintOrientation, MAX_COPIES};
 use crate::search::Search;
@@ -5883,7 +5883,7 @@ fn single_pane(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             ready,
             ready.visible,
             sw,
-            page_bitmap(surface, sw, sh, rotated),
+            page_bitmap(ready, ready.visible, surface, sw, sh, rotated),
         ),
         // Sem bitmap: caixa do tamanho da folha (mesma geometria do
         // placeholder do contínuo) — sem salto de layout quando chega.
@@ -5987,7 +5987,12 @@ fn doc_cell(ready: &Ready, page: PageNo, t: Tokens) -> Element<'_, Message> {
     let rotated = ready.rotated_media(page);
     let sh = sw * rotated.height.max(1.0) / rotated.width.max(1.0);
     let inner: Element<'_, Message> = match ready.page_surface(page) {
-        Some(surface) => with_marks(ready, page, sw, page_bitmap(surface, sw, sh, rotated)),
+        Some(surface) => with_marks(
+            ready,
+            page,
+            sw,
+            page_bitmap(ready, page, surface, sw, sh, rotated),
+        ),
         None => {
             let h = sh.max(1.0);
             container(
@@ -6322,17 +6327,51 @@ pub fn clear_focus() -> Task<Message> {
     operate(ClearFocus)
 }
 
+/// Espaço entre a escala da superfície e a escala física da folha ainda lido
+/// como "1:1". `Scale` guarda o fator quantizado em 1/1000, então o pior desvio
+/// é 0,0005 e este limiar é o dobro dele.
+const SCALE_EPSILON: f32 = 0.001;
+
+/// Amostragem da folha desenhada: compara a escala física da folha (zoom CSS ×
+/// DPR, `Ready::page_scale`) com a escala em que o bitmap em cache foi
+/// rasterizado. Todo o cálculo do `device` mora aqui para o teste poder
+/// observá-lo — se o DPR sair dele, o Retina cai em `Linear` e volta o borrão
+/// (CLA-102).
+fn page_filter_for(
+    ready: &Ready,
+    page: PageNo,
+    surface_scale: Scale,
+) -> iced::widget::image::FilterMethod {
+    page_filter(ready.page_scale(page).factor(), surface_scale.factor())
+}
+
+/// Amostragem da folha: vizinho mais próximo quando o bitmap tem exatamente os
+/// pixels físicos da folha — o texel vai à tela sem reamostrar. O linear do
+/// iced amostra com deslocamento de subpixel e engorda a borda do glifo
+/// (CLA-102); ele fica para bitmap de outra escala, enquanto o render novo não
+/// chega, onde o vizinho mais próximo ampliaria degraus de 1 px.
+fn page_filter(device: f32, surface: f32) -> iced::widget::image::FilterMethod {
+    if (surface - device).abs() < SCALE_EPSILON {
+        iced::widget::image::FilterMethod::Nearest
+    } else {
+        iced::widget::image::FilterMethod::Linear
+    }
+}
+
 /// Folha com overlay: imagem em tamanho fixo + canvas transparente da mesma
 /// medida (view e canvas dividem `cw`/`ch`, então o mapeamento alinha).
 /// Folha desenhada: bitmap da página inteira preenche a caixa; recorte ocupa
 /// só o pedaço que lhe toca, deslocado pela origem e cortado na borda da folha.
 fn page_bitmap<'a>(
+    ready: &Ready,
+    page: PageNo,
     surface: &CachedSurface,
     sw: f32,
     sh: f32,
     rotated: MediaBox,
 ) -> Element<'a, Message> {
-    let image = image(surface.image.clone());
+    let image =
+        image(surface.image.clone()).filter_method(page_filter_for(ready, page, surface.scale));
     let Some(region) = surface.region else {
         return image
             .width(Length::Fixed(sw))
@@ -7142,18 +7181,18 @@ fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
 mod tests {
     use super::{
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
-        offer_is_step_back, outline_title, pager_field_width, pager_geometry_for,
-        pager_pill_height, pager_text_box, pager_v_pad, print_layout, settings_anchor,
-        settings_column_width, settings_group_height, settings_groups, swatch_spec, sweep_x,
-        sweep_x_eased, tool_group_width, update_badge, update_badge_label, SettingsControl,
-        SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH,
-        INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
-        MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H,
-        PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H,
-        PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE,
-        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
-        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H,
-        SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
+        offer_is_step_back, outline_title, page_filter, page_filter_for, pager_field_width,
+        pager_geometry_for, pager_pill_height, pager_text_box, pager_v_pad, print_layout,
+        settings_anchor, settings_column_width, settings_group_height, settings_groups,
+        swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge, update_badge_label,
+        SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD,
+        ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W,
+        LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W,
+        PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN,
+        PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
+        SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP,
+        SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
+        SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -7208,6 +7247,53 @@ mod tests {
         let home = chrome_rows(false, true);
         assert_eq!(home.above, crate::view::tab_strip_height());
         assert_eq!(home.below, 0.0, "o Início não ganha barra de estado");
+    }
+
+    #[test]
+    fn page_filter_snaps_only_when_the_bitmap_is_one_to_one() {
+        use iced::widget::image::FilterMethod;
+        // Retina a 100%: bitmap de 2× cai nos mesmos px físicos da folha.
+        assert_eq!(page_filter(2.0, 2.0), FilterMethod::Nearest);
+        // O arredondamento do alvo (1191 px para 1190,6) não muda a decisão.
+        assert_eq!(page_filter(2.0, 2.001), FilterMethod::Nearest);
+        // Bitmap da escala anterior (stale-while-revalidate): linear.
+        assert_eq!(page_filter(2.0, 1.0), FilterMethod::Linear);
+        assert_eq!(page_filter(0.5, 1.0), FilterMethod::Linear);
+    }
+
+    fn sample_ready() -> Option<crate::session::Ready> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/sumario-folio.pdf");
+        let bytes = std::fs::read(&path).ok()?;
+        crate::session::Document::from_bytes(
+            crate::session::OpenSource::Path(path),
+            std::sync::Arc::<[u8]>::from(bytes),
+        )
+        .ok()
+    }
+
+    #[test]
+    fn page_filter_snaps_at_the_scale_the_sheet_is_rendered() {
+        use iced::widget::image::FilterMethod;
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let page = ready.visible;
+        ready.render_scale = 1.0;
+        let one_x = ready.page_scale(page);
+        // Tela sem DPR: o bitmap sai na escala CSS e casa com o device.
+        assert_eq!(page_filter_for(&ready, page, one_x), FilterMethod::Nearest);
+        ready.render_scale = 2.0;
+        let two_x = ready.page_scale(page);
+        // Retina: o bitmap sai em 2× e só casa se o device carregar o DPR.
+        assert_eq!(page_filter_for(&ready, page, two_x), FilterMethod::Nearest);
+        // Bitmap 1× na tela 2× (stale-while-revalidate): linear, não degraus.
+        assert_eq!(page_filter_for(&ready, page, one_x), FilterMethod::Linear);
+        // O device sem o DPR é o que devolveria o borrão do CLA-102 no Retina.
+        assert_eq!(
+            page_filter(ready.sheet_css(page), two_x.factor()),
+            FilterMethod::Linear
+        );
     }
 
     /// O grupo de ferramenta (issue #274) mora no mesmo bloco que escoa:
