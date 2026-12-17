@@ -885,11 +885,28 @@ fn thumbnail_from_file(
     let width = bitmap.width() as u32;
     let height = bitmap.height() as u32;
     let mut rgba = bitmap.as_rgba_bytes();
-    // Linhas de cima para baixo: truncar mantém o topo.
-    let crop = ((width as f32 * aspect).round() as u32).clamp(1, height);
-    rgba.truncate((width * crop * 4) as usize);
+    // Linhas de cima para baixo (truncar mantém o topo) e, em página mais
+    // larga que o cartão, as laterais ao meio. A prévia nunca fica mais larga
+    // que a proporção do cartão: uma prévia mais larga faz o `image::draw` do
+    // iced 0.13 abrir uma camada só para ela, e camada aninhada não herda o
+    // recorte de quem a contém — a miniatura sobe por cima da barra ao rolar
+    // o Início (CLA-105). Daí `floor`/`ceil`: a proporção nunca cai abaixo da
+    // do cartão.
+    let crop = ((width as f32 * aspect).floor() as u32).clamp(1, height);
+    let crop_w = ((crop as f32 / aspect).ceil() as u32).clamp(1, width);
+    if crop_w < width {
+        let left = (width - crop_w) / 2;
+        let mut packed = Vec::with_capacity((crop_w * crop * 4) as usize);
+        for row in 0..crop {
+            let start = ((row * width + left) * 4) as usize;
+            packed.extend_from_slice(&rgba[start..start + (crop_w * 4) as usize]);
+        }
+        rgba = packed;
+    } else {
+        rgba.truncate((width * crop * 4) as usize);
+    }
     Ok(Bitmap {
-        width,
+        width: crop_w,
         height: crop,
         rgba,
     })
@@ -1673,6 +1690,23 @@ mod tests {
         assert_eq!((thumb.width, thumb.height), (80, 60));
         assert_eq!(thumb.rgba.len(), 80 * 60 * 4);
         assert_eq!(&thumb.rgba[..4], &[255, 0, 0, 255], "RGBA, como o render");
+    }
+
+    #[test]
+    fn thumbnail_of_a_wide_page_is_cropped_to_the_card_aspect() {
+        let path =
+            std::env::temp_dir().join(format!("tsuro-thumb-wide-{}.pdf", std::process::id()));
+        std::fs::write(&path, synthetic_pdf(&[(960.0, 540.0, 0)])).expect("pdf temporário");
+        let thumb = PdfiumEngine::thumbnail(&path, 80, 0.75);
+        let _ = std::fs::remove_file(&path);
+        let Ok(thumb) = thumb else {
+            return; // sem Pdfium ao lado do binário de teste
+        };
+        // 960×540 pt a 80 px de largura = 80×45; a prévia fica 60×45 (4:3),
+        // com as laterais cortadas ao meio: nunca mais larga que o cartão
+        // (CLA-105).
+        assert_eq!((thumb.width, thumb.height), (60, 45));
+        assert!((thumb.width as f32 / thumb.height as f32) >= 1.0 / 0.75);
     }
 
     #[test]
