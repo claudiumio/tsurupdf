@@ -19,12 +19,31 @@ base="${1:-origin/main}"
 allowed='^(noreply@agentes\.chat|noreply@anthropic\.com|noreply@openai\.com|[0-9]+\+capy-ai\[bot\]@users\.noreply\.github\.com|275856367\+claudiumio@users\.noreply\.github\.com)$'
 failed=0
 
+# Without a base the range is empty and the gate would pass silently.
+if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+  printf 'base ref %s does not resolve: cannot judge the range of the PR\n' "$base" >&2
+  exit 2
+fi
+
+# A shallow clone hides history, so the range would miss commits.
+if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+  printf 'shallow clone: the range would miss history; check out the full history (fetch-depth: 0)\n' >&2
+  exit 2
+fi
+
 exclude=''
 if git rev-parse --verify --quiet 'origin/main^{commit}' >/dev/null; then
   exclude='--not origin/main'
+else
+  printf 'warning: origin/main does not resolve; judging %s..HEAD without excluding main\n' "$base" >&2
 fi
 
-for sha in $(git rev-list "$base..HEAD" $exclude); do
+commits=$(git rev-list "$base..HEAD" $exclude) || {
+  printf 'cannot list the commits of %s..HEAD\n' "$base" >&2
+  exit 2
+}
+
+for sha in $commits; do
   while IFS= read -r author; do
     [ -n "$author" ] || continue
     email=$(printf '%s' "$author" | sed -n 's/.*<\(.*\)>.*/\1/p')
