@@ -80,7 +80,12 @@ cp "$HOME/.local/share/tsurupdf/$version/tsurupdf.png" \
   ~/.local/share/icons/hicolor/512x512/apps/tsurupdf.png
 sed "s|^Exec=TsuruPDF %F$|Exec=\"$HOME/.local/share/tsurupdf/$version/TsuruPDF\" %F|" \
   "$HOME/.local/share/tsurupdf/$version/tsurupdf.desktop" >~/.local/share/applications/tsurupdf.desktop
+printf 'X-TsuruPDF-Version=%s\n' "${version#TsuruPDF-}" \
+  >>~/.local/share/applications/tsurupdf.desktop
 ```
+
+
+The `X-TsuruPDF-Version` line is what `bun run install:tsuro -- --check` reads to answer "is there a newer version"; without it the entry is installed but the check reports it as unreadable.
 
 
 **Coming from TsuroPDF.** The name changed to TsuruPDF, and whoever comes from 0.8.x updates on their own in this release: the release ships both names, and the old updater downloads, verifies the checksum and installs. On macOS the app keeps the old folder (`TsuroPDF.app`) until you drag the new one from the DMG; on Windows the installer removes the old install, fixes the shortcut and reopens TsuruPDF by itself. Theme, recents, bookmarks, and reading positions are carried over automatically.
