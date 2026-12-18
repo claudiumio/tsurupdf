@@ -726,7 +726,7 @@ pub fn ori_icon<Message: 'static>(
 
 /// Separador vertical 1×18px da toolbar.
 pub fn vsep(tokens: Tokens) -> iced::Element<'static, crate::session::Message> {
-    container(Space::with_width(Length::Fixed(1.0)))
+    container(Space::new().width(Length::Fixed(1.0)))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(18.0))
         .padding([2, 0])
@@ -752,6 +752,7 @@ pub fn ibtn_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -779,6 +780,7 @@ pub fn bar_btn_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -993,6 +995,7 @@ pub fn scrim() -> Color {
 /// padrão do iced), senão o contraste falha no tema claro.
 pub fn tooltip_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
+        snap: true,
         background: Some(Background::Color(tokens.elevated)),
         border: Border {
             color: tokens.line_elevated,
@@ -1016,6 +1019,7 @@ pub fn menu_item_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status) 
             _ => Color::TRANSPARENT,
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -1047,6 +1051,7 @@ pub fn menu_row_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: menu_row_ink(tokens, tone),
             border: if focus {
@@ -1131,7 +1136,7 @@ pub fn menu_rule_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::St
 /// em `line`, 4 de respiro em cima e embaixo, sem sangrar até a borda.
 pub fn menu_separator(tokens: Tokens) -> iced::Element<'static, crate::session::Message> {
     container(
-        container(Space::with_height(Length::Fixed(MENU_RULE_H)))
+        container(Space::new().height(Length::Fixed(MENU_RULE_H)))
             .width(Length::Fill)
             .height(Length::Fixed(MENU_RULE_H))
             .style(menu_rule_style(tokens)),
@@ -1161,6 +1166,7 @@ pub fn home_card_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status) 
     move |_, status| {
         let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(tokens.elevated)),
             text_color: tokens.ink,
             border: Border {
@@ -1252,6 +1258,7 @@ pub fn hud_primary_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status
             _ => tokens.accent,
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.bg,
             border: Border {
@@ -1283,6 +1290,7 @@ pub fn panel_primary_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: if unavailable { tokens.faint } else { tokens.bg },
             border: Border {
@@ -1303,6 +1311,7 @@ pub fn hud_ghost_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status) 
         // em vez de parecer um botão normal que ignora o clique.
         let disabled = matches!(status, button::Status::Disabled);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if interactive {
                 tokens.hover
             } else {
@@ -1375,7 +1384,7 @@ pub fn bar_input_style(
     move |_theme, status| text_input::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border {
-            color: if matches!(status, text_input::Status::Focused) {
+            color: if matches!(status, text_input::Status::Focused { .. }) {
                 tokens.accent
             } else {
                 Color::TRANSPARENT
@@ -1507,6 +1516,7 @@ pub fn panel_seg_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -1568,6 +1578,7 @@ pub fn panel_toc_item_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: if active { tokens.accent } else { tokens.ink },
             border: Border {
@@ -1587,6 +1598,7 @@ pub fn panel_fold_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status)
             _ => Color::TRANSPARENT,
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.muted,
             border: Border {
@@ -2347,6 +2359,7 @@ pub fn settings_nav_style(
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if active {
                 tokens.surface
             } else if hovered {
@@ -2373,6 +2386,7 @@ pub fn settings_row_style(
     move |_theme, status| {
         let interactive = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if interactive {
                 tokens.surface
             } else {
@@ -2399,12 +2413,12 @@ pub fn settings_search_style(
     move |_theme, status| text_input::Style {
         background: Background::Color(tokens.surface),
         border: Border {
-            color: if matches!(status, text_input::Status::Focused) {
+            color: if matches!(status, text_input::Status::Focused { .. }) {
                 tokens.muted
             } else {
                 tokens.hairline
             },
-            width: if matches!(status, text_input::Status::Focused) {
+            width: if matches!(status, text_input::Status::Focused { .. }) {
                 2.0
             } else {
                 1.0
@@ -2440,13 +2454,13 @@ pub fn scroll_style(
                 is_vertical_scrollbar_dragged,
                 ..
             } => is_vertical_scrollbar_dragged,
-            scrollable::Status::Active => false,
+            scrollable::Status::Active { .. } => false,
         };
         let rail = scrollable::Rail {
             background: None,
             border: Border::default(),
             scroller: scrollable::Scroller {
-                color: if active { tokens.muted } else { tokens.faint },
+                background: Background::Color(if active { tokens.muted } else { tokens.faint }),
                 border: Border {
                     radius: radius(Radius::Pill).into(),
                     ..Border::default()
@@ -2458,6 +2472,13 @@ pub fn scroll_style(
             vertical_rail: rail,
             horizontal_rail: rail,
             gap: None,
+            // O overlay de autoscroll não é usado no app; o `Style` exige o campo.
+            auto_scroll: scrollable::AutoScroll {
+                background: Background::Color(tokens.surface),
+                border: Border::default(),
+                shadow: Shadow::default(),
+                icon: tokens.muted,
+            },
         }
     }
 }
@@ -2490,6 +2511,7 @@ pub fn settings_seg_style(
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if active {
                 tokens.elevated
             } else if hovered {
