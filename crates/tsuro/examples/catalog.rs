@@ -405,6 +405,12 @@ fn segmented_section(t: Tokens) -> Element<'static, Msg> {
 }
 
 fn fields_section<'a>(t: Tokens, query: &'a str, on_input: fn(String) -> Msg) -> Element<'a, Msg> {
+    let field_cell = move |label: &'a str, element: Element<'a, Msg>| -> Element<'a, Msg> {
+        column![element, text(label).size(10).color(t.faint)]
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .into()
+    };
     let width = Length::Fixed(220.0);
     let rest = field::search_field(t, query, "Buscar no documento...")
         .on_input(on_input)
@@ -425,14 +431,33 @@ fn fields_section<'a>(t: Tokens, query: &'a str, on_input: fn(String) -> Msg) ->
         .width(Length::Fixed(180.0))
         .trailing(clear)
         .view();
+    let chrome = field::search_field(t, query, "Buscar no documento...")
+        .on_input(on_input)
+        .width(Length::Fixed(180.0))
+        .tone(button::Tone::Accent)
+        .tip("Buscar no documento (Cmd+F)")
+        .trailing(
+            button::icon(t, "x")
+                .size(Size::Mini)
+                .on_press(Msg::Nope)
+                .view(),
+        )
+        .view();
     section(
         t,
         "Campo de busca · 24, pílula",
         column![
-            row![rest, cell(t, "com limpar", with_trailing)]
+            row![rest, field_cell("do chrome · glifo acento + dica", chrome)]
                 .spacing(12)
                 .align_y(Alignment::Center),
-            row![cell(t, "foco", focus), cell(t, "desabilitado", disabled)].spacing(12),
+            row![field_cell("com limpar", with_trailing)]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            row![
+                field_cell("foco", focus),
+                field_cell("desabilitado", disabled)
+            ]
+            .spacing(12),
         ]
         .spacing(10)
         .into(),

@@ -14,6 +14,8 @@ use iced::widget::{container, text_input, Row};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::kiri::{self, TextKind, TextStyle, Tokens};
+use crate::ui::button::Tone;
+use crate::ui::tooltip::{self, Position};
 use crate::ui::State;
 
 /// Medidas do campo.
@@ -55,6 +57,8 @@ pub struct SearchField<'a, M> {
     on_submit: Option<M>,
     trailing: Option<Element<'a, M>>,
     width: Length,
+    tone: Tone,
+    tip: Option<String>,
 }
 
 pub fn search_field<'a, M>(
@@ -71,6 +75,8 @@ pub fn search_field<'a, M>(
         on_submit: None,
         trailing: None,
         width: Length::Shrink,
+        tone: Tone::Neutral,
+        tip: None,
     }
 }
 
@@ -101,6 +107,19 @@ impl<'a, M: Clone + 'static> SearchField<'a, M> {
         self
     }
 
+    /// Tom do glifo. O campo do chrome desenha o ícone em `accent` (spec §5);
+    /// o de painel é `muted` e não compete com o conteúdo.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// Dica do glifo de busca — o atalho, para quem chega de teclado.
+    pub fn tip(mut self, label: impl Into<String>) -> Self {
+        self.tip = Some(label.into());
+        self
+    }
+
     pub fn view(self) -> Element<'a, M> {
         self.build(None)
     }
@@ -120,6 +139,8 @@ impl<'a, M: Clone + 'static> SearchField<'a, M> {
             on_submit,
             trailing,
             width,
+            tone,
+            tip,
         } = self;
         let spec = spec();
         let disabled = matches!(forced, Some(State::Disabled));
@@ -143,10 +164,17 @@ impl<'a, M: Clone + 'static> SearchField<'a, M> {
                 input = input.on_submit(on_submit);
             }
         }
-        let mut content: Vec<Element<'a, M>> = vec![
-            kiri::ori_icon("search", spec.icon, tokens.muted),
-            input.into(),
-        ];
+        let ink = glyph_ink(tokens, tone);
+        let icon: Element<'a, M> = match tip {
+            Some(label) => tooltip::tip(
+                tokens,
+                kiri::ori_icon("search", spec.icon, ink),
+                label,
+                Position::Bottom,
+            ),
+            None => kiri::ori_icon("search", spec.icon, ink),
+        };
+        let mut content: Vec<Element<'a, M>> = vec![icon, input.into()];
         if let Some(trailing) = trailing {
             content.push(trailing);
         }
@@ -179,6 +207,15 @@ fn frame_style(tokens: Tokens, spec: Spec) -> container::Style {
     }
 }
 
+/// Cor do glifo pelo tom: o campo do chrome pede `Accent` (spec §5) e o de
+/// painel `Neutral`, que lê em `muted` para não competir com o conteúdo.
+fn glyph_ink(tokens: Tokens, tone: Tone) -> Color {
+    match tone {
+        Tone::Accent => tokens.accent,
+        Tone::Neutral => tokens.muted,
+    }
+}
+
 fn input_style(tokens: Tokens, status: Status, spec: Spec) -> Style {
     let focused = matches!(status, Status::Focused { .. });
     let disabled = matches!(status, Status::Disabled);
@@ -194,7 +231,7 @@ fn input_style(tokens: Tokens, status: Status, spec: Spec) -> Style {
             radius: spec.radius.into(),
         },
         icon: tokens.muted,
-        placeholder: tokens.faint,
+        placeholder: tokens.muted,
         value: if disabled { tokens.faint } else { tokens.ink },
         selection: Color {
             a: 0.4,
@@ -245,6 +282,41 @@ mod tests {
         let disabled = input_style(tokens, Status::Disabled, spec());
         assert_eq!(disabled.value, tokens.faint);
         assert_eq!(disabled.border.width, 0.0);
+    }
+
+    /// O placeholder é o único rótulo do campo vazio: `muted`, não `faint`.
+    /// `faint` media 1,84:1 no claro (sobre `elevated`) e 1,67:1 no escuro
+    /// (sobre `surface`); `muted` fica em 5,74:1 e 4,52:1, acima do piso AA.
+    /// A pílula antiga (`kiri::bar_input_style`) e o componente têm que
+    /// concordar — é o que impede a regra de sobreviver só onde ninguém pinta.
+    #[test]
+    fn placeholder_is_muted_and_reads_at_aa() {
+        use crate::kiri::{luminance, ratio};
+        for theme in [crate::kiri::Theme::Light, crate::kiri::Theme::Dark] {
+            let t = Tokens::for_theme(theme, crate::i18n::Lang::Pt);
+            let style = input_style(t, Status::Active, spec());
+            assert_eq!(style.placeholder, t.muted, "{theme:?}");
+            assert_ne!(style.placeholder, t.faint, "{theme:?}");
+            let pill = kiri::bar_input_style(t)(
+                &iced::Theme::Dark,
+                iced::widget::text_input::Status::Active,
+            );
+            assert_eq!(style.placeholder, pill.placeholder, "{theme:?}");
+        }
+        let light = Tokens::for_theme(crate::kiri::Theme::Light, crate::i18n::Lang::Pt);
+        assert!(ratio(luminance(light.muted), luminance(light.elevated)) >= 4.5);
+        let dark = Tokens::for_theme(crate::kiri::Theme::Dark, crate::i18n::Lang::Pt);
+        assert!(ratio(luminance(dark.muted), luminance(dark.surface)) >= 4.5);
+    }
+
+    #[test]
+    fn the_accent_tone_is_the_chrome_glyph() {
+        for theme in [crate::kiri::Theme::Light, crate::kiri::Theme::Dark] {
+            let t = Tokens::for_theme(theme, crate::i18n::Lang::Pt);
+            assert_eq!(glyph_ink(t, Tone::Accent), t.accent, "{theme:?}");
+            assert_eq!(glyph_ink(t, Tone::Neutral), t.muted, "{theme:?}");
+            assert_ne!(glyph_ink(t, Tone::Accent), glyph_ink(t, Tone::Neutral));
+        }
     }
 
     #[test]

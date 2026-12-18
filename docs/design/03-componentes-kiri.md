@@ -32,7 +32,7 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Botão de barra (ícone 28×28) | `view.rs:336 bar_button`, `view.rs:331 bar_icon`, `kiri.rs:732 bar_btn_style` | §5 Barra | **lote 1** |
 | Botão de ícone (painel/folha) | `view.rs:313 control_style`, `view.rs:320 control_active`, `kiri.rs:705 ibtn_style` | §5 Botões | **lote 1** |
 | Grupo segmentado da barra (‹ ›, zoom) | `view.rs:352 control_seg`, `kiri.rs:771 seg_style` | §5 Segmentado | **lote 1** (variante `Pill`) |
-| Pílula de busca | `view.rs:690`–`723`, `kiri.rs:1279 search_field_style`, `kiri.rs:1251 bar_input_style`, `view.rs:610 search_nav` | §5 Busca | **lote 1** (campo) + fila (navegação) |
+| Pílula de busca | `ui::field::search_field` (o campo da barra usa `.tone(Accent)` e `.tip(..)`), `view.rs search_nav`; painel e paleta seguem com `kiri::bar_input_style` em contêiner próprio | §5 Busca | **lote 1** (campo) + fila (navegação) |
 | Pílula central de página/zoom | `view.rs:728`–`794`, `kiri.rs:758 pill_style` | §5 Barra | fila (lote 2) |
 | Campo de página | `view.rs:733`–`743` (`bar_input_style`) | §5 Busca | fila (lote 2) |
 | Dica (tooltip) | 29 sítios chamando `ui::tooltip::tip` — 23 em `view.rs`, 6 nos itens de `ui::segmented` (contados por chamada, não por grep de texto); `kiri.rs:943 tooltip_style` só até a etapa 7 | §5 Tooltip | **lote 1** |
@@ -163,7 +163,7 @@ tooltip::tip(
 | `button::icon` | 20 / `Metrics::control` / 36 | 4 / 8 / 8 | 16 / `Metrics::icon` | (alvo − ícone)/2 | — |
 | `segmented` (trilho) | item + 4 | 6 · 6 · ∞ | — | 2 | — |
 | `segmented` (item) | 20 / `Metrics::control` / 36 | 6 · 6 · ∞ | `Metrics::icon` (16 no mini) | 6 (Track), 10 (Sheet), centrado (Pill) | 13/16 (600 no selecionado) |
-| `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16 |
+| `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16; placeholder `muted`, não `faint` (1,84:1 no claro) |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
 | `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/15,6: prefixo 600, tag 500 — a pílula fixa `.size(12)` e o peso, sem `line_height`, então a entrelinha é a padrão do iced (1,3 × 12); `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |
