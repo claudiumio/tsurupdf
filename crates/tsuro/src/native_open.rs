@@ -131,6 +131,12 @@ impl Drop for Bridge {
 #[derive(Clone)]
 pub(crate) struct NativeEvents(Arc<Mutex<UnboundedReceiver<Vec<PathBuf>>>>);
 
+impl std::hash::Hash for NativeEvents {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(Arc::as_ptr(&self.0) as usize);
+    }
+}
+
 impl NativeEvents {
     fn stream(&self) -> impl Stream<Item = Vec<PathBuf>> + Send + 'static {
         let receiver = Arc::clone(&self.0);
@@ -230,9 +236,12 @@ impl Desktop {
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             self.session.subscription().map(Message::Session),
-            Subscription::run_with_id("tsuro-native-documents", self.events.stream())
+            // O 0.14 tirou `run_with_id`: a identidade da assinatura é o próprio
+            // dado, e por isso os dois canais se hasheiam pelo endereço dele.
+            Subscription::run_with(self.events.clone(), NativeEvents::stream)
                 .map(Message::Documents),
-            Subscription::run_with_id("tsuro-macos-menu", self.menu.stream()).map(Message::Menu),
+            Subscription::run_with(self.menu.clone(), crate::macos_menu::MenuEvents::stream)
+                .map(Message::Menu),
         ])
     }
 }

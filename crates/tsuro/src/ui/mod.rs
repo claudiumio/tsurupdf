@@ -21,10 +21,15 @@
 //! construtores de elemento: `view()` para o app e `preview(estado)` para o
 //! catálogo desenhar a grade de estados sem depender do ponteiro.
 
+pub mod action;
+pub mod badge;
 pub mod button;
+pub mod card;
 pub mod field;
 pub mod menu;
+pub mod pager;
 pub mod segmented;
+pub mod tab;
 pub mod tooltip;
 
 use iced::Padding;
@@ -70,7 +75,7 @@ impl State {
         match self {
             State::Rest | State::Pressed => Status::Active,
             State::Hover => Status::Hovered,
-            State::Focus => Status::Focused,
+            State::Focus => Status::Focused { is_hovered: false },
             State::Disabled => Status::Disabled,
         }
     }
@@ -79,6 +84,17 @@ impl State {
 /// Padding que centraliza um conteúdo de `content` px num alvo de `target` px.
 pub(crate) fn centered(target: f32, content: f32) -> Padding {
     Padding::from(((target - content) / 2.0).max(0.0))
+}
+
+/// Interpola `a` rumo a `b`, `k` de 0 a 1 — o rótulo desabilitado puxa o
+/// próprio token na direção da superfície em que está desenhado.
+pub(crate) fn mix(a: iced::Color, b: iced::Color, k: f32) -> iced::Color {
+    iced::Color {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+        a: a.a,
+    }
 }
 
 /// Clareia `color` rumo ao branco — hover das ações coloridas.

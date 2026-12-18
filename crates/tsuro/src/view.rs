@@ -1,7 +1,7 @@
 use iced::advanced::widget::operation::{Focusable, Operation};
 use iced::advanced::widget::{operate, Id as WidgetId};
 use iced::font;
-use iced::widget::canvas::event::{Event as CanvasEvent, Status as CanvasStatus};
+use iced::widget::canvas::{Action as CanvasAction, Event as CanvasEvent};
 use iced::widget::canvas::{Frame, Geometry, LineDash, Path, Program, Stroke, Style};
 use iced::widget::{
     button, column, container, image, mouse_area, pick_list, row, scrollable, stack, text,
@@ -14,20 +14,20 @@ use tsuro_sign::{SignatureInfo, SignatureStatus};
 use crate::browse::{EmptyState, FsEntry, Thumb};
 use crate::i18n::Lang;
 use crate::kiri::{self, CheckSeverity, Theme, Tokens};
-use crate::page::{MediaBox, PageNo, Viewport};
-use crate::prefs::ThemePref;
+use crate::page::{MediaBox, PageNo, Scale, Viewport};
+use crate::prefs::{Channel, ThemePref};
 use crate::print::{PrintMarks, PrintOrientation, MAX_COPIES};
 use crate::search::Search;
 use crate::session::CachedSurface;
 #[cfg(target_os = "macos")]
 use crate::session::PermissionsState;
 use crate::session::{
-    display_pt, display_rect, marker_side, page_pt_at, AnnotColor, AnnotKind, AnnotScope,
-    AnnotationRow, MenuCommand, MenuEntry, Message, NavCmd, NoteDraft, OpenSource, PaletteItem,
-    PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode, Ready, RecoveryState, Session,
-    SettingsPanel, SettingsSection, Signatures, Tabs, Tool, UpdateState, ViewMode, Zoom,
-    ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W,
-    THUMB_ROW,
+    display_pt, display_rect, is_step_back, marker_side, page_pt_at, AnnotColor, AnnotKind,
+    AnnotScope, AnnotationRow, MenuCommand, MenuEntry, Message, NavCmd, NoteDraft, OpenSource,
+    PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode, Ready, RecoveryState,
+    Session, SettingsPanel, SettingsSection, Signatures, StepBackAsk, Tabs, Tool, UpdateState,
+    ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W,
+    SIG_PANEL_W, THUMB_ROW,
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
@@ -210,33 +210,33 @@ const POSTIT_W: f32 = 320.0;
 const POSTIT_H: f32 = 210.0;
 const POSTIT_EDITOR_H: f32 = 112.0;
 
-pub fn pages_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-pages")
+pub fn pages_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-pages")
 }
 
-pub fn annotations_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-annotations")
+pub fn annotations_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-annotations")
 }
 
-pub fn doc_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-doc")
+pub fn doc_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-doc")
 }
 
 /// Campo de busca da toolbar (Ctrl+F foca aqui).
-pub fn search_input_id() -> text_input::Id {
-    text_input::Id::new("tsuro-search")
+pub fn search_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-search")
 }
 
-pub fn page_input_id() -> text_input::Id {
-    text_input::Id::new("tsuro-page")
+pub fn page_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-page")
 }
 
-pub fn palette_input_id() -> text_input::Id {
-    text_input::Id::new("tsuro-palette")
+pub fn palette_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-palette")
 }
 
-pub fn palette_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-palette-list")
+pub fn palette_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-palette-list")
 }
 
 /// Altura máxima da lista da paleta (~10 linhas); além disso, scroll.
@@ -272,7 +272,7 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         }
     }
     // Respiro entre o chrome e o painel: a página não encosta no progresso.
-    col = col.push(Space::with_height(Length::Fixed(kiri::CHROME_GAP)));
+    col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
     col = col.push(body);
     // Barra de estado sob o painel: página, folha, assinatura e seleção.
     if let Session::Ready(tabs) = session {
@@ -299,7 +299,12 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         ..container::Style::default()
     })
     .into();
-    let empty = || -> Element<'_, Message> { Space::new(Length::Shrink, Length::Shrink).into() };
+    let empty = || -> Element<'_, Message> {
+        Space::new()
+            .width(Length::Shrink)
+            .height(Length::Shrink)
+            .into()
+    };
     // A vista de Configurações cobre o painel e deixa a barra no lugar: ela
     // começa onde o painel começa, então o chrome acima dela não remonta.
     let settings_top = match session {
@@ -398,10 +403,13 @@ fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         && ready.annotations.is_empty()
         && !matches!(ready.tool, Tool::Mark { .. })
     {
-        return Space::new(Length::Shrink, Length::Shrink).into();
+        return Space::new()
+            .width(Length::Shrink)
+            .height(Length::Shrink)
+            .into();
     }
     let pill = row![
-        container(Space::with_width(Length::Fixed(7.0)))
+        container(Space::new().width(Length::Fixed(7.0)))
             .width(Length::Fixed(7.0))
             .height(Length::Fixed(7.0))
             .style(move |_| container::Style {
@@ -533,32 +541,124 @@ fn home_button(t: Tokens, message: Message) -> Element<'static, Message> {
     )
 }
 
-/// Aviso de versão nova na barra, fora do menu: abre Configurações (onde
-/// está Atualizar agora) e, com a versão já instalada, reinicia.
-fn update_badge(t: Tokens, update: &UpdateState) -> Option<Element<'static, Message>> {
-    let (label, message) = match update {
-        UpdateState::Available(tag) => (
-            format!("{} {tag}", t.lang.pick("Nova versão", "New version")),
-            Message::ToggleSettings,
+/// A oferta é um passo atrás? Acontece quando o app está numa nightly e o
+/// canal virou Estável: a estável publicada é numericamente anterior. A mesma
+/// conta (`session::is_step_back`) é o portão que pede confirmação antes de
+/// instalar para trás, então rótulo e confirmação não divergem.
+fn offer_is_step_back(tag: &str) -> bool {
+    is_step_back(env!("CARGO_PKG_VERSION"), tag)
+}
+
+/// Nome do canal como o seletor o desenha.
+fn channel_label(lang: Lang, channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => lang.pick("Estável", "Stable"),
+        Channel::Nightly => "Nightly",
+    }
+}
+
+/// Texto da pergunta de passo atrás: diz o destino, a versão instalada que
+/// será substituída e, quando a pergunta veio do seletor, a troca para o canal
+/// escolhido. O canal vem do painel (`settings.channel`, que a troca já moveu),
+/// não do estado da pergunta: a mesma frase serve para os dois canais.
+fn step_back_ask_text(lang: Lang, channel: Channel, ask: &StepBackAsk) -> String {
+    let installed = env!("CARGO_PKG_VERSION");
+    let target = channel_label(lang, channel);
+    match (lang, ask.revert_to.is_some()) {
+        (Lang::Pt, true) => format!(
+            "Trocar para {target} e instalar {}? A versão instalada ({installed}) é mais nova e será substituída.",
+            ask.tag
         ),
-        UpdateState::Installed(_) => (
-            t.lang
-                .pick("Reiniciar para atualizar", "Restart to update")
-                .to_string(),
-            Message::RestartToUpdate,
+        (Lang::En, true) => format!(
+            "Switch to {target} and install {}? The installed version ({installed}) is newer and will be replaced.",
+            ask.tag
         ),
-        _ => return None,
-    };
-    Some(
-        container(
-            button(text(label).size(12).color(t.accent))
-                .padding(Padding::from([2, 10]))
-                .style(kiri::menu_item_style(t))
-                .on_press(message),
+        (Lang::Pt, false) => format!(
+            "Instalar {}? A versão instalada ({installed}) é mais nova e será substituída.",
+            ask.tag
+        ),
+        (Lang::En, false) => format!(
+            "Install {}? The installed version ({installed}) is newer and will be replaced.",
+            ask.tag
+        ),
+    }
+}
+
+/// Dica da linha Canal. Com instalação em curso ou reinício pendente o
+/// segmentado segue desenhado igual e o clique é ignorado (`SetChannel`), então
+/// a dica é quem responde ao clique dizendo que a troca está bloqueada.
+fn channel_hint(t: Tokens, blocked: bool) -> &'static str {
+    if blocked {
+        t.lang.pick(
+            "Aguarde a instalação terminar.",
+            "Wait for the install to finish.",
         )
-        .style(kiri::bar_mark_style(t))
-        .into(),
-    )
+    } else {
+        t.lang.pick(
+            "Estável: releases; Nightly: builds. Trocar instala.",
+            "Stable: releases; Nightly: main. Switching installs.",
+        )
+    }
+}
+
+/// Prefixo da oferta de versão. Voltar para uma estável mais antiga não é
+/// versão nova: o rótulo diz para onde vai.
+fn offer_prefix(t: Tokens, tag: &str) -> &'static str {
+    if offer_is_step_back(tag) {
+        t.lang.pick("Voltar para", "Switch to")
+    } else {
+        t.lang.pick("Nova versão", "New version")
+    }
+}
+
+/// Conteúdo do aviso: o rótulo (prefixo da oferta ou o convite ao reinício), a
+/// tag quando há uma e o clique. O aviso desenhado e a largura reservada na
+/// barra saem os dois daqui, então rótulo e orçamento não divergem.
+fn update_badge_parts(
+    t: Tokens,
+    update: &UpdateState,
+) -> Option<(&'static str, Option<&str>, Message)> {
+    match update {
+        UpdateState::Available(tag) => Some((
+            offer_prefix(t, tag),
+            Some(tag.as_str()),
+            Message::ToggleSettings,
+        )),
+        UpdateState::Installed(_) => Some((
+            t.lang.pick("Reiniciar para atualizar", "Restart to update"),
+            None,
+            Message::RestartToUpdate,
+        )),
+        _ => None,
+    }
+}
+
+/// Largura que a barra reserva para o aviso: sai da mesma tabela de avanços que
+/// desenha a pílula (`ui::badge::width`), no peso do rótulo e da tag.
+fn update_badge_width(t: Tokens, update: &UpdateState) -> f32 {
+    match update_badge_parts(t, update) {
+        Some((label, tag, _)) => crate::ui::badge::width(label, tag),
+        None => 0.0,
+    }
+}
+
+/// Aviso de versão nova na barra, fora do menu: abre Configurações (onde está
+/// Atualizar agora) e, com a versão já instalada, reinicia. Um chip silencioso
+/// quando é só uma oferta e o acento cheio quando o app espera um reinício.
+fn update_badge(t: Tokens, update: &UpdateState) -> Option<Element<'static, Message>> {
+    let (label, tag, message) = update_badge_parts(t, update)?;
+    let badge = crate::ui::badge::pill(t);
+    let badge = match tag {
+        Some(tag) => badge
+            .icon("download")
+            .label(label.to_string())
+            .tag(tag.to_string()),
+        None => badge
+            .role(crate::ui::Role::Primary)
+            .icon("refresh")
+            .label(label.to_string()),
+    };
+    Some(badge.on_press(message).view())
 }
 
 fn settings_button(t: Tokens, open: bool) -> Element<'static, Message> {
@@ -580,14 +680,14 @@ fn settings_button(t: Tokens, open: bool) -> Element<'static, Message> {
 /// de título nativa.
 fn drag_band() -> Element<'static, Message> {
     if !kiri::Metrics::current().unified_title() {
-        return Space::with_width(Length::Fill).into();
+        return Space::new().width(Length::Fill).into();
     }
     // Altura cheia da faixa: as fileiras vazias acima e abaixo dos controles
     // também arrastam. `Fixed` porque num `row` a altura `Fill` sai da `cross`
     // acumulada até aquele ponto, e a faixa vem depois de tudo; o `Fixed` é
     // então limitado pelo padding do pai, que é a altura da linha de controles.
     mouse_area(
-        container(Space::new(Length::Fill, Length::Fill))
+        container(Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fixed(bar_height())),
     )
@@ -644,7 +744,7 @@ fn toolbar_frame(t: Tokens, content: Element<'_, Message>) -> Element<'_, Messag
         // da barra pertence aos controles.
         let band = |w: Length, h: Length| -> Element<'_, Message> {
             mouse_area(
-                container(Space::new(Length::Fill, Length::Fill))
+                container(Space::new().width(Length::Fill).height(Length::Fill))
                     .width(w)
                     .height(h),
             )
@@ -734,7 +834,7 @@ fn search_count_text(search: &Search, scanning: bool, lang: Lang) -> Option<Stri
 /// com hits). Vazio encolhe para não empurrar a página.
 fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
     if ready.search.query().is_empty() {
-        return Space::with_width(Length::Shrink).into();
+        return Space::new().width(Length::Shrink).into();
     }
     let mut nav = row![].spacing(2).align_y(Alignment::Center);
     if let Some(count) = search_count_text(&ready.search, ready.search_scanning(), t.lang) {
@@ -781,61 +881,10 @@ fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
     nav.into()
 }
 
-/// Altura do trilho do segmentado `Pill` que divide a pílula do pager: o item
-/// mais o padding do trilho em cima e embaixo. É a fonte única do `+4` (o
-/// `spec.track_padding`), e no Windows o item é 32, então a altura é 36.
-fn pager_segment_track(metrics: kiri::Metrics) -> f32 {
-    let spec = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
-    spec.item + 2.0 * spec.track_padding
-}
-
-/// Altura da pílula para as métricas dadas. Público ao crate para o teste
-/// conseguir perguntar pelas três plataformas sem depender da que roda o CI.
-pub(crate) fn pager_pill_height_for(metrics: kiri::Metrics) -> f32 {
-    pager_segment_track(metrics)
-}
-
-/// Altura da linha do pager: a do trilho do segmento que ela abraça, para a
-/// superfície e o conteúdo terem a mesma altura em qualquer plataforma. Antes
-/// a pílula era 28 fixos e o conteúdo furava em 8 px no Windows.
-fn pager_pill_height() -> f32 {
-    pager_pill_height_for(kiri::Metrics::current())
-}
-
-/// Altura de uma linha de texto do pager: a entrelinha do corpo, em px, e nada
-/// mais. O campo e o `/N` recebem esta altura e o respiro de `pager_v_pad`
-/// em cima e embaixo, então os dois centralizam o texto na mesma caixa e os
-/// dígitos caem no mesmo centro.
-fn pager_text_box(body: &kiri::TextStyle) -> f32 {
-    body.line_height.0
-}
-
-/// Respiro vertical que sobra da caixa do texto dentro da linha do pager. O
-/// campo e o `/N` recebem este mesmo valor, então os dois centralizam na
-/// mesma caixa — é o que mantém os dígitos alinhados quando a entrelinha ou a
-/// altura de controle mudam.
-fn pager_v_pad(body: &kiri::TextStyle) -> f32 {
-    ((pager_pill_height() - pager_text_box(body)) / 2.0).max(0.0)
-}
-
-/// Pager do leitor: campo de página, `/N` e as setas ‹ ›. O par `X /N` lê
-/// como uma unidade tipográfica: o campo é dimensionado pelos dígitos do
-/// documento e o total é texto puro colado nele, sem caixa própria.
-///
-/// Alinhamento vertical: o campo e o `/N` recebem a mesma altura de caixa e o
-/// mesmo padding vertical, e os dois centralizam o texto dentro dela. Alinhar
-/// por linha de base não existe no iced; igualar a caixa é o que faz o
-/// alinhamento sobreviver a mudança de entrelinha, de padding e de altura de
-/// controle. A geometria horizontal sai de `pager_geometry_for`.
+/// Pager do leitor: campo de página, `/N` e as setas ‹ › no mesmo trilho. A
+/// peça e a geometria moram em `ui::pager`; aqui só o estado e as mensagens.
 fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let n = ready.page_count().max(1);
-    let body = kiri::text_style(kiri::TextKind::Body, false);
-    let metrics = kiri::Metrics::current();
-    let geo = pager_geometry_for(n, metrics);
-    let field_w = pager_field_width(n, ready.labels.longest_chars(), metrics);
-    let line_h = pager_pill_height();
-    // O mesmo respiro nos dois lados: o centro do texto é o centro da linha.
-    let v_pad = pager_v_pad(&body);
     let hint = if ready.labels.has_any() {
         t.lang.pick(
             "Ir para página: posição física, rótulo do PDF, ou p/l antes do número (Enter confirma)",
@@ -847,75 +896,22 @@ fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             "Go to page (Enter confirms)",
         )
     };
-    let mut line = row![
-        tip(
-            t,
-            text_input(t.lang.pick("Página", "Page"), ready.page_input())
-                .id(page_input_id())
-                .on_input(Message::PageInput)
-                .on_submit(Message::PageSubmit)
-                .style(kiri::bar_input_style(t))
-                .font(crate::font::inter(font::Weight::Normal))
-                .size(body.size)
-                .line_height(body.line_height)
-                .align_x(Alignment::Center)
-                .padding(Padding {
-                    top: v_pad,
-                    right: geo.field_h_pad,
-                    bottom: v_pad,
-                    left: geo.field_h_pad,
-                })
-                .width(Length::Fixed(field_w)),
-            hint,
-            Position::Bottom
-        ),
-        text(format!("/{n}"))
-            .size(body.size)
-            .line_height(body.line_height)
-            .font(crate::font::inter(font::Weight::Normal))
-            .color(t.muted)
-            .height(Length::Fixed(line_h))
-            .align_y(Alignment::Center),
-    ];
-    // Rótulo do PDF ao lado da posição física: os dois visíveis, o campo
-    // continua sendo a posição em base 1 (F-NAV-02).
-    if let Some(label) = ready.page_label(ready.visible) {
-        line = line.push(
-            text(label)
-                .size(body.size)
-                .line_height(body.line_height)
-                .font(crate::font::inter(font::Weight::Normal))
-                .color(t.muted)
-                .height(Length::Fixed(line_h))
-                .align_y(Alignment::Center),
-        );
-    }
-    container(
-        line.push(Space::with_width(Length::Fixed(geo.outer_gap)))
-            .push(
-                segmented(
-                    t,
-                    SegVariant::Pill,
-                    vec![
-                        SegmentItem::icon("chevron-left")
-                            .tone(Tone::Accent)
-                            .tooltip(t.lang.pick("Página anterior", "Previous page"))
-                            .on_press_maybe(pager_message(n, ready.visible, false)),
-                        SegmentItem::icon("chevron-right")
-                            .tone(Tone::Accent)
-                            .tooltip(t.lang.pick("Próxima página", "Next page"))
-                            .on_press_maybe(pager_message(n, ready.visible, true)),
-                    ],
-                )
-                .view(),
-            ),
-    )
-    // A linha do conteúdo mais nada: o segmento ‹ › já tem o próprio trilho de
-    // 2 px e a pílula o abraça. A altura sai de `pager_pill_height`.
-    .height(Length::Fixed(line_h))
-    .padding(Padding::from([0.0, geo.pill_h_pad]))
-    .style(kiri::pill_style(t))
-    .into()
+    crate::ui::pager::pager(t, ready.page_input(), t.lang.pick("Página", "Page"), n)
+        .id(page_input_id())
+        .on_input(Message::PageInput)
+        .on_submit(Message::PageSubmit)
+        .label(ready.page_label(ready.visible))
+        .label_chars(ready.labels.longest_chars())
+        .field_tip(hint)
+        .prev(
+            pager_message(n, ready.visible, false),
+            t.lang.pick("Página anterior", "Previous page"),
+        )
+        .next(
+            pager_message(n, ready.visible, true),
+            t.lang.pick("Próxima página", "Next page"),
+        )
+        .view()
 }
 
 /// Zoom do leitor: −, o percentual, + e ajuste à largura.
@@ -1153,10 +1149,11 @@ fn annot_swatch(
     let ink = t.ink;
     let hairline = Color::from_rgba(0.0, 0.0, 0.0, 0.25);
     let chip: Element<'static, Message> = match fill {
-        Some(fill) => container(Space::new(
-            Length::Fixed(spec.chip),
-            Length::Fixed(spec.chip),
-        ))
+        Some(fill) => container(
+            Space::new()
+                .width(Length::Fixed(spec.chip))
+                .height(Length::Fixed(spec.chip)),
+        )
         .width(Length::Fixed(spec.chip))
         .height(Length::Fixed(spec.chip))
         .style(move |_| container::Style {
@@ -1310,7 +1307,7 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         stack![
             shield,
             container(
-                container(Space::with_width(Length::Fixed(7.0)))
+                container(Space::new().width(Length::Fixed(7.0)))
                     .width(Length::Fixed(7.0))
                     .height(Length::Fixed(7.0))
                     .style(move |_| container::Style {
@@ -1421,7 +1418,7 @@ const COMMAND_ROW_PAD: f32 = 8.0;
 const COMMAND_GROUP_GAP: f32 = 6.0;
 
 /// Largura do grupo de comandos no frame corrente, nas mesmas geometrias que
-/// o desenho usa (`pager_geometry_for`, `segmented::spec`, `fit::width_px`):
+/// o desenho usa (`ui::pager::spec`, `segmented::spec`, `fit::width_px`):
 /// é o número de que o vão inicial contínuo precisa para pôr o grupo no eixo
 /// e nunca encostar no fim, em qualquer largura. Sai do estado visível —
 /// blocos que o frame não desenha (pílula Voltar fora de salto, verbos sem
@@ -1436,11 +1433,11 @@ fn command_group_budget(ready: &Ready, t: Tokens, metrics: kiri::Metrics) -> f32
     // `centered(item, icon)`), não o ícone mais padding: o alvo é o campo
     // que o desenho dá a cada glifo.
     // Pager: campo dimensionado por dígitos (ou pelo maior rótulo, até
-    // `PAGER_LABEL_CHARS`), "/N", rótulo da página visível e o par ‹ ›.
-    let geo = pager_geometry_for(ready.page_count().max(1), metrics);
-    let label_chars = ready.labels.longest_chars().min(PAGER_LABEL_CHARS);
-    let field = pager_field_width(ready.page_count().max(1), label_chars, metrics);
-    let mut pager = 2.0 * geo.pill_h_pad + field + geo.outer_gap + 2.0 * icon_item;
+    // `LABEL_CHARS`), "/N", rótulo da página visível e o par ‹ ›.
+    let pager_spec = crate::ui::pager::spec(metrics);
+    let label_chars = ready.labels.longest_chars();
+    let field = crate::ui::pager::field_width(ready.page_count().max(1), label_chars, &pager_spec);
+    let mut pager = 2.0 * pager_spec.pill_h_pad + field + pager_spec.outer_gap + 2.0 * icon_item;
     pager += crate::fit::width_px(
         &format!("/{}", ready.page_count().max(1)),
         kiri::text_style(kiri::TextKind::Body, false).size,
@@ -1585,7 +1582,7 @@ fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         COMMAND_CENTER_GAP,
     );
     let body: Element<'_, Message> = stack![
-        container(row![Space::with_width(Length::Fixed(shift)), center])
+        container(row![Space::new().width(Length::Fixed(shift)), center])
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(Alignment::Center),
@@ -1712,7 +1709,7 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     };
     let content = row![
         left,
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         row![
             badge,
             styled(selection, kiri::TextKind::Footnote, false, t.muted)
@@ -1781,8 +1778,14 @@ fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
     // O respiro entre os itens da linha (`DOC_ROW_GAP`), um vão a menos que o
     // número de itens.
     pill += DOC_ROW_GAP * (items - 1.0);
-    // Paddings da pílula (9 + 1) e a moldura de 1 px dos dois lados.
-    pill += 9.0 + 1.0 + 2.0;
+    // Paddings da pílula: saem do papel da barra (`ui::tab::spec`), não de um
+    // literal. Os 2 px a mais vêm da conta original, que presumia moldura de
+    // 1 px dos dois lados; a pílula nunca desenhou fio (`ui::tab::style` tem
+    // `border.width` zero, e o `tab_pill_style` do `kiri` também não declarava
+    // largura). Ficam porque o orçamento é o do desenho de hoje — tirá-los
+    // move a folga do eixo em 1 px, e isso é outro PR, com medida.
+    let pad = crate::ui::tab::spec(crate::ui::tab::Placement::Bar).pad;
+    pill += pad.left + pad.right + 2.0;
     pill
 }
 
@@ -1797,7 +1800,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // Aba do documento na barra: dot (marcas da sessão ainda não salvas) +
         // nome do arquivo com elipse no meio + × de fechar. É a aba ativa na
         // linguagem da faixa de abas — mesma superfície, mesmo raio, mesma
-        // altura de pílula (`tab_pill_style`) —, então com um documento só o
+        // altura de pílula (`ui::tab`) —, então com um documento só o
         // leitor já vê que o PDF aberto é uma aba, sem a faixa entrar e sem
         // custar altura de chrome. A faixa de verdade continua a partir de dois
         // documentos; aqui nada muda em `chrome_rows`.
@@ -1810,7 +1813,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         let mut doc_row = row![].spacing(DOC_ROW_GAP).align_y(Alignment::Center);
         if ready.marks_dirty() {
             doc_row = doc_row.push(
-                container(Space::with_width(Length::Fixed(TAB_DOT)))
+                container(Space::new().width(Length::Fixed(TAB_DOT)))
                     .width(Length::Fixed(TAB_DOT))
                     .height(Length::Fixed(TAB_DOT))
                     .style(kiri::bar_dot_style(t)),
@@ -1852,53 +1855,31 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // nascia a 1 px do canto arredondado e parecia cortado. O × leva
         // [4, 6] para medir os 24 da caixa (26 − 2 de moldura): com [2, 5] o
         // conteúdo media 20 e a linha ficava 2 px acima do centro da pílula.
-        let doc_pill = container(doc_row)
-            .padding(Padding {
-                top: 1.0,
-                right: 1.0,
-                bottom: 1.0,
-                left: 9.0,
-            })
-            .height(Length::Fixed(kiri::TAB_PILL_HEIGHT))
-            .style(kiri::tab_pill_style(t, true));
+        let doc_pill = crate::ui::tab::tab(t, doc_row)
+            .placement(crate::ui::tab::Placement::Bar)
+            .active(true)
+            .view();
         // Busca (zona final, spec §5): campo próprio, 24 de altura, raio
         // pílula. A navegação (contador + ‹ ›) fica dentro do campo.
-        let search = container(
-            row![
-                tip(
-                    t,
-                    kiri::ori_small!("search", t.accent),
-                    if cfg!(target_os = "macos") {
-                        t.lang
-                            .pick("Buscar no documento (Cmd+F)", "Find in document (Cmd+F)")
-                    } else {
-                        t.lang
-                            .pick("Buscar no documento (Ctrl+F)", "Find in document (Ctrl+F)")
-                    },
-                    Position::Bottom
-                ),
-                text_input(
-                    t.lang.pick("Buscar no documento...", "Find in document..."),
-                    ready.search.query()
-                )
-                .id(search_input_id())
-                .on_input(Message::SearchChanged)
-                .on_submit(Message::SearchSubmit)
-                .style(kiri::bar_input_style(t))
-                .padding([4, 8])
-                .size(body.size)
-                .line_height(body.line_height)
-                .width(Length::Fixed(150.0)),
-                search_nav(ready, t),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
+        let search = crate::ui::field::search_field(
+            t,
+            ready.search.query(),
+            t.lang.pick("Buscar no documento...", "Find in document..."),
         )
-        .height(Length::Fixed(kiri::control_height(
-            kiri::ControlHeight::Regular,
-        )))
-        .padding(Padding::from([0, 10]))
-        .style(kiri::search_field_style(t));
+        .id(search_input_id())
+        .on_input(Message::SearchChanged)
+        .on_submit(Message::SearchSubmit)
+        .tone(crate::ui::button::Tone::Accent)
+        .tip(if cfg!(target_os = "macos") {
+            t.lang
+                .pick("Buscar no documento (Cmd+F)", "Find in document (Cmd+F)")
+        } else {
+            t.lang
+                .pick("Buscar no documento (Ctrl+F)", "Find in document (Ctrl+F)")
+        })
+        .trailing(search_nav(ready, t))
+        .width(Length::Fixed(150.0))
+        .view();
 
         // O fim da barra é o que sobrou do chrome depois que os painéis
         // desceram para a faixa de comandos: o aviso de versão e o ⋯.
@@ -1946,22 +1927,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
         let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
         let search_w = 20.0 + 150.0 + 16.0 + 20.0;
-        let badge_w = match &session.settings().update {
-            UpdateState::Available(tag) => {
-                crate::fit::width_px(&format!("Nova versão {tag}"), 12.0) + 20.0
-            }
-            UpdateState::Installed(_) => {
-                crate::fit::width_px("Reiniciar para atualizar", 12.0) + 20.0
-            }
-            _ => 0.0,
-        } + if matches!(
-            &session.settings().update,
-            UpdateState::Available(_) | UpdateState::Installed(_)
-        ) {
-            4.0
-        } else {
-            0.0
-        };
+        let badge_w = update_badge_width(t, &session.settings().update);
         let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
         let budget = tab_pill_budget(ready, metrics);
         // O vão entre o início e o fim é a sobra real do eixo da janela: centro
@@ -1984,7 +1950,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
                 .height(Length::Fill)
                 .align_y(Alignment::Center),
             container(row![
-                Space::with_width(Length::Fixed(lead_w + TAB_CENTER_GAP + shift)),
+                Space::new().width(Length::Fixed(lead_w + TAB_CENTER_GAP + shift)),
                 doc_pill
             ])
             .width(Length::Fill)
@@ -2016,7 +1982,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
 
 /// Camada do menu ⋯: fundo fecha ao clicar, menu no canto.
 fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -2077,7 +2043,7 @@ fn overflow_menu(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
         // nunca deixa item fora da tela.
         .max_height(max_h)
         .padding(6)
-        .style(kiri::menu_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Menu))
         .into()
 }
 
@@ -2274,7 +2240,7 @@ fn print_layout(viewport: Viewport, aspect: f32) -> PrintLayout {
 /// Modal de impressão: fundo fecha ao clicar, cartão captura sem efeito —
 /// nada atravessa para o documento atrás.
 fn print_layer<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Element<'a, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -2327,7 +2293,7 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
             ),
         ]
         .spacing(2),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         button(kiri::ori_icon(
             "x",
             kiri::Metrics::current().icon(),
@@ -2389,7 +2355,7 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     container(col)
         .width(Length::Fixed(layout.card_w))
         .padding(PRINT_CARD_PAD)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -2498,7 +2464,7 @@ fn print_preview<'a>(
 fn field_label(label: &'static str, t: Tokens) -> Element<'static, Message> {
     row![
         styled(label, kiri::TextKind::Section, false, t.muted),
-        container(Space::with_height(Length::Fixed(1.0)))
+        container(Space::new().height(Length::Fixed(1.0)))
             .width(Length::Fill)
             .height(Length::Fixed(1.0))
             .style(move |_| container::Style {
@@ -2601,7 +2567,10 @@ fn print_controls<'a>(
                 t.muted,
             )
         } else {
-            Space::new(Length::Shrink, Length::Shrink).into()
+            Space::new()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into()
         };
     let printer_block = column![
         field_label(t.lang.pick("Impressora", "Printer"), t),
@@ -2718,7 +2687,7 @@ fn print_controls<'a>(
             false,
             t.muted
         ),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         stepper,
     ]
     .align_y(Alignment::Center);
@@ -2898,30 +2867,28 @@ fn print_footer(
         text(t.lang.pick("Imprimir", "Print")).size(13).into()
     };
     let secondary = |label: &'static str, message: Message| {
-        button(text(label).size(13))
-            .padding(Padding::from([8, 12]))
-            .style(kiri::hud_ghost_style(t))
+        crate::ui::action::ghost(t, text(label).size(13))
             .on_press_maybe((!busy).then_some(message))
+            .view()
     };
     let actions = row![
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         // «Abrir PDF» espera a mesma origem da prévia: com as marcações ainda
         // em preparo, o PDF aberto sairia de outro documento.
-        button(text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
-            .padding(Padding::from([8, 12]))
-            .style(kiri::hud_ghost_style(t))
-            .on_press_maybe((!busy && !marks_pending).then_some(Message::PrintOpenPdf)),
+        crate::ui::action::ghost(t, text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
+            .on_press_maybe((!busy && !marks_pending).then_some(Message::PrintOpenPdf))
+            .view(),
         secondary(t.lang.pick("Cancelar", "Cancel"), Message::ClosePrintDialog),
         // Sem impressora ou com intervalo inválido o botão não age: sai do
         // acento para superfície neutra, para não parecer o CTA da tela.
-        button(primary)
-            .padding(Padding::from([8, 12]))
-            .style(kiri::panel_primary_style(t, busy))
-            .on_press_maybe((!busy && can_submit).then_some(Message::PrintSubmit)),
+        crate::ui::action::primary(t, primary)
+            .busy(busy)
+            .on_press_maybe((!busy && can_submit).then_some(Message::PrintSubmit))
+            .view(),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let separator = container(Space::with_width(Length::Fill))
+    let separator = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -2951,10 +2918,10 @@ fn print_footer(
 /// (`PrintNop` é no-op) e o editor dentro dele recebe os eventos primeiro.
 fn note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let Some(draft) = ready.note_draft.as_ref() else {
-        return Space::with_width(Length::Fill).into();
+        return Space::new().width(Length::Fill).into();
     };
     let [x, y] = ready.postit_pos([POSTIT_W, POSTIT_H]);
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -2980,7 +2947,7 @@ fn note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// o segmento usa o estilo da barra em qualquer tema.
 fn selection_bar_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let Some([x, y]) = ready.selection_bar_pos() else {
-        return Space::with_width(Length::Fill).into();
+        return Space::new().width(Length::Fill).into();
     };
     let seg = |icon: &'static str, label: &'static str, kind| {
         SegmentItem::icon(icon)
@@ -3049,7 +3016,7 @@ fn note_card(draft: &NoteDraft, t: Tokens) -> Element<'_, Message> {
             })
             .size(10)
             .color(STICKY_INK),
-            container(Space::with_height(Length::Fixed(1.0)))
+            container(Space::new().height(Length::Fixed(1.0)))
                 .width(Length::Fill)
                 .style(|_| container::Style {
                     background: Some(Background::Color(STICKY_LINE)),
@@ -3063,7 +3030,7 @@ fn note_card(draft: &NoteDraft, t: Tokens) -> Element<'_, Message> {
                 .height(Length::Fixed(POSTIT_EDITOR_H))
                 .style(sticky_editor_style),
             footer
-                .push(Space::with_width(Length::Fill))
+                .push(Space::new().width(Length::Fill))
                 .push(
                     button(text(t.lang.pick("Cancelar", "Cancel")).size(13))
                         .padding(Padding::from([8, 12]))
@@ -3071,10 +3038,9 @@ fn note_card(draft: &NoteDraft, t: Tokens) -> Element<'_, Message> {
                         .on_press(Message::NoteCancel),
                 )
                 .push(
-                    button(text(t.lang.pick("Salvar", "Save")).size(13))
-                        .padding(Padding::from([8, 12]))
-                        .style(kiri::hud_primary_style(t))
-                        .on_press_maybe(can_save.then_some(Message::NoteSave)),
+                    crate::ui::action::primary(t, text(t.lang.pick("Salvar", "Save")).size(13))
+                        .on_press_maybe(can_save.then_some(Message::NoteSave))
+                        .view(),
                 ),
         ]
         .spacing(8),
@@ -3111,6 +3077,7 @@ fn sticky_button_style(color: Color) -> impl Fn(&iced::Theme, button::Status) ->
     move |_theme, status| {
         let interactive = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if interactive {
                 Color::from_rgba(0.0, 0.0, 0.0, 0.10)
             } else {
@@ -3132,7 +3099,6 @@ fn sticky_editor_style(_theme: &iced::Theme, _status: text_editor::Status) -> te
     text_editor::Style {
         background: Background::Color(STICKY),
         border: Border::default(),
-        icon: STICKY_INK,
         placeholder: Color::from_rgba(STICKY_INK.r, STICKY_INK.g, STICKY_INK.b, 0.55),
         value: STICKY_INK,
         selection: Color::from_rgba(0.42, 0.30, 0.02, 0.25),
@@ -3142,7 +3108,7 @@ fn sticky_editor_style(_theme: &iced::Theme, _status: text_editor::Status) -> te
 /// Cartão de recuperação (#128, `funcoes/01-marcacoes.md`): aviso modal como o
 /// de assinatura. O fundo equivale a "Decidir depois": não apaga nada.
 fn recovery_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3196,7 +3162,12 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .to_string(),
             false,
         ),
-        _ => return Space::new(Length::Shrink, Length::Shrink).into(),
+        _ => {
+            return Space::new()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into()
+        }
     };
     // Diário de outro caminho com o mesmo conteúdo: mostra de onde veio.
     let origin = match &ready.recovery {
@@ -3225,56 +3196,54 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .size(13),
         );
     }
-    let mut buttons = row![Space::with_width(Length::Fill)]
+    let mut buttons = row![Space::new().width(Length::Fill)]
         .spacing(8)
         .align_y(Alignment::Center);
     if ready.discard_ask {
         buttons = buttons
             .push(
-                button(text(lang.pick("Cancelar", "Cancel")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::RecoveryDiscardAsk(false)),
+                crate::ui::action::ghost(t, text(lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::RecoveryDiscardAsk(false))
+                    .view(),
             )
             .push(
-                button(text(lang.pick("Descartar", "Discard")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::RecoveryDiscardConfirm),
+                crate::ui::action::primary(t, text(lang.pick("Descartar", "Discard")).size(13))
+                    .on_press(Message::RecoveryDiscardConfirm)
+                    .view(),
             );
     } else {
         buttons = buttons.push(
-            button(text(lang.pick("Decidir depois", "Decide later")).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::RecoveryLater),
+            crate::ui::action::ghost(
+                t,
+                text(lang.pick("Decidir depois", "Decide later")).size(13),
+            )
+            .on_press(Message::RecoveryLater)
+            .view(),
         );
         buttons = buttons.push(
-            button(text(lang.pick("Descartar", "Discard")).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::RecoveryDiscardAsk(true)),
+            crate::ui::action::ghost(t, text(lang.pick("Descartar", "Discard")).size(13))
+                .on_press(Message::RecoveryDiscardAsk(true))
+                .view(),
         );
         if restorable {
             buttons = buttons.push(
-                button(text(lang.pick("Restaurar", "Restore")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::RecoveryRestore),
+                crate::ui::action::primary(t, text(lang.pick("Restaurar", "Restore")).size(13))
+                    .on_press(Message::RecoveryRestore)
+                    .view(),
             );
         }
     }
     container(body.push(buttons))
         .width(Length::Fixed(440.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
 /// Retomada por conteúdo (#140): cópias conhecidas do mesmo PDF têm posição.
 /// Modal como o de recuperação — o documento já abriu, a escolha vem antes.
 fn position_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3292,12 +3261,15 @@ fn position_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
 fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     let lang = t.lang;
     let Some(offer) = ready.position_offer.as_ref() else {
-        return Space::new(Length::Shrink, Length::Shrink).into();
+        return Space::new()
+            .width(Length::Shrink)
+            .height(Length::Shrink)
+            .into();
     };
     let mut body =
         column![text(lang.pick("Retomar a leitura?", "Resume reading?")).size(16)].spacing(12);
     let start_over = lang.pick("Começar do início", "Start from the beginning");
-    let mut buttons = row![Space::with_width(Length::Fill)]
+    let mut buttons = row![Space::new().width(Length::Fill)]
         .spacing(8)
         .align_y(Alignment::Center);
     if let [(path, pos)] = offer.candidates.as_slice() {
@@ -3312,22 +3284,21 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .size(13),
         );
         buttons = buttons.push(
-            button(text(start_over).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::PositionDismiss),
+            crate::ui::action::ghost(t, text(start_over).size(13))
+                .on_press(Message::PositionDismiss)
+                .view(),
         );
         buttons = buttons.push(
-            button(
+            crate::ui::action::primary(
+                t,
                 text(format!(
                     "{} {page}",
                     lang.pick("Retomar na página", "Resume at page")
                 ))
                 .size(13),
             )
-            .padding(Padding::from([8, 12]))
-            .style(kiri::hud_primary_style(t))
-            .on_press(Message::PositionResume(0)),
+            .on_press(Message::PositionResume(0))
+            .view(),
         );
     } else {
         body = body.push(
@@ -3344,7 +3315,8 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .enumerate()
         {
             body = body.push(
-                button(
+                crate::ui::action::ghost(
+                    t,
                     text(format!(
                         "{} — {} {}",
                         path.display(),
@@ -3354,22 +3326,21 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
                     .size(12),
                 )
                 .width(Length::Fill)
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::PositionResume(index)),
+                .wrap(true)
+                .on_press(Message::PositionResume(index))
+                .view(),
             );
         }
         buttons = buttons.push(
-            button(text(start_over).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::PositionDismiss),
+            crate::ui::action::ghost(t, text(start_over).size(13))
+                .on_press(Message::PositionDismiss)
+                .view(),
         );
     }
     container(body.push(buttons))
         .width(Length::Fixed(440.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3391,7 +3362,7 @@ fn recovery_failed_row(t: Tokens) -> Element<'static, Message> {
 /// mesmo padrão do popover de nota — fundo escurece e cancela no clique,
 /// cartão engole o clique (`PrintNop` é no-op).
 fn save_warning_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3409,7 +3380,7 @@ fn save_warning_layer(t: Tokens) -> Element<'static, Message> {
 /// Sobre (Ajuda → Sobre o TsuruPDF): nome, versão e missão — mesmo padrão
 /// do aviso de assinado (fundo fecha, cartão engole o clique).
 fn about_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3460,7 +3431,7 @@ fn about_card(t: Tokens) -> Element<'static, Message> {
     container(body)
         .width(Length::Fixed(320.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3578,8 +3549,8 @@ const SETTINGS_SCROLL_THUMB: f32 = 6.0;
 
 /// Id da coluna rolável: o trilho pede a rolagem até a seção e a mensagem de
 /// volta precisa de um id estável.
-pub(crate) fn settings_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("settings-column")
+pub(crate) fn settings_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("settings-column")
 }
 
 /// Nome da seção no trilho e no cabeçalho do grupo.
@@ -3721,7 +3692,7 @@ fn settings_layer<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(kiri::settings_view_style(t));
-    column![Space::with_height(Length::Fixed(top)), surface]
+    column![Space::new().height(Length::Fixed(top)), surface]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -3729,7 +3700,7 @@ fn settings_layer<'a>(
 
 /// Fio de 1 px entre duas faixas da vista.
 fn settings_hairline(t: Tokens) -> Element<'static, Message> {
-    container(Space::with_width(Length::Fill))
+    container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -3781,7 +3752,7 @@ fn settings_header<'a>(settings: &'a SettingsPanel, t: Tokens) -> Element<'a, Me
             true,
             t.ink
         ),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         field,
         button(kiri::ori_icon(
             "x",
@@ -3942,7 +3913,7 @@ fn settings_group(
 /// Fio entre duas linhas do grupo: 1 px de `hairline_soft`, recuado para
 /// começar onde o rótulo começa.
 fn settings_rule(t: Tokens) -> Element<'static, Message> {
-    let line = container(Space::with_width(Length::Fill))
+    let line = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -4109,19 +4080,22 @@ fn settings_segments(
 /// Interruptor da linha: pista de 32×18, sem evento próprio — quem responde ao
 /// clique é a linha inteira.
 fn settings_switch(t: Tokens, on: bool) -> Element<'static, Message> {
-    let knob = container(Space::new(Length::Fixed(14.0), Length::Fixed(14.0))).style(move |_| {
-        container::Style {
-            background: Some(Background::Color(t.bg)),
-            border: Border {
-                radius: 99.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        }
+    let knob = container(
+        Space::new()
+            .width(Length::Fixed(14.0))
+            .height(Length::Fixed(14.0)),
+    )
+    .style(move |_| container::Style {
+        background: Some(Background::Color(t.bg)),
+        border: Border {
+            radius: 99.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
     });
     container(
         row![
-            Space::with_width(Length::Fixed(if on { 12.0 } else { 2.0 })),
+            Space::new().width(Length::Fixed(if on { 12.0 } else { 2.0 })),
             knob
         ]
         .align_y(Alignment::Center),
@@ -4166,7 +4140,7 @@ fn settings_empty(t: Tokens) -> Element<'static, Message> {
 /// ausência dele.
 fn settings_footer(t: Tokens) -> Element<'static, Message> {
     let bar = row![
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         settings_pill(
             text(t.lang.pick("Concluído", "Done")).size(13),
             kiri::control_height(kiri::ControlHeight::Alert),
@@ -4357,13 +4331,52 @@ fn settings_groups(
         rows: recovery,
     });
 
-    let mut updates = vec![SettingsRowSpec::new(
-        t.lang.pick("Versão", "Version"),
-        Some(SettingsControl::Value(
-            env!("CARGO_PKG_VERSION").to_string(),
-        )),
-    )];
+    let mut updates = vec![
+        SettingsRowSpec::new(
+            t.lang.pick("Versão", "Version"),
+            Some(SettingsControl::Value(
+                env!("CARGO_PKG_VERSION").to_string(),
+            )),
+        ),
+        SettingsRowSpec::new(
+            t.lang.pick("Canal", "Channel"),
+            Some(SettingsControl::Segments(vec![
+                (
+                    t.lang.pick("Estável", "Stable").to_string(),
+                    settings.channel == Channel::Stable,
+                    Message::SetChannel(Channel::Stable),
+                ),
+                (
+                    "Nightly".to_string(),
+                    settings.channel == Channel::Nightly,
+                    Message::SetChannel(Channel::Nightly),
+                ),
+            ])),
+        )
+        .hint(channel_hint(t, settings.update.install_in_flight())),
+    ];
+    if let Some(ask) = &settings.downgrade_ask {
+        updates.push(SettingsRowSpec::new(
+            step_back_ask_text(t.lang, settings.channel, ask),
+            Some(SettingsControl::Buttons(vec![
+                (
+                    t.lang.pick("Cancelar", "Cancel").to_string(),
+                    Message::CancelDowngrade,
+                    false,
+                ),
+                (
+                    format!("{} {}", t.lang.pick("Instalar", "Install"), ask.tag),
+                    Message::ConfirmDowngrade,
+                    true,
+                ),
+            ])),
+        ));
+    }
     match &settings.update {
+        // A pergunta de passo atrás já descreve o destino: repetir a linha da
+        // oferta prometeria a mesma descida duas vezes, e "Você está
+        // atualizado" ao lado dela diria o contrário do que a pergunta pede.
+        UpdateState::Available(_) | UpdateState::Current if settings.downgrade_ask.is_some() => {}
         UpdateState::Checking => updates.push(SettingsRowSpec::new(
             t.lang
                 .pick("Verificando atualização…", "Checking for updates…"),
@@ -4375,25 +4388,27 @@ fn settings_groups(
         )),
         UpdateState::Available(tag) => {
             updates.push(SettingsRowSpec::new(
-                format!(
-                    "{}: {tag}",
-                    t.lang
-                        .pick("Nova versão disponível", "New version available")
-                ),
+                format!("{}: {tag}", offer_prefix(t, tag)),
                 None,
             ));
-            let (label, message) = if cfg!(any(target_os = "macos", target_os = "windows")) {
-                (
-                    t.lang.pick("Atualizar agora", "Update now"),
-                    Message::InstallUpdate(tag.clone()),
-                )
-            } else {
-                (
-                    t.lang
-                        .pick("Baixar na página da release", "Download from release page"),
-                    Message::OpenReleasePage(tag.clone()),
-                )
-            };
+            // O botão descreve a mesma direção da linha: um passo atrás instala
+            // a versão de destino, não "atualiza".
+            let (label, message): (String, Message) =
+                if cfg!(any(target_os = "macos", target_os = "windows")) {
+                    let label = if offer_is_step_back(tag) {
+                        format!("{} {tag}", t.lang.pick("Instalar", "Install"))
+                    } else {
+                        t.lang.pick("Atualizar agora", "Update now").to_string()
+                    };
+                    (label, Message::InstallUpdate(tag.clone()))
+                } else {
+                    (
+                        t.lang
+                            .pick("Baixar na página da release", "Download from release page")
+                            .to_string(),
+                        Message::OpenReleasePage(tag.clone()),
+                    )
+                };
             updates.push(SettingsRowSpec::new(label, None).press(message));
         }
         UpdateState::Installing(tag) => updates.push(SettingsRowSpec::new(
@@ -4434,7 +4449,22 @@ fn settings_groups(
                 .press(Message::OpenReleasePage(tag.clone())),
             );
         }
-        UpdateState::Idle | UpdateState::Failed => {}
+        // Sem rede, ou canal nightly antes do primeiro build: o painel diz que
+        // a checagem falhou e oferece repetir, em vez de ficar mudo.
+        UpdateState::Failed => {
+            updates.push(SettingsRowSpec::new(
+                t.lang.pick(
+                    "Não foi possível verificar a atualização.",
+                    "Could not check for updates.",
+                ),
+                None,
+            ));
+            updates.push(
+                SettingsRowSpec::new(t.lang.pick("Tentar de novo", "Try again"), None)
+                    .press(Message::CheckUpdate),
+            );
+        }
+        UpdateState::Idle => {}
     }
     groups.push(SettingsGroupSpec {
         section: SettingsSection::Updates,
@@ -4446,7 +4476,7 @@ fn settings_groups(
 
 /// Fechar aba, Home ou a janela com marcações não salvas.
 fn close_prompt_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -4471,19 +4501,19 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
             ))
             .size(13),
             row![
-                Space::with_width(Length::Fill),
-                button(text(t.lang.pick("Cancelar", "Cancel")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::CloseCancel),
-                button(text(t.lang.pick("Descartar", "Discard")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::CloseDiscard),
-                button(text(t.lang.pick("Salvar cópia", "Save copy")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::CloseSave),
+                Space::new().width(Length::Fill),
+                crate::ui::action::ghost(t, text(t.lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::CloseCancel)
+                    .view(),
+                crate::ui::action::ghost(t, text(t.lang.pick("Descartar", "Discard")).size(13))
+                    .on_press(Message::CloseDiscard)
+                    .view(),
+                crate::ui::action::primary(
+                    t,
+                    text(t.lang.pick("Salvar cópia", "Save copy")).size(13)
+                )
+                .on_press(Message::CloseSave)
+                .view(),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -4492,13 +4522,13 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
     )
     .width(Length::Fixed(440.0))
     .padding(16)
-    .style(kiri::sheet_style(t))
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
     .into()
 }
 
 /// Só o estado da paleta — o overlay não pede Tabs/Ready.
 fn palette_layer(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -4572,7 +4602,7 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
                     row![
                         kiri::ori_icon(item.icon(), 16.0, t.accent),
                         titlecol,
-                        Space::with_width(Length::Fill),
+                        Space::new().width(Length::Fill),
                         text((i + 1).to_string()).size(11).color(t.muted),
                     ]
                     .spacing(8)
@@ -4602,7 +4632,7 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     container(card.push(query).push(list).spacing(8))
         .width(Length::Fixed(560.0))
         .padding(12)
-        .style(kiri::popover_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Popover))
         .into()
 }
 
@@ -4618,15 +4648,16 @@ fn save_warning_card(t: Tokens) -> Element<'static, Message> {
             ))
             .size(13),
             row![
-                Space::with_width(Length::Fill),
-                button(text(t.lang.pick("Voltar", "Back")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::SaveCopyCancelled),
-                button(text(t.lang.pick("Salvar mesmo assim", "Save anyway")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::SaveCopyConfirmed),
+                Space::new().width(Length::Fill),
+                crate::ui::action::ghost(t, text(t.lang.pick("Voltar", "Back")).size(13))
+                    .on_press(Message::SaveCopyCancelled)
+                    .view(),
+                crate::ui::action::primary(
+                    t,
+                    text(t.lang.pick("Salvar mesmo assim", "Save anyway")).size(13)
+                )
+                .on_press(Message::SaveCopyConfirmed)
+                .view(),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -4635,7 +4666,7 @@ fn save_warning_card(t: Tokens) -> Element<'static, Message> {
     )
     .width(Length::Fixed(440.0))
     .padding(16)
-    .style(kiri::sheet_style(t))
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
     .into()
 }
 
@@ -4647,7 +4678,7 @@ fn progress(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     let done = (ready.visible.index() + 1).min(n);
     // Escala fixa em 1000 partes — sem overflow de `FillPortion` em docs grandes.
     let filled = ((done * 1000) / n).clamp(1, 1000) as u16;
-    let mut bar = row![container(Space::with_width(Length::Fill))
+    let mut bar = row![container(Space::new().width(Length::Fill))
         .width(Length::FillPortion(filled))
         .height(Length::Fixed(kiri::PROGRESS_HEIGHT))
         .style(move |_| container::Style {
@@ -4656,10 +4687,11 @@ fn progress(ready: &Ready, t: Tokens) -> Element<'static, Message> {
         }),]
     .spacing(0);
     if filled < 1000 {
-        bar = bar.push(Space::new(
-            Length::FillPortion(1000 - filled),
-            Length::Shrink,
-        ));
+        bar = bar.push(
+            Space::new()
+                .width(Length::FillPortion(1000 - filled))
+                .height(Length::Shrink),
+        );
     }
     let base = container(bar)
         .width(Length::Fill)
@@ -4795,12 +4827,14 @@ fn ink_backdrop(t: Tokens) -> Element<'static, Message> {
     .height(Length::Fill)
     .content_fit(iced::ContentFit::Cover);
 
-    let veil = container(Space::new(Length::Fill, Length::Fill)).style(move |_| container::Style {
-        background: Some(Background::Color(Color {
-            a: 0.88,
-            ..t.sumi_2
-        })),
-        ..container::Style::default()
+    let veil = container(Space::new().width(Length::Fill).height(Length::Fill)).style(move |_| {
+        container::Style {
+            background: Some(Background::Color(Color {
+                a: 0.88,
+                ..t.sumi_2
+            })),
+            ..container::Style::default()
+        }
     });
 
     stack![art, veil].into()
@@ -4832,7 +4866,7 @@ fn home_footer(t: Tokens) -> Element<'static, Message> {
         .into()
     };
 
-    let rule = container(Space::new(Length::Fill, Length::Fixed(1.0)))
+    let rule = container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -4847,7 +4881,7 @@ fn home_footer(t: Tokens) -> Element<'static, Message> {
                 cap(caps[0], t.lang.pick("Abrir", "Open")),
                 cap(caps[1], t.lang.pick("Buscar", "Find")),
                 cap(caps[2], t.lang.pick("Ajustes", "Settings")),
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 // D4: "? Atalhos" prometia um painel e não reagia. O clique
                 // abre a paleta de comandos, que já lista cada ação com o
                 // seu atalho (`shortcut_hint` no subtítulo) — a lista real,
@@ -5021,11 +5055,11 @@ fn open_bar(tabs_open: bool, t: Tokens) -> Element<'static, Message> {
                     .color(t.muted),
                 ]
                 .spacing(4),
-                Space::with_width(Length::Fill),
-                button(text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
-                    .padding(Padding::from([6, 14]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::PickFile),
+                Space::new().width(Length::Fill),
+                crate::ui::action::primary(t, text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
+                    .size(crate::ui::Size::Regular)
+                    .on_press(Message::PickFile)
+                    .view(),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
@@ -5065,7 +5099,7 @@ fn home_section(
         );
     }
     head.push(
-        container(Space::with_height(Length::Fixed(1.0)))
+        container(Space::new().height(Length::Fixed(1.0)))
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(t.line)),
@@ -5090,10 +5124,11 @@ fn file_card<'a>(path: &std::path::Path, thumb: Option<&Thumb>, t: Tokens) -> El
             .height(Length::Fixed(HOME_PREVIEW_H))
             .content_fit(iced::ContentFit::Cover)
             .into(),
-        _ => container(Space::new(
-            Length::Fixed(HOME_PREVIEW_W),
-            Length::Fixed(HOME_PREVIEW_H),
-        ))
+        _ => container(
+            Space::new()
+                .width(Length::Fixed(HOME_PREVIEW_W))
+                .height(Length::Fixed(HOME_PREVIEW_H)),
+        )
         .style(kiri::home_page_style(t))
         .into(),
     };
@@ -5260,17 +5295,17 @@ fn disk_stale_row(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     .align_y(Alignment::Center);
     if ready.marks_dirty() || ready.note_draft.is_some() {
         row = row.push(
-            button(text(t.lang.pick("Salvar cópia", "Save copy")).size(13))
-                .padding(Padding::from([4, 10]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::SaveCopyRequested),
+            crate::ui::action::ghost(t, text(t.lang.pick("Salvar cópia", "Save copy")).size(13))
+                .size(crate::ui::Size::Mini)
+                .on_press(Message::SaveCopyRequested)
+                .view(),
         );
     }
     row.push(
-        button(text(t.lang.pick("Recarregar", "Reload")).size(13))
-            .padding(Padding::from([4, 10]))
-            .style(kiri::hud_primary_style(t))
-            .on_press(Message::ReloadDisk),
+        crate::ui::action::primary(t, text(t.lang.pick("Recarregar", "Reload")).size(13))
+            .size(crate::ui::Size::Mini)
+            .on_press(Message::ReloadDisk)
+            .view(),
     )
     .into()
 }
@@ -5318,10 +5353,9 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
         );
         // Padding de 1px: o hover dos botões não cobre a moldura.
         strip = strip.push(
-            container(row![name, close].align_y(Alignment::Center))
-                .padding(1)
-                .height(Length::Fixed(kiri::TAB_PILL_HEIGHT))
-                .style(kiri::tab_pill_style(t, active)),
+            crate::ui::tab::tab(t, row![name, close].align_y(Alignment::Center))
+                .active(active)
+                .view(),
         );
     }
     // Faixa de abas (issue #40): o grupo centra na janela como a pílula da
@@ -5329,9 +5363,9 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
     // duas sobras vão a zero e a faixa volta a começar na borda.
     container(
         row![
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             strip,
-            Space::with_width(Length::Fill)
+            Space::new().width(Length::Fill)
         ]
         .align_y(Alignment::Center),
     )
@@ -5378,7 +5412,7 @@ fn pages_panel(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     };
     let body: Element<'_, Message> = stack![
         col.width(Length::Fill).height(Length::Fill),
-        column![Space::with_height(Length::Fill), rail_fade(t),],
+        column![Space::new().height(Length::Fill), rail_fade(t),],
     ]
     .into();
     container(body)
@@ -5416,14 +5450,18 @@ fn panel_tabs(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     };
     // Separador de 1×14 entre segmentos (spec §5).
     let sep = || -> Element<'static, Message> {
-        container(Space::new(Length::Fixed(1.0), Length::Fixed(14.0)))
-            .width(Length::Fixed(1.0))
-            .height(Length::Fixed(14.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(t.line)),
-                ..container::Style::default()
-            })
-            .into()
+        container(
+            Space::new()
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(14.0)),
+        )
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(14.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(t.line)),
+            ..container::Style::default()
+        })
+        .into()
     };
     let mut tabs = row![seg(
         t.lang.pick("Páginas", "Pages"),
@@ -5466,7 +5504,7 @@ fn outline_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 .on_press(Message::OutlineFold(path.clone()))
                 .into()
         } else {
-            Space::with_width(Length::Fixed(24.0)).into()
+            Space::new().width(Length::Fixed(24.0)).into()
         };
         let label = format!("{} · {}", outline_title(title), page.index() + 1);
         let body = kiri::text_style(kiri::TextKind::Body, false);
@@ -5483,7 +5521,7 @@ fn outline_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         .on_press(Message::OutlineJump(page));
         col = col.push(
             row![
-                Space::with_width(Length::Fixed(depth as f32 * 12.0)),
+                Space::new().width(Length::Fixed(depth as f32 * 12.0)),
                 fold,
                 entry,
             ]
@@ -5685,7 +5723,7 @@ fn rail_fade(t: Tokens) -> Element<'static, Message> {
     let mut col = column![].spacing(0);
     for (h, a) in STEPS {
         col = col.push(
-            container(Space::new(Length::Fill, Length::Fixed(h)))
+            container(Space::new().width(Length::Fill).height(Length::Fixed(h)))
                 .width(Length::Fill)
                 .height(Length::Fixed(h))
                 .style(move |_| container::Style {
@@ -5704,7 +5742,7 @@ fn thumbs_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let end = window.last().map(|page| page.index() + 1).unwrap_or(0);
     let mut col = column![].spacing(8);
     if start > 0 {
-        col = col.push(Space::with_height(Length::Fixed(start as f32 * THUMB_ROW)));
+        col = col.push(Space::new().height(Length::Fixed(start as f32 * THUMB_ROW)));
     }
     for i in start..end {
         let page = PageNo::from_index(i);
@@ -5716,10 +5754,11 @@ fn thumbs_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 .height(Length::Fixed(RAIL_THUMB_H))
                 .content_fit(iced::ContentFit::Contain)
                 .into(),
-            None => container(Space::new(
-                Length::Fixed(RAIL_THUMB_W),
-                Length::Fixed(RAIL_THUMB_H),
-            ))
+            None => container(
+                Space::new()
+                    .width(Length::Fixed(RAIL_THUMB_W))
+                    .height(Length::Fixed(RAIL_THUMB_H)),
+            )
             .style(kiri::panel_thumb_frame_style(t))
             .into(),
         };
@@ -5750,9 +5789,7 @@ fn thumbs_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     }
     let remaining = ready.page_count().saturating_sub(end);
     if remaining > 0 {
-        col = col.push(Space::with_height(Length::Fixed(
-            remaining as f32 * THUMB_ROW,
-        )));
+        col = col.push(Space::new().height(Length::Fixed(remaining as f32 * THUMB_ROW)));
     }
     scrollable(col)
         .id(pages_scroll_id())
@@ -5779,8 +5816,7 @@ fn single_pane(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             ready,
             ready.visible,
             sw,
-            page_bitmap(surface, sw, sh, rotated),
-            t,
+            page_bitmap(ready, ready.visible, surface, sw, sh, rotated),
         ),
         // Sem bitmap: caixa do tamanho da folha (mesma geometria do
         // placeholder do contínuo) — sem salto de layout quando chega.
@@ -5852,14 +5888,14 @@ fn continuous_pane(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     if start > 0 {
         // O offset já é o topo da célula: o respiro dela não é spacing.
         let h = ready.page_offset(PageNo::from_index(start)).max(0.0);
-        col = col.push(Space::with_height(Length::Fixed(h)));
+        col = col.push(Space::new().height(Length::Fixed(h)));
     }
     for i in start..end {
         col = col.push(doc_cell(ready, PageNo::from_index(i), t));
     }
     if end < total {
         let h = (ready.doc_total_height() - ready.page_offset(PageNo::from_index(end))).max(0.0);
-        col = col.push(Space::with_height(Length::Fixed(h)));
+        col = col.push(Space::new().height(Length::Fixed(h)));
     }
     scrollable(col)
         .id(doc_scroll_id())
@@ -5884,7 +5920,12 @@ fn doc_cell(ready: &Ready, page: PageNo, t: Tokens) -> Element<'_, Message> {
     let rotated = ready.rotated_media(page);
     let sh = sw * rotated.height.max(1.0) / rotated.width.max(1.0);
     let inner: Element<'_, Message> = match ready.page_surface(page) {
-        Some(surface) => with_marks(ready, page, sw, page_bitmap(surface, sw, sh, rotated), t),
+        Some(surface) => with_marks(
+            ready,
+            page,
+            sw,
+            page_bitmap(ready, page, surface, sw, sh, rotated),
+        ),
         None => {
             let h = sh.max(1.0);
             container(
@@ -5925,22 +5966,19 @@ fn doc_cell(ready: &Ready, page: PageNo, t: Tokens) -> Element<'_, Message> {
 
 /// Retângulo desenhável (px CSS, espaço exibido); `kind: None` = seleção ativa.
 /// `marker: true` = quadrado compacto de nota (não segue o traço do kind).
-/// `search: true` = hit da busca (amarelo; `current` = âmbar do hit atual).
 struct DrawMark {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     kind: Option<AnnotKind>,
-    /// Cor nomeada da marcação (#132); `None` = seleção ou busca (sem cor própria).
+    /// Cor nomeada da marcação (#132); `None` = seleção (sem cor própria).
     color: Option<crate::session::AnnotColor>,
     marker: bool,
     /// Candidato do arrasto de nota: contorno claro pontilhado (o original
     /// segue sólido até o soltar).
     ghost: bool,
     selected: bool,
-    search: bool,
-    current: bool,
 }
 
 /// Camada transparente sobre a folha (issue #30): desenha marcações/seleção
@@ -5951,8 +5989,6 @@ struct MarkLayer {
     rotation: u8,
     size: Size,
     marks: Vec<DrawMark>,
-    mark: Color,
-    mark_current: Color,
 }
 
 #[derive(Default)]
@@ -5966,10 +6002,10 @@ impl Program<Message> for MarkLayer {
     fn update(
         &self,
         state: &mut Self::State,
-        event: CanvasEvent,
+        event: &CanvasEvent,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> (CanvasStatus, Option<Message>) {
+    ) -> Option<CanvasAction<Message>> {
         let page_pt = |p: Point| {
             page_pt_at(
                 [p.x, p.y],
@@ -5984,23 +6020,24 @@ impl Program<Message> for MarkLayer {
                 match cursor.position_in(bounds) {
                     Some(at) => {
                         state.pressing = true;
-                        (
-                            CanvasStatus::Captured,
-                            Some(Message::PointerDown {
+                        // Captura para o arrasto não borbulhar.
+                        Some(
+                            CanvasAction::publish(Message::PointerDown {
                                 page: self.page,
                                 page_pt: page_pt(at),
                                 // Canto da folha na janela: a sessão não vê o
                                 // layout, e o post-it nasce ancorado nele.
                                 sheet: [bounds.x, bounds.y],
-                            }),
+                            })
+                            .and_capture(),
                         )
                     }
-                    None => (CanvasStatus::Ignored, None),
+                    None => None,
                 }
             }
             CanvasEvent::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if !state.pressing {
-                    return (CanvasStatus::Ignored, None);
+                    return None;
                 }
                 // Fora da folha, fixa na borda (o arrasto continua valendo).
                 let at = cursor.position_in(bounds).unwrap_or_else(|| {
@@ -6010,33 +6047,27 @@ impl Program<Message> for MarkLayer {
                         (p.y - bounds.y).clamp(0.0, bounds.height),
                     )
                 });
-                (
-                    CanvasStatus::Ignored,
-                    Some(Message::PointerMove {
-                        page: self.page,
-                        page_pt: page_pt(at),
-                    }),
-                )
+                Some(CanvasAction::publish(Message::PointerMove {
+                    page: self.page,
+                    page_pt: page_pt(at),
+                }))
             }
             CanvasEvent::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if !state.pressing {
-                    return (CanvasStatus::Ignored, None);
+                    return None;
                 }
                 state.pressing = false;
                 match cursor.position_in(bounds) {
-                    Some(at) => (
-                        CanvasStatus::Ignored,
-                        Some(Message::PointerUp {
-                            page: self.page,
-                            page_pt: page_pt(at),
-                        }),
-                    ),
+                    Some(at) => Some(CanvasAction::publish(Message::PointerUp {
+                        page: self.page,
+                        page_pt: page_pt(at),
+                    })),
                     // Solta fora da folha: cancela (sem Up, a âncora do press
                     // e o arrasto de nota ficariam presos).
-                    None => (CanvasStatus::Ignored, Some(Message::DragCancelled)),
+                    None => Some(CanvasAction::publish(Message::DragCancelled)),
                 }
             }
-            _ => (CanvasStatus::Ignored, None),
+            _ => None,
         }
     }
 
@@ -6094,20 +6125,8 @@ impl Program<Message> for MarkLayer {
                 }
                 continue;
             }
-            // Busca: amarelo claro nos hits, âmbar no atual (#43).
-            if m.search {
-                frame.fill(
-                    &rect,
-                    if m.current {
-                        self.mark_current
-                    } else {
-                        self.mark
-                    },
-                );
-                continue;
-            }
             // Cor da marcação: usa a cor nomeada (#132) quando disponível;
-            // seleção e busca mantêm as cores históricas (sem AnnotColor).
+            // a seleção mantém a cor histórica (sem AnnotColor).
             let annot_color = m.color;
             match m.kind {
                 None => frame.fill(&rect, Color::from_rgba(0.25, 0.45, 1.0, 0.30)),
@@ -6190,21 +6209,21 @@ pub fn focus_postit() -> Task<Message> {
     struct FocusEditor;
 
     impl Operation<Message> for FocusEditor {
-        fn focusable(&mut self, state: &mut dyn Focusable, id: Option<&WidgetId>) {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
+        }
+
+        fn focusable(
+            &mut self,
+            id: Option<&WidgetId>,
+            _bounds: Rectangle,
+            state: &mut dyn Focusable,
+        ) {
             if id.is_none() {
                 state.focus();
             } else {
                 state.unfocus();
             }
-        }
-
-        fn container(
-            &mut self,
-            _id: Option<&WidgetId>,
-            _bounds: Rectangle,
-            operate_on_children: &mut dyn FnMut(&mut dyn Operation<Message>),
-        ) {
-            operate_on_children(self);
         }
     }
 
@@ -6219,21 +6238,52 @@ pub fn clear_focus() -> Task<Message> {
     struct ClearFocus;
 
     impl Operation<Message> for ClearFocus {
-        fn focusable(&mut self, state: &mut dyn Focusable, _id: Option<&WidgetId>) {
-            state.unfocus();
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
         }
 
-        fn container(
+        fn focusable(
             &mut self,
             _id: Option<&WidgetId>,
             _bounds: Rectangle,
-            operate_on_children: &mut dyn FnMut(&mut dyn Operation<Message>),
+            state: &mut dyn Focusable,
         ) {
-            operate_on_children(self);
+            state.unfocus();
         }
     }
 
     operate(ClearFocus)
+}
+
+/// Espaço entre a escala da superfície e a escala física da folha ainda lido
+/// como "1:1". `Scale` guarda o fator quantizado em 1/1000, então o pior desvio
+/// é 0,0005 e este limiar é o dobro dele.
+const SCALE_EPSILON: f32 = 0.001;
+
+/// Amostragem da folha desenhada: compara a escala física da folha (zoom CSS ×
+/// DPR, `Ready::page_scale`) com a escala em que o bitmap em cache foi
+/// rasterizado. Todo o cálculo do `device` mora aqui para o teste poder
+/// observá-lo — se o DPR sair dele, o Retina cai em `Linear` e volta o borrão
+/// (CLA-102).
+fn page_filter_for(
+    ready: &Ready,
+    page: PageNo,
+    surface_scale: Scale,
+) -> iced::widget::image::FilterMethod {
+    page_filter(ready.page_scale(page).factor(), surface_scale.factor())
+}
+
+/// Amostragem da folha: vizinho mais próximo quando o bitmap tem exatamente os
+/// pixels físicos da folha — o texel vai à tela sem reamostrar. O linear do
+/// iced amostra com deslocamento de subpixel e engorda a borda do glifo
+/// (CLA-102); ele fica para bitmap de outra escala, enquanto o render novo não
+/// chega, onde o vizinho mais próximo ampliaria degraus de 1 px.
+fn page_filter(device: f32, surface: f32) -> iced::widget::image::FilterMethod {
+    if (surface - device).abs() < SCALE_EPSILON {
+        iced::widget::image::FilterMethod::Nearest
+    } else {
+        iced::widget::image::FilterMethod::Linear
+    }
 }
 
 /// Folha com overlay: imagem em tamanho fixo + canvas transparente da mesma
@@ -6241,12 +6291,15 @@ pub fn clear_focus() -> Task<Message> {
 /// Folha desenhada: bitmap da página inteira preenche a caixa; recorte ocupa
 /// só o pedaço que lhe toca, deslocado pela origem e cortado na borda da folha.
 fn page_bitmap<'a>(
+    ready: &Ready,
+    page: PageNo,
     surface: &CachedSurface,
     sw: f32,
     sh: f32,
     rotated: MediaBox,
 ) -> Element<'a, Message> {
-    let image = image(surface.image.clone());
+    let image =
+        image(surface.image.clone()).filter_method(page_filter_for(ready, page, surface.scale));
     let Some(region) = surface.region else {
         return image
             .width(Length::Fixed(sw))
@@ -6282,34 +6335,12 @@ fn with_marks<'a>(
     page: PageNo,
     cw: f32,
     sheet: Element<'a, Message>,
-    t: Tokens,
 ) -> Element<'a, Message> {
     let media = ready.media(page);
     let rotated = ready.rotated_media(page);
     let ch = cw * rotated.height.max(1.0) / rotated.width.max(1.0);
     let size = Size::new(cw, ch);
     let mut marks = Vec::new();
-    // Busca (#43): hits amarelos + atual âmbar, sob seleção e marcas.
-    let current = ready.search.current();
-    for (i, hit) in ready.search.hits().iter().enumerate() {
-        if hit.page != page {
-            continue;
-        }
-        let [x, y, w, h] = display_rect(hit.quad, media, ready.view_rotation, cw, ch);
-        marks.push(DrawMark {
-            x,
-            y,
-            w,
-            h,
-            kind: None,
-            color: None,
-            marker: false,
-            ghost: false,
-            selected: false,
-            search: true,
-            current: Some(i) == current,
-        });
-    }
     if let Some((sel_page, quads)) = ready.selection_quads() {
         if sel_page == page {
             for quad in &quads {
@@ -6324,8 +6355,6 @@ fn with_marks<'a>(
                     marker: false,
                     ghost: false,
                     selected: false,
-                    search: false,
-                    current: false,
                 });
             }
         }
@@ -6344,8 +6373,6 @@ fn with_marks<'a>(
                 marker: false,
                 ghost: false,
                 selected,
-                search: false,
-                current: false,
             });
             // Nota: marcador compacto — na origem do primeiro quad ou onde o
             // arrasto o deixou (`Annotation::marker`); o trecho não se move.
@@ -6362,8 +6389,6 @@ fn with_marks<'a>(
                     marker: true,
                     ghost: false,
                     selected,
-                    search: false,
-                    current: false,
                 });
             }
         }
@@ -6384,8 +6409,6 @@ fn with_marks<'a>(
                 marker: true,
                 ghost: true,
                 selected: false,
-                search: false,
-                current: false,
             });
         }
     }
@@ -6395,8 +6418,6 @@ fn with_marks<'a>(
         rotation: ready.view_rotation,
         size,
         marks,
-        mark: t.mark,
-        mark_current: t.mark_current,
     };
     stack![
         sheet,
@@ -6488,7 +6509,7 @@ fn section_title(label: &'static str, t: Tokens) -> Element<'static, Message> {
 
 /// Dot 8px de status (cartões de assinatura).
 fn status_dot(color: Color) -> Element<'static, Message> {
-    container(Space::with_width(Length::Fixed(8.0)))
+    container(Space::new().width(Length::Fixed(8.0)))
         .width(Length::Fixed(8.0))
         .height(Length::Fixed(8.0))
         .style(move |_| container::Style {
@@ -6858,14 +6879,14 @@ fn loading_bar(phase: u16, track: f32, t: Tokens) -> Element<'static, Message> {
 /// A mesma barra com o segmento já posicionado — o rodapé de impressão passa
 /// o X do passo com `ease-in-out` (`sweep_x_eased`), a abertura usa o linear.
 fn loading_bar_x(x: f32, track: f32, t: Tokens) -> Element<'static, Message> {
-    let segment = container(Space::with_width(Length::Fill))
+    let segment = container(Space::new().width(Length::Fill))
         .width(Length::Fixed(LOADING_SEG_W))
         .height(Length::Fixed(2.0))
         .style(move |_| container::Style {
             background: Some(Background::Color(t.accent)),
             ..container::Style::default()
         });
-    container(row![Space::with_width(Length::Fixed(x)), segment])
+    container(row![Space::new().width(Length::Fixed(x)), segment])
         .width(Length::Fixed(track))
         .height(Length::Fixed(2.0))
         .style(move |_| container::Style {
@@ -6975,18 +6996,22 @@ fn opening(source: &OpenSource, phase: u16, t: Tokens) -> Element<'_, Message> {
 
 /// Barra do esqueleto: bloco arredondado onde o texto da página vai entrar.
 fn skeleton_line(width: f32, color: Color) -> Element<'static, Message> {
-    container(Space::new(Length::Fixed(width), Length::Fixed(9.0)))
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(9.0))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color)),
-            border: Border {
-                radius: 4.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        Space::new()
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(9.0)),
+    )
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(9.0))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// Falha ao abrir (issue #41): o erro toma o lugar da barra — nunca spinner
@@ -7024,85 +7049,29 @@ fn failed<'a>(source: &'a OpenSource, message: &'a str, t: Tokens) -> Element<'a
     .into()
 }
 
-/// Largura do dígito mais largo da Inter na escala do corpo (13 px):
-/// 1323/2048 em ≈ 8,4 px. A Inter é proporcional, então a reserva usa o
-/// maior dígito para o par não pular quando o número muda.
-const PAGER_DIGIT_W: f32 = 8.4;
-
-/// Teto de caracteres do rótulo no campo do pager: `xii`, `A-12` e `capa`
-/// cabem; um prefixo de 200 chars não muda a faixa.
-const PAGER_LABEL_CHARS: usize = 4;
-
-/// Folga do campo além do dígito mais largo, em px. Sem ela, em documento
-/// de um dígito o caret termina colado na borda direita do campo.
-const PAGER_CARET_CLEARANCE: f32 = 1.0;
-
-/// Geometria horizontal do pager: o campo, os respiros do par `X /N` e o
-/// respiro até o segmento `‹ ›`.
-///
-/// O campo é dimensionado pelos dígitos do documento — o máximo que a página
-/// atual pode ocupar — sem mínimo de dois dígitos: reservar um dígito a mais
-/// faz o número flutuar na caixa. O `/N` não tem caixa própria; é texto puro
-/// colado no campo, então o par lê como uma unidade tipográfica. O respiro
-/// interno é o padding do trilho do segmento (2 px), constante em qualquer
-/// documento; a separação até as setas é quatro vezes isso, até a borda do
-/// trilho. A pílula abraça o segmento que envolve: respiro lateral de meio
-/// ícone mais o trilho, sem número solto.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PagerGeometry {
-    field_w: f32,
-    field_h_pad: f32,
-    inner_gap: f32,
-    outer_gap: f32,
-    pill_h_pad: f32,
-}
-
-/// Largura do campo do pager. Sem rótulos no PDF é a dos dígitos do total;
-/// com rótulos o campo também recebe texto digitado, então cabe o maior
-/// rótulo — até `PAGER_LABEL_CHARS`, para um prefixo absurdo não empurrar a
-/// faixa.
-fn pager_field_width(pages: u32, label_chars: usize, metrics: kiri::Metrics) -> f32 {
-    let geo = pager_geometry_for(pages, metrics);
-    let chars = label_chars.min(PAGER_LABEL_CHARS);
-    if chars == 0 {
-        return geo.field_w;
-    }
-    let digits = pages.to_string().len();
-    let chars = chars.max(digits) as f32;
-    PAGER_DIGIT_W * chars + PAGER_CARET_CLEARANCE + 2.0 * geo.field_h_pad
-}
-
-fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
-    let spec = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
-    let digits = pages.to_string().len() as f32;
-    PagerGeometry {
-        field_w: PAGER_DIGIT_W * digits + PAGER_CARET_CLEARANCE + 2.0 * spec.track_padding,
-        field_h_pad: spec.track_padding,
-        inner_gap: spec.track_padding,
-        outer_gap: 4.0 * spec.track_padding,
-        pill_h_pad: spec.icon / 2.0 + spec.track_padding,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
-        outline_title, pager_field_width, pager_geometry_for, pager_pill_height, pager_text_box,
-        pager_v_pad, print_layout, settings_anchor, settings_column_width, settings_group_height,
-        settings_groups, swatch_spec, sweep_x, sweep_x_eased, tool_group_width, SettingsControl,
-        SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH,
-        INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
-        MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H,
-        PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H,
-        PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE,
-        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
-        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
+        offer_is_step_back, outline_title, page_filter, page_filter_for, print_layout,
+        settings_anchor, settings_column_width, settings_group_height, settings_groups,
+        swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge, update_badge_parts,
+        update_badge_width, SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP,
+        ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W,
+        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD,
+        PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP,
+        PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
+        SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP,
+        SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
+        SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
     use crate::page::Viewport;
-    use crate::session::{SettingsPanel, SettingsSection, ViewMode};
+    use crate::prefs::Channel;
+    use crate::session::{
+        Message, SettingsPanel, SettingsSection, StepBackAsk, UpdateState, ViewMode,
+    };
 
     fn settings_tokens() -> Tokens {
         Tokens::for_theme(Theme::Dark, Lang::Pt)
@@ -7149,6 +7118,53 @@ mod tests {
         let home = chrome_rows(false, true);
         assert_eq!(home.above, crate::view::tab_strip_height());
         assert_eq!(home.below, 0.0, "o Início não ganha barra de estado");
+    }
+
+    #[test]
+    fn page_filter_snaps_only_when_the_bitmap_is_one_to_one() {
+        use iced::widget::image::FilterMethod;
+        // Retina a 100%: bitmap de 2× cai nos mesmos px físicos da folha.
+        assert_eq!(page_filter(2.0, 2.0), FilterMethod::Nearest);
+        // O arredondamento do alvo (1191 px para 1190,6) não muda a decisão.
+        assert_eq!(page_filter(2.0, 2.001), FilterMethod::Nearest);
+        // Bitmap da escala anterior (stale-while-revalidate): linear.
+        assert_eq!(page_filter(2.0, 1.0), FilterMethod::Linear);
+        assert_eq!(page_filter(0.5, 1.0), FilterMethod::Linear);
+    }
+
+    fn sample_ready() -> Option<crate::session::Ready> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/sumario-folio.pdf");
+        let bytes = std::fs::read(&path).ok()?;
+        crate::session::Document::from_bytes(
+            crate::session::OpenSource::Path(path),
+            std::sync::Arc::<[u8]>::from(bytes),
+        )
+        .ok()
+    }
+
+    #[test]
+    fn page_filter_snaps_at_the_scale_the_sheet_is_rendered() {
+        use iced::widget::image::FilterMethod;
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let page = ready.visible;
+        ready.render_scale = 1.0;
+        let one_x = ready.page_scale(page);
+        // Tela sem DPR: o bitmap sai na escala CSS e casa com o device.
+        assert_eq!(page_filter_for(&ready, page, one_x), FilterMethod::Nearest);
+        ready.render_scale = 2.0;
+        let two_x = ready.page_scale(page);
+        // Retina: o bitmap sai em 2× e só casa se o device carregar o DPR.
+        assert_eq!(page_filter_for(&ready, page, two_x), FilterMethod::Nearest);
+        // Bitmap 1× na tela 2× (stale-while-revalidate): linear, não degraus.
+        assert_eq!(page_filter_for(&ready, page, one_x), FilterMethod::Linear);
+        // O device sem o DPR é o que devolveria o borrão do CLA-102 no Retina.
+        assert_eq!(
+            page_filter(ready.sheet_css(page), two_x.factor()),
+            FilterMethod::Linear
+        );
     }
 
     /// O grupo de ferramenta (issue #274) mora no mesmo bloco que escoa:
@@ -7475,9 +7491,444 @@ mod tests {
         assert!(hits("nao existe").is_empty());
     }
 
+    #[test]
+    fn settings_updates_channel_selector_reports_channel_in_both_languages() {
+        for (lang, label, hint, wait_hint, stable_label) in [
+            (
+                Lang::Pt,
+                "Canal",
+                "Estável: releases; Nightly: builds. Trocar instala.",
+                "Aguarde a instalação terminar.",
+                "Estável",
+            ),
+            (
+                Lang::En,
+                "Channel",
+                "Stable: releases; Nightly: main. Switching installs.",
+                "Wait for the install to finish.",
+                "Stable",
+            ),
+        ] {
+            for channel in [Channel::Stable, Channel::Nightly] {
+                let t = Tokens::for_theme(Theme::Dark, lang);
+                let settings = SettingsPanel {
+                    channel,
+                    ..SettingsPanel::default()
+                };
+                let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+                let updates = groups
+                    .iter()
+                    .find(|group| group.section == SettingsSection::Updates)
+                    .expect("grupo Atualização");
+                let row = updates
+                    .rows
+                    .iter()
+                    .find(|row| row.label == label)
+                    .expect("linha Canal");
+                assert_eq!(row.hint, Some(hint));
+                assert_eq!(row.height(), SETTINGS_ROW_HINT_H);
+                let Some(SettingsControl::Segments(options)) = &row.control else {
+                    panic!("Canal deve ser segmentado");
+                };
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[0].0, stable_label);
+                assert_eq!(options[1].0, "Nightly");
+                assert_eq!(options[0].1, channel == Channel::Stable);
+                assert_eq!(options[1].1, channel == Channel::Nightly);
+                assert!(matches!(options[0].2, Message::SetChannel(Channel::Stable)));
+                assert!(matches!(
+                    options[1].2,
+                    Message::SetChannel(Channel::Nightly)
+                ));
+            }
+
+            // Instalação em curso ou reinício pendente: o segmentado é desenhado
+            // igual e o clique é ignorado, então a dica é quem avisa.
+            for update in [
+                UpdateState::Installing("v1.2.3".into()),
+                UpdateState::Installed("v1.2.3".into()),
+            ] {
+                let t = Tokens::for_theme(Theme::Dark, lang);
+                let settings = SettingsPanel {
+                    update,
+                    ..SettingsPanel::default()
+                };
+                let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+                let row = groups
+                    .iter()
+                    .flat_map(|group| &group.rows)
+                    .find(|row| row.label == label)
+                    .expect("linha Canal");
+                assert_eq!(row.hint, Some(wait_hint));
+            }
+        }
+    }
+
+    /// O orçamento da barra e o desenho da pílula saem do mesmo lugar: o que
+    /// `topbar` reserva é a largura que `ui::badge::width` mede, não uma conta
+    /// paralela que envelhece sozinha.
+    #[test]
+    fn the_bar_reserves_the_width_the_badge_draws() {
+        let t = settings_tokens();
+        let tag = "v0.9.2-nightly.20261217.43";
+        let available = UpdateState::Available(tag.into());
+        let reserved = update_badge_width(t, &available);
+        assert!(reserved > 0.0);
+        assert!(
+            (reserved - crate::ui::badge::width("Nova versão", Some(tag))).abs() < 0.01,
+            "{reserved}"
+        );
+        let installed = UpdateState::Installed("v1.2.3".into());
+        assert!(
+            (update_badge_width(t, &installed)
+                - crate::ui::badge::width("Reiniciar para atualizar", None))
+            .abs()
+                < 0.01
+        );
+        assert_eq!(update_badge_width(t, &UpdateState::Current), 0.0);
+    }
+
+    #[test]
+    fn update_badge_follows_the_channel_check_result() {
+        let t = settings_tokens();
+        assert!(update_badge(
+            t,
+            &UpdateState::Available("v0.9.2-nightly.20261214.1".into())
+        )
+        .is_some());
+        assert!(update_badge(t, &UpdateState::Current).is_none());
+        assert!(update_badge(t, &UpdateState::Checking).is_none());
+    }
+
+    /// Trocar de canal para uma estável mais antiga anuncia o destino, não uma
+    /// versão nova: o mesmo rótulo vale na barra e na linha de Atualização.
+    #[test]
+    fn update_offer_says_where_a_step_back_goes() {
+        let t = settings_tokens();
+        let back_state = UpdateState::Available("v0.1.0".into());
+        let (rail_pt, rail_tag, _) = update_badge_parts(t, &back_state).unwrap();
+        assert_eq!((rail_pt, rail_tag), ("Voltar para", Some("v0.1.0")));
+        let ahead_state = UpdateState::Available("v99.0.0".into());
+        let (ahead, ahead_tag, _) = update_badge_parts(t, &ahead_state).unwrap();
+        assert_eq!((ahead, ahead_tag), ("Nova versão", Some("v99.0.0")));
+        let en = Tokens::for_theme(Theme::Dark, Lang::En);
+        let (back, back_tag, _) = update_badge_parts(en, &back_state).unwrap();
+        assert_eq!((back, back_tag), ("Switch to", Some("v0.1.0")));
+        let settings = SettingsPanel {
+            update: UpdateState::Available("v0.1.0".into()),
+            ..SettingsPanel::default()
+        };
+        let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+        let row = groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Voltar para: v0.1.0")
+            .expect("linha de Atualização com o destino");
+        assert!(row.press.is_none(), "instalar é o botão abaixo");
+        // O botão abaixo diz a mesma coisa que a linha: instala o destino em
+        // vez de prometer uma atualização para a frente.
+        let button = groups
+            .iter()
+            .filter(|group| group.section == SettingsSection::Updates)
+            .flat_map(|group| &group.rows)
+            .find_map(|row| {
+                row.press
+                    .as_ref()
+                    .map(|press| (row.label.clone(), press.clone()))
+            })
+            .expect("botão da oferta");
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert_eq!(button.0, "Instalar v0.1.0");
+            assert!(matches!(button.1, Message::InstallUpdate(ref tag) if tag == "v0.1.0"));
+        } else {
+            assert_eq!(button.0, "Baixar na página da release");
+        }
+        let forward = SettingsPanel {
+            update: UpdateState::Available("v99.0.0".into()),
+            ..SettingsPanel::default()
+        };
+        let groups = settings_groups(&forward, Some(ViewMode::Continuous), t);
+        let button = groups
+            .iter()
+            .filter(|group| group.section == SettingsSection::Updates)
+            .flat_map(|group| &group.rows)
+            .find_map(|row| {
+                row.press
+                    .as_ref()
+                    .map(|press| (row.label.clone(), press.clone()))
+            })
+            .expect("botão da oferta");
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert_eq!(
+                button.0, "Atualizar agora",
+                "para a frente continua atualização"
+            );
+        }
+    }
+
+    /// Checagem que falhou não deixa o painel mudo: a linha diz isso e a
+    /// seguinte repete a checagem sem fechar e reabrir Configurações.
+    #[test]
+    fn failed_check_says_so_and_offers_a_retry() {
+        for (lang, status, retry) in [
+            (
+                Lang::Pt,
+                "Não foi possível verificar a atualização.",
+                "Tentar de novo",
+            ),
+            (Lang::En, "Could not check for updates.", "Try again"),
+        ] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let settings = SettingsPanel {
+                update: UpdateState::Failed,
+                ..SettingsPanel::default()
+            };
+            let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+            let updates = groups
+                .iter()
+                .find(|group| group.section == SettingsSection::Updates)
+                .expect("grupo Atualização");
+            let labels: Vec<&str> = updates.rows.iter().map(|row| row.label.as_str()).collect();
+            assert!(labels.contains(&status), "{lang:?}: {labels:?}");
+            let retry_row = updates
+                .rows
+                .iter()
+                .find(|row| row.label == retry)
+                .expect("linha de nova tentativa");
+            assert!(
+                matches!(retry_row.press, Some(Message::CheckUpdate)),
+                "{lang:?}: a linha repete a checagem"
+            );
+        }
+    }
+
+    /// A dica do Canal cabe numa linha na coluna da janela mínima: a linha
+    /// tem altura fixa (49), então quebrar em duas estouraria o poço.
+    #[test]
+    fn channel_hint_fits_the_minimum_window_column() {
+        let column = settings_column_width(Some(Viewport {
+            width: MIN_WINDOW_WIDTH,
+            height: 768.0,
+        }));
+        let body_size = crate::kiri::text_style(crate::kiri::TextKind::Body, false).size;
+        let callout_size = crate::kiri::text_style(crate::kiri::TextKind::Callout, false).size;
+        for lang in [Lang::Pt, Lang::En] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let stable = lang.pick("Estável", "Stable");
+            let control_w = crate::fit::width_px(stable, body_size)
+                + crate::fit::width_px("Nightly", body_size)
+                + 2.0 * 10.0 * 2.0
+                + 2.0 * SETTINGS_SEG_TRACK_PAD;
+            let text_w = column - 2.0 * SETTINGS_ROW_PAD - control_w - SETTINGS_ROW_CONTROL_GAP;
+            // As duas dicas: a normal e a de espera, que aparece durante a
+            // instalação ou com o reinício pendente.
+            for update in [
+                UpdateState::Current,
+                UpdateState::Installing("v1.2.3".into()),
+            ] {
+                let settings = SettingsPanel {
+                    update,
+                    ..SettingsPanel::default()
+                };
+                let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+                let row = groups
+                    .iter()
+                    .flat_map(|group| &group.rows)
+                    .find(|row| row.label == lang.pick("Canal", "Channel"))
+                    .expect("linha Canal");
+                let hint = row.hint.expect("dica");
+                let hint_w = crate::fit::width_px(hint, callout_size);
+                assert!(
+                    hint_w <= text_w,
+                    "{lang:?}: dica \"{hint}\" {hint_w:.1}px > texto {text_w:.1}px (coluna {column}px)"
+                );
+            }
+        }
+    }
+
     /// A altura declarada de cada linha é a que a coluna desenha: com dica 49,
     /// com interruptor 38, com segmentado 44, sem controle 32 e com par de
     /// botões 84.
+    /// A pergunta de passo atrás tem a forma do "Esquecer diários": texto que
+    /// diz o destino e a versão que será substituída, Cancelar / Instalar
+    /// <tag>, e nenhuma linha de oferta duplicada por cima.
+    #[test]
+    fn step_back_ask_renders_cancel_and_install_and_hides_the_offer() {
+        let installed = env!("CARGO_PKG_VERSION");
+        for (lang, cancel, install, switch_copy, offer_copy) in [
+            (
+                Lang::Pt,
+                "Cancelar",
+                "Instalar v0.1.0",
+                "Trocar para Estável e instalar v0.1.0?",
+                "Voltar para",
+            ),
+            (
+                Lang::En,
+                "Cancel",
+                "Install v0.1.0",
+                "Switch to Stable and install v0.1.0?",
+                "Switch to v0.1.0",
+            ),
+        ] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let settings = SettingsPanel {
+                channel: Channel::Stable,
+                update: UpdateState::Idle,
+                downgrade_ask: Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: Some(Channel::Nightly),
+                }),
+                ..SettingsPanel::default()
+            };
+            let rows = settings_groups(&settings, Some(ViewMode::Continuous), t)
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .collect::<Vec<_>>();
+            let row = rows
+                .iter()
+                .find(|row| matches!(row.control, Some(SettingsControl::Buttons(_))))
+                .expect("linha de confirmação");
+            assert!(
+                row.label.starts_with(switch_copy),
+                "a pergunta diz a troca e o destino: {:?}",
+                row.label
+            );
+            assert!(
+                row.label.contains(installed),
+                "a versão instalada que será substituída aparece: {:?}",
+                row.label
+            );
+            let Some(SettingsControl::Buttons(buttons)) = &row.control else {
+                unreachable!()
+            };
+            assert_eq!(buttons[0].0, cancel);
+            assert!(matches!(buttons[0].1, Message::CancelDowngrade));
+            assert!(!buttons[0].2, "cancelar não é o primário");
+            assert_eq!(buttons[1].0, install);
+            assert!(matches!(buttons[1].1, Message::ConfirmDowngrade));
+            assert!(buttons[1].2, "instalar é o primário");
+            assert!(
+                !rows.iter().any(|row| row.label.starts_with(offer_copy)),
+                "a oferta não se repete acima da pergunta: {:?}",
+                rows.iter()
+                    .map(|row| row.label.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Pergunta vinda da oferta: o canal não muda, e o texto não promete
+        // uma troca que não acontece.
+        let t = settings_tokens();
+        let settings = SettingsPanel {
+            update: UpdateState::Available("v0.1.0".into()),
+            downgrade_ask: Some(StepBackAsk {
+                tag: "v0.1.0".into(),
+                revert_to: None,
+            }),
+            ..SettingsPanel::default()
+        };
+        let rows = settings_groups(&settings, Some(ViewMode::Continuous), t)
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .collect::<Vec<_>>();
+        let ask = rows
+            .iter()
+            .find(|row| matches!(row.control, Some(SettingsControl::Buttons(_))))
+            .expect("linha de confirmação");
+        assert!(ask.label.starts_with("Instalar v0.1.0?"), "{:?}", ask.label);
+        assert!(
+            !ask.label.contains("Trocar para"),
+            "sem troca de canal não há troca no texto: {:?}",
+            ask.label
+        );
+        assert!(
+            rows.iter().all(|row| !row.label.starts_with("Voltar para")),
+            "a oferta some enquanto a pergunta está aberta"
+        );
+
+        // Com a pergunta aberta, "Você está atualizado" não aparece ao lado
+        // dela: a linha afirmaria que não há nada a fazer.
+        let current = SettingsPanel {
+            update: UpdateState::Current,
+            downgrade_ask: Some(StepBackAsk {
+                tag: "v0.1.0".into(),
+                revert_to: None,
+            }),
+            ..SettingsPanel::default()
+        };
+        let rows = settings_groups(&current, Some(ViewMode::Continuous), t)
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .collect::<Vec<_>>();
+        assert!(
+            rows.iter()
+                .all(|row| !row.label.starts_with("Você está atualizado")),
+            "sem status contraditório ao lado da pergunta: {:?}",
+            rows.iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // O canal do texto vem do painel, não do estado da pergunta: trocar
+        // para Nightly não fala em Estável em nenhum dos idiomas.
+        for (lang, copy) in [
+            (
+                Lang::Pt,
+                "Trocar para Nightly e instalar v0.9.1-nightly.20261213.2?",
+            ),
+            (
+                Lang::En,
+                "Switch to Nightly and install v0.9.1-nightly.20261213.2?",
+            ),
+        ] {
+            let t = Tokens::for_theme(Theme::Dark, lang);
+            let settings = SettingsPanel {
+                channel: Channel::Nightly,
+                update: UpdateState::Idle,
+                downgrade_ask: Some(StepBackAsk {
+                    tag: "v0.9.1-nightly.20261213.2".into(),
+                    revert_to: Some(Channel::Stable),
+                }),
+                ..SettingsPanel::default()
+            };
+            let ask = settings_groups(&settings, Some(ViewMode::Continuous), t)
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .find(|row| matches!(row.control, Some(SettingsControl::Buttons(_))))
+                .expect("linha de confirmação");
+            assert!(ask.label.starts_with(copy), "{:?}", ask.label);
+        }
+    }
+
+    /// Num canal nightly a checagem oferece a próxima nightly — o rótulo é o de
+    /// versão nova, nunca o "Voltar para" de um passo atrás.
+    #[test]
+    fn a_nightly_channel_offers_the_next_nightly_not_a_step_back() {
+        let t = settings_tokens();
+        let tag = "v0.9.9-nightly.20261214.1";
+        let offer = UpdateState::Available(tag.into());
+        let (label, shown, _) = update_badge_parts(t, &offer).unwrap();
+        assert_eq!(
+            (label, shown),
+            ("Nova versão", Some(tag)),
+            "a tag inteira vai junto"
+        );
+        assert!(!offer_is_step_back(tag));
+        let settings = SettingsPanel {
+            channel: Channel::Nightly,
+            update: UpdateState::Available(tag.into()),
+            ..SettingsPanel::default()
+        };
+        let rows = settings_groups(&settings, Some(ViewMode::Continuous), t);
+        assert!(
+            rows.iter()
+                .flat_map(|group| &group.rows)
+                .all(|row| !row.label.starts_with("Voltar para")),
+            "canal nightly não anuncia volta para uma estável"
+        );
+    }
+
     #[test]
     fn settings_rows_keep_their_heights() {
         let t = settings_tokens();
@@ -7627,74 +8078,6 @@ mod tests {
         }
     }
 
-    /// O pager tem a altura da faixa de comandos, não uma constante de spec: a
-    /// pílula e o segmento ‹ › que ela abraça saem do mesmo controle da
-    /// plataforma. No Windows o `control` é 32 e o segmento mede 36; a pílula
-    /// de 28 (o 24 fixo do macOS + 4) deixava o conteúdo furar a superfície
-    /// em 8 px, medido em captura antes da correção.
-    /// A pílula do pager tem exatamente a altura do trilho do segmento `‹ ›`
-    /// que ela abraça, e a altura sai de `segmented::spec` — a mesma função que
-    /// o widget usa para se desenhar. O valor fixo de 28 (o do macOS) furava a
-    /// superfície em 8 px no Windows; aqui a comparação é nas três plataformas.
-    #[test]
-    fn the_pager_pill_is_as_tall_as_the_segment_it_wraps() {
-        use crate::ui::segmented::spec as segment_spec;
-        for platform in [
-            crate::kiri::Platform::MacOs,
-            crate::kiri::Platform::Windows,
-            crate::kiri::Platform::Linux,
-        ] {
-            let metrics = crate::kiri::Metrics::for_platform(platform);
-            let spec = segment_spec(
-                crate::ui::segmented::Variant::Pill,
-                crate::ui::Size::Regular,
-                metrics,
-            );
-            let segment = spec.item + 2.0 * spec.track_padding;
-            assert_eq!(
-                crate::view::pager_pill_height_for(metrics),
-                segment,
-                "{platform:?}: pílula {} tem de abraçar o segmento de {segment}",
-                crate::view::pager_pill_height_for(metrics)
-            );
-            // O segmento é o controle mais o padding do trilho, não um número
-            // escolhido aqui: se o spec mudar, a pílula acompanha.
-            assert_eq!(segment, metrics.control + 2.0 * spec.track_padding);
-        }
-    }
-
-    /// O campo e o `/N` usam a mesma caixa de texto e o mesmo respiro
-    /// vertical, então os dígitos caem no mesmo centro quando a entrelinha ou
-    /// a altura de controle mudam. A prova de pixel está na bancada; aqui fica
-    /// o contrato que a bancada mede.
-    #[test]
-    fn the_pager_field_and_total_share_one_text_box() {
-        let body = crate::kiri::text_style(crate::kiri::TextKind::Body, false);
-        let line = pager_pill_height();
-        let pad = pager_v_pad(&body);
-        // O respiro vem do estado real do pager: caixa do texto mais 2×pad
-        // preenche a linha, então o centro do texto é o centro da linha.
-        assert!(
-            (pager_text_box(&body) + 2.0 * pad - line).abs() < 0.01,
-            "caixa {} + 2×{pad} != linha {line}",
-            pager_text_box(&body)
-        );
-        // A conta não é a identidade: com entrelinha de 26 numa linha de 36 o
-        // respiro tem de ser 5, e com entrelinha maior que a linha zera.
-        let thick = crate::kiri::TextStyle {
-            size: body.size,
-            line_height: iced::Pixels(26.0),
-            weight: body.weight,
-        };
-        assert!((pager_v_pad(&thick) - (line - 26.0) / 2.0).abs() < 0.01);
-        let too_tall = crate::kiri::TextStyle {
-            size: body.size,
-            line_height: iced::Pixels(line + 6.0),
-            weight: body.weight,
-        };
-        assert_eq!(pager_v_pad(&too_tall), 0.0);
-    }
-
     /// O swatch herdado se distingue do escolhido **pelo desenho**, e o teste
     /// O swatch herdado se distingue do escolhido **pelo desenho**, e o teste
     /// pergunta ao próprio canvas o que ele vai pintar (`strokes()`), não a um
@@ -7742,81 +8125,6 @@ mod tests {
         assert!(annot_swatch_target() >= 24.0);
         assert_eq!(annot_swatch_target(), ANNOT_CHIP + 2.0 * ANNOT_CHIP_PAD);
         assert!(inherit.chip + 2.0 * ANNOT_CHIP_PAD <= annot_swatch_target());
-    }
-
-    /// Com rótulos (`/PageLabels`) o campo do pager também recebe texto, então
-    /// cabe o maior rótulo — até o teto de 4 caracteres. Sem rótulos a
-    /// geometria é exatamente a de antes (F-NAV-02).
-    #[test]
-    fn the_pager_field_widens_only_for_labeled_documents() {
-        let metrics = crate::kiri::Metrics::for_platform(crate::kiri::Platform::MacOs);
-        let plain = pager_geometry_for(16, metrics).field_w;
-        assert_eq!(pager_field_width(16, 0, metrics), plain);
-        // Um caractere a mais que os dígitos do total vale um dígito.
-        assert!((pager_field_width(16, 3, metrics) - (plain + 8.4)).abs() < 0.01);
-        // Teto: prefixo longo não empurra a faixa além do teto.
-        assert_eq!(
-            pager_field_width(16, 200, metrics),
-            pager_field_width(16, super::PAGER_LABEL_CHARS, metrics)
-        );
-        // Rótulo curto com total de três dígitos: o campo não encolhe.
-        assert_eq!(
-            pager_field_width(900, 1, metrics),
-            pager_geometry_for(900, metrics).field_w
-        );
-    }
-
-    /// O par `X /N` é uma unidade tipográfica: o campo reserva só os dígitos
-    /// do documento (sem mínimo de dois, que fazia o número flutuar), o
-    /// respiro interno é o padding do trilho do segmento, e a separação até
-    /// as setas é quatro vezes isso. A pílula abraça o segmento: respiro de
-    /// meio ícone mais o trilho. As três plataformas saem do mesmo `Spec`.
-    #[test]
-    fn the_pager_pair_reads_as_one_typographic_unit() {
-        use crate::ui::segmented::spec as segment_spec;
-        for platform in [
-            crate::kiri::Platform::MacOs,
-            crate::kiri::Platform::Windows,
-            crate::kiri::Platform::Linux,
-        ] {
-            let metrics = crate::kiri::Metrics::for_platform(platform);
-            let spec = segment_spec(
-                crate::ui::segmented::Variant::Pill,
-                crate::ui::Size::Regular,
-                metrics,
-            );
-            for pages in [1u32, 2, 9, 10, 99, 120, 900, 10_000] {
-                let geo = pager_geometry_for(pages, metrics);
-                let digits = pages.to_string().len() as f32;
-                // Sem mínimo de dois dígitos: reservar um a mais fazia o número
-                // flutuar; sem a folga de caret, ele encosta na borda ao digitar.
-                assert!(
-                    (geo.field_w - (8.4 * digits + 1.0 + 2.0 * spec.track_padding)).abs() < 0.01,
-                    "{platform:?} {pages}p: campo {}",
-                    geo.field_w
-                );
-                assert!(
-                    geo.field_w >= 8.4 * digits + 1.0,
-                    "{platform:?} {pages}p: caret sem folga em {}",
-                    geo.field_w
-                );
-                assert_eq!(geo.field_h_pad, spec.track_padding, "{platform:?} {pages}p");
-                // Respiro interno constante; separação até as setas, quatro vezes.
-                assert_eq!(geo.inner_gap, spec.track_padding, "{platform:?} {pages}p");
-                assert_eq!(
-                    geo.outer_gap,
-                    4.0 * spec.track_padding,
-                    "{platform:?} {pages}p"
-                );
-                assert!(geo.outer_gap > geo.inner_gap, "{platform:?} {pages}p");
-                // A pílula abraça o segmento, sem número solto de padding.
-                assert!(
-                    (geo.pill_h_pad - (spec.icon / 2.0 + spec.track_padding)).abs() < 0.01,
-                    "{platform:?} {pages}p: pílula {}",
-                    geo.pill_h_pad
-                );
-            }
-        }
     }
 
     #[test]
@@ -8112,9 +8420,10 @@ mod tests {
     }
 
     /// Inventário das dicas: cada uma pendura o alvo no `ui::tooltip`, e nenhum
-    /// sítio volta a montar a pílula à mão. São 31 — 23 aqui (o imprimir da
-    /// faixa de comandos entrou na contagem) e 8 nos itens de segmentado
-    /// (pager 2, zoom 4, tema 3), onde quem pendura é o componente dono.
+    /// sítio volta a montar a pílula à mão. São 31 — 18 penduradas neste
+    /// arquivo, 8 nos itens de segmentado e 5 que desceram para os componentes
+    /// (3 no `ui::pager` — o campo e as duas setas —, 1 no `ui::field` e 1 no
+    /// `ui::segmented`), onde quem pendura é o componente dono.
     #[test]
     fn every_dica_hangs_from_the_ui_tooltip_family() {
         const VIEW: &str = include_str!("view.rs");
@@ -8134,16 +8443,38 @@ mod tests {
         );
         // 23 antes da ferramenta (issue #274): os verbos H/U/S/N foram
         // quatro dicas em alvo para um `verb` com uma só — três sítios a
-        // menos, 20. Itens sobem de 8 para 10: os dois do grupo de ferramenta.
+        // menos, 20. A dica do glifo de busca desceu para o
+        // `ui::field::search_field` (`.tip`), 19; a do campo do pager desceu
+        // para o `ui::pager` (`.field_tip`), 18.
         assert_eq!(
             VIEW.matches(below).count(),
-            20,
+            18,
             "dicas penduradas em alvo, uma por sítio do `view.rs`"
         );
         assert_eq!(
             VIEW.matches(item).count(),
-            10,
-            "dicas de item de segmentado: pager 2, zoom 4, o `seg` da barra da seleção, o seletor de tema (três) e o grupo de ferramenta (dois)"
+            8,
+            "dicas de item de segmentado: zoom 4, o `seg` da barra da seleção, o seletor de tema (três) — as duas setas do pager desceram para o `ui::pager`"
+        );
+    }
+
+    /// O campo da barra é o único do kit com o glifo em `accent` (spec §5);
+    /// painel e paleta ficam em `muted`, e quem escolhe é o sítio. Este
+    /// guarda é **tripwire, não prova de comportamento**: pega quem troca ou
+    /// apaga o `Tone::Accent` na chamada; um tom que chegue por variável cai
+    /// como falso-negativo, e um refactor que mova a chamada derruba como
+    /// falso-positivo. O comportamento do tom mora em
+    /// `ui::field::the_accent_tone_is_the_chrome_glyph`.
+    #[test]
+    fn the_bar_search_field_keeps_its_accent_glyph() {
+        const VIEW: &str = include_str!("view.rs");
+        let at = VIEW
+            .find("crate::ui::field::search_field(")
+            .expect("o campo da barra chama o componente");
+        let site = &VIEW[at..(at + 1200).min(VIEW.len())];
+        assert!(
+            site.contains(concat!("Tone::", "Accent")),
+            "o campo da barra desenha o glifo em acento"
         );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tsuro"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 license = "MIT"
 description = "TsuruPDF, leitor de PDF nativo (iced)"
@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 tsuro-sign = { path = "../tsuro-sign" }
-iced = { version = "0.13", features = ["image", "svg", "tokio", "canvas", "advanced"] }
+iced = { version = "0.14", features = ["image", "svg", "tokio", "canvas", "advanced"] }
 pdfium-render = "0.9"
 rfd = "0.15"
 thiserror = "2"

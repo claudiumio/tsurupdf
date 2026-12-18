@@ -34,28 +34,41 @@ fn main() -> iced::Result {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run(session: Session) -> iced::Result {
+fn platform_specific() -> iced::window::settings::PlatformSpecific {
     // app_id Wayland casa com o basename do .desktop (tsurupdf.desktop):
     // sem ele o compositor não agrupa a janela com o ícone do launcher.
     // No X11 o winit usa o mesmo nome como WM_CLASS (instância/classe);
     // StartupWMClass no .desktop continua sendo a âncora X11.
     #[cfg(target_os = "linux")]
-    let platform_specific = iced::window::settings::PlatformSpecific {
+    let settings = iced::window::settings::PlatformSpecific {
         application_id: "tsurupdf".to_string(),
-        override_redirect: false,
+        ..Default::default()
     };
     #[cfg(not(target_os = "linux"))]
-    let platform_specific = Default::default();
-    iced::application("TsuruPDF", Session::update, Session::view)
-        .subscription(Session::subscription)
-        .default_font(tsuro::font::INTER)
-        .window(iced::window::Settings {
-            min_size: Some(iced::Size::new(tsuro::view::MIN_WINDOW_WIDTH, 0.0)),
-            platform_specific,
-            ..iced::window::Settings::default()
-        })
-        .exit_on_close_request(false)
-        .run_with(move || boot(session))
+    let settings = Default::default();
+    settings
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run(session: Session) -> iced::Result {
+    // O iced 0.14 pede um `boot` que implementa `Fn` (pode ser chamado mais de
+    // uma vez), e a sessão só existe uma: ela espera aqui até o primeiro boot.
+    let pending = std::sync::Mutex::new(Some(session));
+    iced::application(
+        move || boot(pending.lock().expect("boot").take().expect("boot once")),
+        Session::update,
+        Session::view,
+    )
+    .title("TsuruPDF")
+    .subscription(Session::subscription)
+    .default_font(tsuro::font::INTER)
+    .window(iced::window::Settings {
+        min_size: Some(iced::Size::new(tsuro::view::MIN_WINDOW_WIDTH, 0.0)),
+        platform_specific: platform_specific(),
+        ..iced::window::Settings::default()
+    })
+    .exit_on_close_request(false)
+    .run()
 }
 
 #[cfg(target_os = "macos")]
@@ -68,28 +81,38 @@ fn run(session: Session) -> iced::Result {
     let (bridge, events) = Bridge::install(main_thread);
     let (session, task) = boot(session);
     let menu = crate::macos_menu::install(main_thread, session.lang());
-    let result = iced::application("TsuruPDF", Desktop::update, Desktop::view)
-        .subscription(Desktop::subscription)
-        .default_font(tsuro::font::INTER)
-        .window(iced::window::Settings {
-            // Barra unificada (spec §5): o conteúdo sobe sob a barra de título,
-            // o título nativo some e os semáforos continuam os do sistema.
-            platform_specific: PlatformSpecific {
-                title_hidden: true,
-                titlebar_transparent: true,
-                fullsize_content_view: true,
-            },
-            // A barra única corta o ⋯ abaixo desta largura (view::MIN_WINDOW_WIDTH).
-            min_size: Some(iced::Size::new(tsuro::view::MIN_WINDOW_WIDTH, 0.0)),
-            ..iced::window::Settings::default()
-        })
-        .exit_on_close_request(false)
-        .run_with(move || {
+    // Mesmo motivo do outro `run`: o `boot` do 0.14 é `Fn`, e estes três só
+    // podem sair daqui uma vez.
+    let pending = std::sync::Mutex::new(Some((session, events, menu, task)));
+    let result = iced::application(
+        move || {
+            let (session, events, menu, task) =
+                pending.lock().expect("boot").take().expect("boot once");
             (
                 Desktop::new(session, events, menu),
                 task.map(native_open::Message::Session),
             )
-        });
+        },
+        Desktop::update,
+        Desktop::view,
+    )
+    .title("TsuruPDF")
+    .subscription(Desktop::subscription)
+    .default_font(tsuro::font::INTER)
+    .window(iced::window::Settings {
+        // Barra unificada (spec §5): o conteúdo sobe sob a barra de título,
+        // o título nativo some e os semáforos continuam os do sistema.
+        platform_specific: PlatformSpecific {
+            title_hidden: true,
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+        },
+        // A barra única corta o ⋯ abaixo desta largura (view::MIN_WINDOW_WIDTH).
+        min_size: Some(iced::Size::new(tsuro::view::MIN_WINDOW_WIDTH, 0.0)),
+        ..iced::window::Settings::default()
+    })
+    .exit_on_close_request(false)
+    .run();
     drop(bridge);
     result
 }

@@ -7,7 +7,7 @@ use iced::clipboard;
 use iced::event::{self, Event};
 use iced::keyboard::{self, key::Named, Key};
 use iced::mouse;
-use iced::widget::{image, scrollable, text_editor};
+use iced::widget::{image, operation, text_editor};
 use iced::window;
 use iced::Task;
 use tsuro_sign::{analyze_pdf, PdfAnalysis};
@@ -30,7 +30,10 @@ use crate::positions::{
     content_candidates, file_identity, find_position, migrate_position, read_positions,
     record_position, save_positions, DocPosition,
 };
-use crate::prefs::{read_lang, read_theme_pref, save_lang, save_theme_pref, ThemePref};
+use crate::prefs::{
+    read_channel, read_lang, read_theme_pref, save_channel, save_lang, save_theme_pref, Channel,
+    ThemePref,
+};
 use crate::print::{
     print_selection_pdf, print_source, write_and_open_print_pdf, PrintMarks, PrintOrientation,
     PrintRange, PrintSelection, MAX_COPIES,
@@ -38,7 +41,7 @@ use crate::print::{
 use crate::recovery::{self, Abandoned, Checkpoint, CheckpointJob, Journal};
 use crate::search::Search;
 use crate::spool::{list_printers, spool_pdf, PrinterInfo};
-use crate::update::{self, release_version, UpdateError};
+use crate::update::{self, UpdateError};
 use crate::view::annot_kind_label;
 
 /// Largura renderizada da miniatura: ~2x os 64 do rail, para a folha ficar
@@ -2526,6 +2529,16 @@ pub enum UpdateState {
     Failed,
 }
 
+impl UpdateState {
+    /// Instalação em curso ou já feita esperando reinício: nem troca de canal
+    /// nem resposta de checagem pode sobrescrever esse estado — uma resposta
+    /// atrasada reabriria o botão de instalar por cima de um `install_release`
+    /// ainda rodando e apagaria o pedido de reinício.
+    pub(crate) fn install_in_flight(&self) -> bool {
+        matches!(self, Self::Installing(_) | Self::Installed(_))
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum PermissionsState {
@@ -2579,10 +2592,40 @@ pub struct SettingsPanel {
     /// Theme preference (System/Dark/Light) chosen in Settings; the `theme`
     /// fields across the session states carry its resolution.
     pub(crate) theme_pref: ThemePref,
+    /// Stable/nightly channel chosen in Settings → Updates. Escolher o outro
+    /// canal inicia a troca: a versão do canal escolhido é instalada por cima
+    /// da atual.
+    pub(crate) channel: Channel,
+    /// Troca de canal à espera de uma checagem: o próximo resultado bem
+    /// sucedido no canal escolhido instala a versão dele, inclusive uma mais
+    /// antiga. Falha de rede mantém a troca pendente para o "Tentar de novo".
+    pub(crate) switch_pending: bool,
+    /// Passo atrás à espera de confirmação (mesmo padrão do `forget_ask`):
+    /// com a pergunta aberta nada é baixado, e a troca de canal que a pediu
+    /// volta ao canal anterior se a pessoa cancelar. Fechar Configurações
+    /// (Esc) mantém a pergunta: nada instala sem clique, o prefs fica com o
+    /// canal clicado, e reabrir mostra a mesma pergunta.
+    pub(crate) downgrade_ask: Option<StepBackAsk>,
+    /// Tag cuja descida já foi confirmada: o "Tentar de novo" de uma
+    /// instalação que falhou não pergunta outra vez. Zera em `SetChannel`,
+    /// porque escolher canal de novo é um pedido novo.
+    pub(crate) downgrade_ok: Option<String>,
     /// Configurações → Recuperação: "Esquecer diários" pede confirmação antes.
     pub(crate) forget_ask: bool,
     /// Resultado do último "Esquecer diários de recuperação".
     pub(crate) forget_status: Option<String>,
+}
+
+/// Pergunta antes de trocar a versão instalada por uma anterior: a oferta de
+/// "Voltar para" e a troca de canal que desce um degrau passam por aqui.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepBackAsk {
+    /// Versão para a qual a instalação desce.
+    pub tag: String,
+    /// Canal que estava escolhido antes do clique no seletor: cancelar
+    /// desfaz a troca. `None` quando a pergunta veio da oferta, que não muda
+    /// o canal.
+    pub revert_to: Option<Channel>,
 }
 
 impl SettingsPanel {
@@ -2592,8 +2635,17 @@ impl SettingsPanel {
         if self.update != UpdateState::Idle {
             return Task::none();
         }
+        self.start_update_check()
+    }
+
+    /// Dispara a checagem do canal atual, mesmo com estado já preenchido;
+    /// trocar o canal usa o mesmo caminho.
+    fn start_update_check(&mut self) -> Task<Message> {
         self.update = UpdateState::Checking;
-        Task::perform(fetch_latest_tag(), Message::UpdateChecked)
+        let channel = self.channel;
+        Task::perform(fetch_latest_tag(channel), move |result| {
+            Message::UpdateChecked(channel, result)
+        })
     }
 
     /// Abre ou fecha; ao abrir devolve as checagens a disparar (uma de
@@ -3635,10 +3687,19 @@ pub enum Message {
     /// Configurações → Permissões: abre os Ajustes do SO na tela certa
     /// (macOS; nas demais é no-op).
     OpenPrivacySettings,
-    /// Resposta da checagem de atualização (`Ok` = tag latest do GitHub).
-    UpdateChecked(Result<String, String>),
+    /// Configurações → Atualização: repete a checagem no canal atual (depois
+    /// de uma falha, sem fechar e reabrir o painel).
+    CheckUpdate,
+    /// Resposta da checagem de atualização do canal consultado (`Ok` = tag).
+    /// O canal viaja junto para descartar resposta que chegou depois de uma
+    /// troca de canal.
+    UpdateChecked(Channel, Result<String, String>),
     /// Configurações → Atualizar agora: baixa e instala a tag.
     InstallUpdate(String),
+    /// Configurações → pergunta de passo atrás: "Instalar <tag>" confirmado.
+    ConfirmDowngrade,
+    /// "Cancelar" na pergunta de passo atrás: nada muda.
+    CancelDowngrade,
     UpdateInstalled(String, Result<PathBuf, UpdateError>),
     /// Fecha a janela (com a pergunta de marcações não salvas) e reabre o
     /// app já atualizado.
@@ -3760,6 +3821,7 @@ pub enum Message {
     /// Theme preference (System follows the OS appearance, Dark/Light pin it);
     /// resolved to the rendered `kiri::Theme` by `resolve_theme`.
     SetTheme(ThemePref),
+    SetChannel(Channel),
     SetLang(Lang),
     /// Janela informou tamanho + identidade: ajusta viewport e reconsulta o DPR.
     WindowMetrics {
@@ -3867,6 +3929,7 @@ impl Session {
             render_scale: 1.0,
             settings: SettingsPanel {
                 theme_pref: pref,
+                channel: read_channel(),
                 ..SettingsPanel::default()
             },
             ..EmptyState::default()
@@ -3885,6 +3948,7 @@ impl Session {
             phase: 0,
             settings: SettingsPanel {
                 theme_pref: pref,
+                channel: read_channel(),
                 ..SettingsPanel::default()
             },
         }
@@ -4373,7 +4437,7 @@ impl Session {
             // evento corrente, que só existe dentro do próprio `update`.
             Message::DragWindow => Task::none(),
             Message::QuitApp => {
-                window::get_latest().and_then(|id| Task::done(Message::CloseWindow(id)))
+                window::latest().and_then(|id| Task::done(Message::CloseWindow(id)))
             }
             Message::SelectTab(index) => self.select_tab(index),
             Message::CycleTab(step) => self.cycle_tab(step),
@@ -4440,7 +4504,7 @@ impl Session {
                 // O modal de impressão captura a interação: o atalho não pode
                 // focar o campo de busca atrás dele (#CLA-70).
                 if matches!(self, Session::Ready(_)) && !self.modal_open() {
-                    iced::widget::text_input::focus(crate::view::search_input_id())
+                    iced::widget::operation::focus(crate::view::search_input_id())
                 } else {
                     Task::none()
                 }
@@ -5023,9 +5087,9 @@ impl Session {
                 };
                 let mut tasks = vec![self.schedule_work()];
                 if let Some(y) = restore {
-                    tasks.push(scrollable::scroll_to(
+                    tasks.push(operation::scroll_to(
                         crate::view::pages_scroll_id(),
-                        scrollable::AbsoluteOffset { x: 0.0, y },
+                        operation::AbsoluteOffset { x: 0.0, y },
                     ));
                 }
                 Task::batch(tasks)
@@ -5082,9 +5146,9 @@ impl Session {
                 // da frente antes de rolar, senão o destino não estaria na tela.
                 settings.query.clear();
                 let y = crate::view::settings_anchor(settings, mode, t, section);
-                scrollable::scroll_to(
+                operation::scroll_to(
                     crate::view::settings_scroll_id(),
-                    scrollable::AbsoluteOffset { x: 0.0, y },
+                    operation::AbsoluteOffset { x: 0.0, y },
                 )
             }
             Message::SettingsQuery(query) => {
@@ -5105,21 +5169,97 @@ impl Session {
                 open_privacy_settings();
                 Task::none()
             }
-            Message::UpdateChecked(result) => {
+            Message::UpdateChecked(channel, result) => {
                 let current = env!("CARGO_PKG_VERSION");
-                self.settings_mut().update = match result {
-                    Ok(tag) if release_version(&tag).is_none() => UpdateState::Failed,
-                    Ok(tag) if update_available(current, &tag) => UpdateState::Available(tag),
-                    Ok(_) => UpdateState::Current,
-                    Err(_) => UpdateState::Failed,
+                let settings = self.settings_mut();
+                if channel != settings.channel || settings.update.install_in_flight() {
+                    return Task::none();
+                }
+                let Ok(tag) = result else {
+                    // Rede fora ou canal vazio: o canal escolhido fica salvo e a
+                    // troca fica pendente, para o "Tentar de novo" retomá-la.
+                    settings.update = UpdateState::Failed;
+                    return Task::none();
+                };
+                if settings.switch_pending
+                    && can_install_in_app()
+                    && switch_installs(current, &tag, channel)
+                {
+                    settings.switch_pending = false;
+                    if step_back_needs_ask(settings, current, &tag) {
+                        // A troca desce um degrau: pergunta antes, com o canal
+                        // que a pediu guardado para desfazê-la no cancelar.
+                        let revert_to = match channel {
+                            Channel::Stable => Channel::Nightly,
+                            Channel::Nightly => Channel::Stable,
+                        };
+                        settings.downgrade_ask = Some(StepBackAsk {
+                            tag,
+                            revert_to: Some(revert_to),
+                        });
+                        settings.update = UpdateState::Idle;
+                        return Task::none();
+                    }
+                    settings.update = UpdateState::Installing(tag.clone());
+                    return Task::perform(install_update(tag.clone()), move |result| {
+                        Message::UpdateInstalled(tag.clone(), result)
+                    });
+                }
+                settings.switch_pending = false;
+                settings.update = if update_available(current, &tag, channel) {
+                    UpdateState::Available(tag)
+                } else if update::ReleaseVersion::parse(&tag).is_some() {
+                    UpdateState::Current
+                } else {
+                    UpdateState::Failed
                 };
                 Task::none()
             }
             Message::InstallUpdate(tag) => {
-                self.settings_mut().update = UpdateState::Installing(tag.clone());
+                let current = env!("CARGO_PKG_VERSION");
+                let settings = self.settings_mut();
+                if step_back_needs_ask(settings, current, &tag) {
+                    settings.downgrade_ask = Some(StepBackAsk {
+                        tag,
+                        revert_to: None,
+                    });
+                    return Task::none();
+                }
+                settings.update = UpdateState::Installing(tag.clone());
                 Task::perform(install_update(tag.clone()), move |result| {
                     Message::UpdateInstalled(tag.clone(), result)
                 })
+            }
+            Message::ConfirmDowngrade => {
+                let Some(ask) = self.settings_mut().downgrade_ask.take() else {
+                    return Task::none();
+                };
+                // O portão já passou: este é o único caminho para uma tag
+                // anterior à instalada.
+                let settings = self.settings_mut();
+                settings.downgrade_ok = Some(ask.tag.clone());
+                settings.switch_pending = false;
+                settings.update = UpdateState::Installing(ask.tag.clone());
+                let tag = ask.tag;
+                Task::perform(install_update(tag.clone()), move |result| {
+                    Message::UpdateInstalled(tag.clone(), result)
+                })
+            }
+            Message::CancelDowngrade => {
+                let Some(ask) = self.settings_mut().downgrade_ask.take() else {
+                    return Task::none();
+                };
+                let Some(previous) = ask.revert_to else {
+                    // A oferta continua na tela: só a pergunta sai.
+                    return Task::none();
+                };
+                // Cancelar devolve o canal que estava escolhido antes do clique
+                // e recheca nele; a oferta da troca não fica pendente.
+                let settings = self.settings_mut();
+                settings.switch_pending = false;
+                settings.channel = previous;
+                let _ = save_channel(previous);
+                self.settings_mut().start_update_check()
             }
             Message::UpdateInstalled(tag, result) => {
                 self.settings_mut().update = match result {
@@ -5132,7 +5272,7 @@ impl Session {
                 Task::none()
             }
             Message::RestartToUpdate => {
-                window::get_latest().and_then(|id| Task::done(Message::CloseWindow(id)))
+                window::latest().and_then(|id| Task::done(Message::CloseWindow(id)))
             }
             Message::OpenReleasePage(tag) => {
                 open_url(&update::release_page(&tag));
@@ -5863,6 +6003,25 @@ impl Session {
                 self.close_overflow();
                 let _ = save_theme_pref(pref);
                 Task::none()
+            }
+            Message::CheckUpdate => self.settings_mut().start_update_check(),
+            Message::SetChannel(channel) => {
+                let settings = self.settings_mut();
+                if settings.channel == channel || settings.update.install_in_flight() {
+                    return Task::none();
+                }
+                // O canal salvo é a intenção: a troca instala a versão do canal
+                // escolhido por cima da atual e, se falhar, o app segue como
+                // está até a pessoa tentar de novo.
+                settings.channel = channel;
+                settings.switch_pending = true;
+                // Escolher de novo é pedido novo: a pergunta antiga e a
+                // confirmação que ela deu não valem para esta troca.
+                settings.downgrade_ask = None;
+                settings.downgrade_ok = None;
+                let _ = save_channel(channel);
+                self.close_overflow();
+                self.settings_mut().start_update_check()
             }
             Message::SetLang(lang) => {
                 self.set_lang(lang);
@@ -6661,7 +6820,7 @@ impl Session {
     fn open_palette(&mut self) -> Task<Message> {
         if self.shown_palette().is_some() {
             // Já aberta: só refoca (Ctrl+K repetido não apaga a query).
-            return iced::widget::text_input::focus(crate::view::palette_input_id());
+            return iced::widget::operation::focus(crate::view::palette_input_id());
         }
         let Some(context) = self.palette_context_for("") else {
             return Task::none();
@@ -6672,7 +6831,7 @@ impl Session {
         if let Some(slot) = self.palette_slot() {
             *slot = Some(PaletteState::fresh(context));
         }
-        iced::widget::text_input::focus(crate::view::palette_input_id())
+        iced::widget::operation::focus(crate::view::palette_input_id())
     }
 
     fn palette_query(&mut self, query: String) -> Task<Message> {
@@ -6731,9 +6890,9 @@ impl Session {
             return Task::none();
         };
         let y = palette_scroll_offset(palette.items(), selected);
-        scrollable::scroll_to(
+        operation::scroll_to(
             crate::view::palette_scroll_id(),
-            scrollable::AbsoluteOffset { x: 0.0, y },
+            operation::AbsoluteOffset { x: 0.0, y },
         )
     }
 
@@ -6745,9 +6904,7 @@ impl Session {
         let _ = self.palette_close();
         match id {
             PaletteAction::OpenFile => self.update(Message::PickFile),
-            PaletteAction::GoToPage => {
-                iced::widget::text_input::focus(crate::view::page_input_id())
-            }
+            PaletteAction::GoToPage => iced::widget::operation::focus(crate::view::page_input_id()),
             PaletteAction::ZoomIn => self.update(Message::ZoomIn),
             PaletteAction::ZoomOut => self.update(Message::ZoomOut),
             PaletteAction::RotateView => self.update(Message::RotateView),
@@ -6767,7 +6924,7 @@ impl Session {
             return Task::none();
         };
         palette.set_scope(scope);
-        iced::widget::text_input::focus(crate::view::palette_input_id())
+        iced::widget::operation::focus(crate::view::palette_input_id())
     }
 
     fn palette_confirm(&mut self) -> Task<Message> {
@@ -6925,9 +7082,9 @@ impl Session {
             Some(PanelTab::Outline) if ready.outline.is_some() => match cmd {
                 PanelKey::Prev | PanelKey::Next => {
                     match ready.outline_step(matches!(cmd, PanelKey::Next)) {
-                        Some(row) => scrollable::scroll_to(
+                        Some(row) => operation::scroll_to(
                             crate::view::pages_scroll_id(),
-                            scrollable::AbsoluteOffset {
+                            operation::AbsoluteOffset {
                                 x: 0.0,
                                 y: outline_row_offset(row),
                             },
@@ -6943,9 +7100,9 @@ impl Session {
             Some(PanelTab::Annotations) => match cmd {
                 PanelKey::Prev | PanelKey::Next => {
                     match ready.annot_step(matches!(cmd, PanelKey::Next)) {
-                        Some(row) => scrollable::scroll_to(
+                        Some(row) => operation::scroll_to(
                             crate::view::annotations_scroll_id(),
-                            scrollable::AbsoluteOffset {
+                            operation::AbsoluteOffset {
                                 x: 0.0,
                                 y: row as f32 * ANNOT_ROW,
                             },
@@ -7102,9 +7259,9 @@ impl Session {
         };
         Task::batch([
             self.schedule_work(),
-            scrollable::scroll_to(
+            operation::scroll_to(
                 crate::view::doc_scroll_id(),
-                scrollable::AbsoluteOffset { x, y },
+                operation::AbsoluteOffset { x, y },
             ),
         ])
     }
@@ -7429,7 +7586,7 @@ fn the_app_sent_it(message: &Message) -> bool {
             | Message::PrintSubmitted { .. }
             | Message::PrintPdfOpened { .. }
             | Message::SaveCopyDone { .. }
-            | Message::UpdateChecked(_)
+            | Message::UpdateChecked(..)
             | Message::UpdateInstalled(..)
     )
 }
@@ -7646,9 +7803,9 @@ fn nav_follow(ready: &Ready) -> Task<Message> {
     if ready.view_mode != ViewMode::Continuous || ready.pages.total == 0 {
         return Task::none();
     }
-    scrollable::scroll_to(
+    operation::scroll_to(
         crate::view::doc_scroll_id(),
-        scrollable::AbsoluteOffset {
+        operation::AbsoluteOffset {
             x: 0.0,
             y: ready.page_offset(ready.visible),
         },
@@ -7660,11 +7817,11 @@ fn nav_follow(ready: &Ready) -> Task<Message> {
 /// offset guardado está nas coordenadas do modo da entrada — o mesmo que
 /// `restore_entry` restaura junto com a rolagem. Sem isto, uma origem em
 /// página única nunca chegava ao scrollable e `doc_scroll_y` divergia dele.
-fn history_scroll_target(ready: &Ready) -> Option<scrollable::AbsoluteOffset> {
+fn history_scroll_target(ready: &Ready) -> Option<operation::AbsoluteOffset> {
     if ready.pages.total == 0 {
         return None;
     }
-    Some(scrollable::AbsoluteOffset {
+    Some(operation::AbsoluteOffset {
         x: ready.doc_scroll_x,
         y: ready.doc_scroll_y,
     })
@@ -7677,7 +7834,7 @@ fn history_follow(ready: &Ready) -> Task<Message> {
     let Some(offset) = history_scroll_target(ready) else {
         return Task::none();
     };
-    scrollable::scroll_to(crate::view::doc_scroll_id(), offset)
+    operation::scroll_to(crate::view::doc_scroll_id(), offset)
 }
 
 pub(crate) fn keyboard_message(
@@ -7903,17 +8060,22 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-/// Tag da latest release no GitHub, via curl do sistema (sem dep nova).
-/// Falha offline/via proxy: o chamador trata como silencioso.
-async fn fetch_latest_tag() -> Result<String, String> {
-    let out = tokio::task::spawn_blocking(|| {
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/claudiumio/tsuro-pdf/releases/latest";
+const NIGHTLY_RELEASES_URL: &str =
+    "https://api.github.com/repos/claudiumio/tsuro-pdf/releases?per_page=100";
+
+/// Tag do canal escolhido no GitHub, via curl do sistema (sem dep nova).
+/// Estável lê `/releases/latest`; nightly lê a lista e escolhe a maior
+/// nightly publicada. Falha offline/via proxy: o chamador trata como silencioso.
+async fn fetch_latest_tag(channel: Channel) -> Result<String, String> {
+    let url = match channel {
+        Channel::Stable => LATEST_RELEASE_URL,
+        Channel::Nightly => NIGHTLY_RELEASES_URL,
+    };
+    let out = tokio::task::spawn_blocking(move || {
         std::process::Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "15",
-                "https://api.github.com/repos/claudiumio/tsuro-pdf/releases/latest",
-            ])
+            .args(["-fsSL", "--max-time", "15", url])
             .output()
             .map_err(|e| e.to_string())
     })
@@ -7923,7 +8085,12 @@ async fn fetch_latest_tag() -> Result<String, String> {
         return Err(format!("http {}", out.status));
     }
     let body = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
-    parse_latest_tag(&body).ok_or_else(|| "sem tag_name".to_string())
+    match channel {
+        Channel::Stable => parse_latest_tag(&body).ok_or_else(|| "sem tag_name".to_string()),
+        Channel::Nightly => {
+            latest_nightly_tag(&body).ok_or_else(|| "sem nightly publicada".to_string())
+        }
+    }
 }
 
 /// Extrai `"tag_name": "vX.Y.Z"` do JSON sem serde (só este campo interessa).
@@ -7934,11 +8101,195 @@ fn parse_latest_tag(body: &str) -> Option<String> {
     Some(rest.split_once('"')?.0.to_string())
 }
 
-/// Unsupported versions never advertise an update.
-fn update_available(current: &str, latest: &str) -> bool {
-    match (release_version(current), release_version(latest)) {
-        (Some(current), Some(latest)) => latest > current,
-        _ => false,
+/// Tag da maior nightly publicada na lista JSON de `/releases`, pelo mesmo
+/// quadrado de `nightly-release.ts` (núcleo, data e run numéricos). Ignora
+/// estáveis, rascunhos e tags fora do formato.
+fn latest_nightly_tag(body: &str) -> Option<String> {
+    let mut best: Option<([u64; 5], String)> = None;
+    for (tag, draft) in parse_release_tags(body) {
+        if draft {
+            continue;
+        }
+        let Some(version) = update::nightly_version(&tag) else {
+            continue;
+        };
+        let newer = match &best {
+            Some((best, _)) => version > *best,
+            None => true,
+        };
+        if newer {
+            best = Some((version, tag));
+        }
+    }
+    best.map(|(_, tag)| tag)
+}
+
+/// Lê `(tag_name, draft)` de cada release da lista JSON sem serde: percorre
+/// o documento respeitando strings e escapes, e só olha os campos de
+/// primeiro nível de cada objeto da lista.
+fn parse_release_tags(body: &str) -> Vec<(String, bool)> {
+    let bytes = body.as_bytes();
+    let mut releases = Vec::new();
+    let mut depth = 0usize;
+    let mut tag: Option<String> = None;
+    let mut draft = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let Some((text, after)) = json_string(body, i) else {
+                break;
+            };
+            i = after;
+            let mut colon = after;
+            while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
+                colon += 1;
+            }
+            if colon < bytes.len() && bytes[colon] == b':' {
+                let mut value = colon + 1;
+                while value < bytes.len() && bytes[value].is_ascii_whitespace() {
+                    value += 1;
+                }
+                if depth == 1 && text == "tag_name" {
+                    if let Some((tag_text, after_tag)) = json_string(body, value) {
+                        tag = Some(tag_text.to_string());
+                        i = after_tag;
+                    }
+                } else if depth == 1 && text == "draft" {
+                    let rest = &body[value..];
+                    if rest.starts_with("true") {
+                        draft = true;
+                        i = value + "true".len();
+                    } else if rest.starts_with("false") {
+                        draft = false;
+                        i = value + "false".len();
+                    }
+                }
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    tag = None;
+                    draft = false;
+                }
+                i += 1;
+            }
+            b'}' => {
+                if depth == 1 {
+                    if let Some(tag) = tag.take() {
+                        releases.push((tag, draft));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    releases
+}
+
+/// String JSON que começa em `start` (índice da aspa de abertura): devolve o
+/// conteúdo cru e o índice depois da aspa de fechamento. `None` se não fecha.
+fn json_string(body: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = body.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some((&body[start + 1..i], i + 1)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// A troca de canal instala a versão que o canal escolhido publica, mesmo
+/// sendo anterior à instalada (nightly `0.9.2-nightly.…` → estável `0.9.1`):
+/// escolher o canal é o pedido explícito de sair da linha atual, como no
+/// t3code, onde a troca de track é um install completo por cima do app. Descer
+/// um degrau ainda passa pela confirmação (`StepBackAsk`) antes do download.
+/// A tag precisa ser do canal escolhido e diferente da instalada; o piso de
+/// versão é a própria versão instalada, então nada abaixo do que ficou
+/// instalado volta a ser oferecido por `update_available`.
+/// Plataformas onde a troca consegue instalar por cima — as mesmas que
+/// `update::install_release` atende. Nas demais (Linux até a 1.0) a troca fica
+/// como oferta com a página da release, sem erro de instalação.
+fn can_install_in_app() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
+fn switch_installs(current: &str, latest: &str, channel: Channel) -> bool {
+    let (Some(current), Some(latest)) = (
+        update::ReleaseVersion::parse(current),
+        update::ReleaseVersion::parse(latest),
+    ) else {
+        return false;
+    };
+    use update::ReleaseVersion::{Nightly, Stable};
+    let same_channel = match channel {
+        Channel::Stable => matches!(latest, Stable(_)),
+        Channel::Nightly => matches!(latest, Nightly(_)),
+    };
+    same_channel && latest != current
+}
+
+/// A tag desce abaixo da versão instalada? Mesma comparação usada no rótulo
+/// "Voltar para" (`view::offer_is_step_back`): a troca de canal e a oferta
+/// passam pela confirmação de `StepBackAsk` antes de qualquer download.
+/// Versão fora do formato (`0.9.1-rc.1`, `git describe`) não se compara, e aí
+/// a resposta é perguntar: um clique a mais é mais barato que trocar o app por
+/// um build que ninguém consegue ordenar.
+pub(crate) fn is_step_back(installed: &str, tag: &str) -> bool {
+    match (
+        update::ReleaseVersion::parse(installed),
+        update::ReleaseVersion::parse(tag),
+    ) {
+        (Some(installed), Some(offered)) => offered < installed,
+        _ => true,
+    }
+}
+
+/// A instalação precisa perguntar antes? Sim quando desce um degrau e a
+/// pessoa ainda não confirmou esta tag.
+fn step_back_needs_ask(settings: &SettingsPanel, installed: &str, tag: &str) -> bool {
+    is_step_back(installed, tag) && settings.downgrade_ok.as_deref() != Some(tag)
+}
+
+/// Regra de atualização por canal, fora da troca deliberada, explícita e
+/// testada:
+///
+/// - **Estável**: só considera uma tag estável. Instalado estável só recebe
+///   estável mais nova (o mesmo contrato de antes). Instalado nightly recebe
+///   a estável publicada mesmo quando o número dela é menor: escolher Estável
+///   é o pedido explícito de sair da linha nightly (ex.: `0.9.2-nightly.…`
+///   volta para `0.9.1`).
+/// - **Nightly**: só considera uma tag nightly, e só quando ela é mais nova
+///   que a instalada, inclusive vindo de uma estável (`0.9.1` →
+///   `0.9.2-nightly`). No mesmo núcleo a estável ganha da prerelease
+///   (semver), então `0.9.2` instalada não é rebaixada para `0.9.2-nightly.…`.
+///
+/// Mesma versão instalada e publicada nunca oferece atualização, nos dois canais.
+fn update_available(current: &str, latest: &str, channel: Channel) -> bool {
+    let (Some(current), Some(latest)) = (
+        update::ReleaseVersion::parse(current),
+        update::ReleaseVersion::parse(latest),
+    ) else {
+        return false;
+    };
+    use update::ReleaseVersion::{Nightly, Stable};
+    match channel {
+        Channel::Stable => match (current, latest) {
+            (Nightly(_), Stable(_)) => true,
+            (Stable(_), Stable(_)) => latest > current,
+            _ => false,
+        },
+        Channel::Nightly => matches!(latest, Nightly(_)) && latest > current,
     }
 }
 
@@ -8284,14 +8635,14 @@ impl Ready {
 
 /// Pergunta o DPR da janela ao backend (precisa do `id` do evento).
 fn query_window_scale(id: window::Id) -> Task<Message> {
-    window::get_scale_factor(id).map(Message::WindowScale)
+    window::scale_factor(id).map(Message::WindowScale)
 }
 
 /// Tamanho da janela para `WindowMetrics`: o mesmo evento do resize, pedido na
 /// mão quando o documento fica pronto depois dele.
 fn query_window_metrics() -> Task<Message> {
-    window::get_latest().and_then(|id| {
-        window::get_size(id).map(move |size| Message::WindowMetrics {
+    window::latest().and_then(|id| {
+        window::size(id).map(move |size| Message::WindowMetrics {
             width: size.width,
             height: size.height,
             id,
@@ -8349,7 +8700,9 @@ impl Ready {
     /// Escala de render em px físicos: zoom CSS × DPR da janela.
     /// Guarda <1.0 (campo ainda desconhecido) como 1.0.
     /// Ajuste usa a mídia girada: 90°/270° trocam largura ↔ altura.
-    fn page_scale(&self, page: PageNo) -> Scale {
+    /// É a escala em que o bitmap foi rasterizado e o lado esquerdo do
+    /// `page_filter` (`view.rs`); sem o DPR o Retina desenharia 2× em `Linear`.
+    pub(crate) fn page_scale(&self, page: PageNo) -> Scale {
         let css = self.sheet_css(page);
         let dpr = if self.render_scale >= 1.0 {
             self.render_scale
@@ -8446,18 +8799,37 @@ impl Ready {
         inks
     }
 
-    /// Identidade dos highlights da página. Só o highlight entra no bitmap, e
-    /// ele guarda a marca multiplicada dentro: qualquer alta, remoção ou
-    /// desfazer invalida a superfície em cache, e o próximo
-    /// `request_visible_render` re-rasteriza. Sublinhado, riscado e nota são
-    /// desenhados no canvas e não mexem no bitmap.
+    /// Tinta e retângulos dos hits de busca da página, no mesmo caminho do
+    /// highlight (CLA-85): multiplicados no bitmap, a glifa continua preta e a
+    /// palavra procurada legível. `current` é o hit do Enter/F3, que leva o
+    /// âmbar para se distinguir dos demais.
+    fn search_ink(&self, page: PageNo) -> Vec<(u8, u8, u8, Quad)> {
+        let tokens = crate::kiri::Tokens::for_theme(self.theme, self.lang);
+        let current = self.search.current();
+        self.search
+            .hits()
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| hit.page == page)
+            .map(|(i, hit)| {
+                let (r, g, b) = crate::kiri::search_hit_ink(tokens, current == Some(i));
+                (r, g, b, hit.quad)
+            })
+            .collect()
+    }
+
+    /// Identidade da tinta que vive no bitmap da página: highlights salvos e
+    /// hits da busca. A superfície guarda a tinta multiplicada dentro, então
+    /// qualquer alta, remoção, desfazer ou tecla digitada na busca invalida o
+    /// cache, e o próximo `request_visible_render` re-rasteriza. Sublinhado,
+    /// riscado e nota são desenhados no canvas e não mexem no bitmap.
     fn marks_fingerprint(&self, page: PageNo) -> u64 {
         use std::hash::{Hash, Hasher};
         let marks = self
             .annotations
             .iter()
             .filter(|m| m.page == page && m.kind == AnnotKind::Highlight);
-        // Página sem highlight vale 0: é a impressão das superfícies cruas
+        // Página sem tinta vale 0: é a impressão das superfícies cruas
         // (miniaturas e prévia de impressão guardam com 0).
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let mut any = false;
@@ -8471,14 +8843,62 @@ impl Ready {
                 }
             }
         }
+        let current = self.search.current();
+        for (i, hit) in self.search.hits().iter().enumerate() {
+            if hit.page != page {
+                continue;
+            }
+            any = true;
+            (current == Some(i)).hash(&mut hasher);
+            for value in [hit.quad.x0, hit.quad.y0, hit.quad.x1, hit.quad.y1] {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
         if !any {
             return 0;
         }
         hasher.finish()
     }
 
-    /// Guarda a superfície já com o highlight multiplicado e a impressão
-    /// digital das marcas que entraram nela.
+    /// Multiplica na folha a tinta que vive no bitmap: highlights salvos e
+    /// hits da busca.
+    fn paint_sheet(&self, page: PageNo, rotation: u8, surface: &mut PageSurface) {
+        let Some(media) = self.loaded_media(page) else {
+            return;
+        };
+        let mut inks = self.highlight_ink(page);
+        inks.extend(self.search_ink(page));
+        if inks.is_empty() {
+            return;
+        }
+        let page_px = if surface.region.is_none() {
+            (surface.bitmap.width, surface.bitmap.height)
+        } else {
+            let media = if rotation & 1 == 1 {
+                MediaBox {
+                    width: media.height,
+                    height: media.width,
+                }
+            } else {
+                media
+            };
+            (
+                (media.width * surface.scale.factor()).round() as u32,
+                (media.height * surface.scale.factor()).round() as u32,
+            )
+        };
+        multiply_highlights(
+            &mut surface.bitmap,
+            media,
+            rotation & 3,
+            &inks,
+            page_px,
+            surface.region.map_or((0, 0), |r| (r.left, r.top)),
+        );
+    }
+
+    /// Guarda a superfície já com a tinta da página multiplicada e a
+    /// impressão digital do que entrou nela.
     fn cache_surface(
         &mut self,
         page: PageNo,
@@ -8486,35 +8906,7 @@ impl Ready {
         rotation: u8,
         mut surface: PageSurface,
     ) {
-        if let Some(media) = self.loaded_media(page) {
-            let highlights = self.highlight_ink(page);
-            if !highlights.is_empty() {
-                let page_px = if surface.region.is_none() {
-                    (surface.bitmap.width, surface.bitmap.height)
-                } else {
-                    let media = if rotation & 1 == 1 {
-                        MediaBox {
-                            width: media.height,
-                            height: media.width,
-                        }
-                    } else {
-                        media
-                    };
-                    (
-                        (media.width * surface.scale.factor()).round() as u32,
-                        (media.height * surface.scale.factor()).round() as u32,
-                    )
-                };
-                multiply_highlights(
-                    &mut surface.bitmap,
-                    media,
-                    rotation & 3,
-                    &highlights,
-                    page_px,
-                    surface.region.map_or((0, 0), |r| (r.left, r.top)),
-                );
-            }
-        }
+        self.paint_sheet(page, rotation, &mut surface);
         let marks = self.marks_fingerprint(page);
         self.surfaces.insert(page, scale, rotation, marks, surface);
     }
@@ -8639,17 +9031,21 @@ impl Ready {
     ///
     /// Um recorte só serve enquanto cobre a moldura: um salto (PgDn, sumário,
     /// arrastar a barra) maior que a margem pintaria o pedaço velho e deixaria o
-    /// resto sem bitmap. O fallback só aceita página inteira — recorte de outra
-    /// escala, esticado para a folha nova, cairia no lugar errado.
+    /// resto sem bitmap. A reserva aceita página inteira (esticada, numa escala
+    /// nova) ou o recorte da mesma escala que ainda cubra a moldura: a tinta
+    /// muda sem o raster mudar (hit da busca, CLA-85), e é o recorte velho que
+    /// segura a folha até o novo render — sem ele a página piscaria para o
+    /// placeholder a cada tecla digitada na busca.
     pub(crate) fn page_surface(&self, page: PageNo) -> Option<&CachedSurface> {
         let scale = self.page_scale(page);
         let needed = self.pane_region(page, scale, self.view_rotation);
         self.surface(page, scale)
             .filter(|surface| needed.is_none_or(|needed| surface.covers(needed)))
             .or_else(|| {
-                self.surfaces
-                    .fallback_for_page(page)
-                    .filter(|surface| surface.is_full_page())
+                let stale = self.surfaces.fallback_for_page(page)?;
+                let same_view = stale.scale == scale && stale.rotation == self.view_rotation & 3;
+                let covers = needed.is_none_or(|needed| stale.covers(needed));
+                (stale.is_full_page() || (same_view && covers)).then_some(stale)
             })
     }
 
@@ -10403,7 +10799,7 @@ impl Ready {
 pub type Document = Ready;
 
 impl Document {
-    fn from_bytes(source: OpenSource, bytes: Arc<[u8]>) -> Result<Ready, OpenError> {
+    pub(crate) fn from_bytes(source: OpenSource, bytes: Arc<[u8]>) -> Result<Ready, OpenError> {
         let engine =
             PdfiumEngine::open(bytes.clone()).map_err(|e| OpenError::Engine(e.to_string()))?;
         let pages = PageCatalog::extract_first(&engine)?;
@@ -13442,7 +13838,10 @@ mod tests {
         // Segunda abertura não re-checa: Esc fecha, reabrir mantém o estado.
         apply(&mut session, Message::ClosePrintDialog);
         let current = format!("v{}", env!("CARGO_PKG_VERSION"));
-        apply(&mut session, Message::UpdateChecked(Ok(current)));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok(current)),
+        );
         apply(&mut session, Message::ToggleSettings);
         match &session {
             Session::Ready(r) => {
@@ -13489,7 +13888,10 @@ mod tests {
         // Abrir Configurações durante a checagem não dispara outra.
         apply(&mut session, Message::ToggleSettings);
         assert_eq!(session.settings().update, UpdateState::Checking);
-        apply(&mut session, Message::UpdateChecked(Ok("v99.0.0".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
         apply(&mut session, Message::ToggleSettings);
         apply(&mut session, Message::ToggleSettings);
         assert_eq!(
@@ -13505,7 +13907,10 @@ mod tests {
     fn update_install_moves_through_installed_and_failed() {
         let mut session = Session::empty();
         apply(&mut session, Message::ToggleSettings);
-        apply(&mut session, Message::UpdateChecked(Ok("v99.0.0".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
         assert_eq!(
             session.settings().update,
             UpdateState::Available("v99.0.0".into())
@@ -13587,7 +13992,10 @@ mod tests {
         isolated(|| {
             let mut session = Session::empty();
             apply(&mut session, Message::ToggleSettings);
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             apply(&mut session, Message::ClosePrintDialog);
             let _ = session.begin_open(OpenSource::Path(sample_pdf()));
             assert!(matches!(&session, Session::Loading { .. }));
@@ -13618,7 +14026,10 @@ mod tests {
         assert_eq!(tabs.settings.permissions, PermissionsState::Checking);
         assert_eq!(tabs.settings.update, UpdateState::Checking);
         apply(&mut session, Message::PermissionsChecked(Ok(())));
-        apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+        );
         apply(&mut session, Message::ClosePrintDialog);
         let Session::Ready(tabs) = &session else {
             panic!("expected ready tabs");
@@ -13687,7 +14098,10 @@ mod tests {
     fn update_checked_marks_available_current_and_failed() {
         let ready = sample_ready().expect("update regression requires fixture and Pdfium");
         let mut session = Session::Ready(Tabs::single(ready));
-        apply(&mut session, Message::UpdateChecked(Ok("v99.99.99".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.99.99".into())),
+        );
         assert_eq!(
             match &session {
                 Session::Ready(tabs) => &tabs.settings.update,
@@ -13695,7 +14109,10 @@ mod tests {
             },
             &UpdateState::Available("v99.99.99".into())
         );
-        apply(&mut session, Message::UpdateChecked(Err("offline".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Err("offline".into())),
+        );
         if let Session::Ready(tabs) = &session {
             assert_eq!(tabs.settings.update, UpdateState::Failed);
         } else {
@@ -13708,8 +14125,720 @@ mod tests {
         let body = r#"{"url":"x","tag_name":"v0.4.0","name":"TsuruPDF v0.4.0"}"#;
         assert_eq!(parse_latest_tag(body).as_deref(), Some("v0.4.0"));
         assert_eq!(parse_latest_tag("{}"), None);
-        assert!(!update_available("0.4.0", "v0.4.0"));
-        assert!(update_available("0.4.0", "v0.5.0"));
+        assert!(!update_available("0.4.0", "v0.4.0", Channel::Stable));
+        assert!(update_available("0.4.0", "v0.5.0", Channel::Stable));
+    }
+
+    #[test]
+    fn latest_nightly_tag_picks_highest_nightly_and_ignores_stable_and_drafts() {
+        let body = r#"
+        [
+          {
+            "tag_name": "v0.9.3-nightly.20261216.1",
+            "draft": true,
+            "body": "rascunho com \"tag_name\": \"v9.9.9-nightly.20261217.1\" e } dentro de string"
+          },
+          {
+            "tag_name": "v1.0.0",
+            "draft": false,
+            "prerelease": false
+          },
+          {
+            "tag_name": "v0.9.2-nightly.20261214.9",
+            "draft": false,
+            "prerelease": true,
+            "body": "nota com } e \"aspas\" soltas"
+          },
+          {
+            "tag_name": "v0.9.2-nightly.20261214.10",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{"name": "TsuruPDF-0.9.2-nightly.20261214.10-aarch64-apple-darwin.dmg", "url": "x"}]
+          },
+          {
+            "tag_name": "v0.9.1-nightly.20261215.99",
+            "draft": false,
+            "prerelease": true
+          }
+        ]
+        "#;
+        assert_eq!(
+            latest_nightly_tag(body).as_deref(),
+            Some("v0.9.2-nightly.20261214.10")
+        );
+        assert_eq!(latest_nightly_tag("[]"), None);
+        assert_eq!(
+            latest_nightly_tag(r#"[{"tag_name":"v1.0.0","draft":false}]"#),
+            None,
+            "estável não é nightly"
+        );
+        assert_eq!(
+            latest_nightly_tag(r#"[{"tag_name":"v0.9.2-nightly.20261214.1\"#),
+            None
+        );
+    }
+
+    #[test]
+    fn channel_update_rule_trades_channels_only_where_documented() {
+        let cases = [
+            (
+                "0.9.2-nightly.20261214.9",
+                "v0.9.2-nightly.20261214.10",
+                Channel::Nightly,
+                true,
+            ),
+            (
+                "0.9.1-nightly.20261215.99",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                true,
+            ),
+            ("0.9.1", "v0.9.2-nightly.20261214.1", Channel::Nightly, true),
+            ("0.9.2-nightly.20261214.1", "v0.9.1", Channel::Stable, true),
+            ("0.9.2-nightly.20261214.1", "v0.9.2", Channel::Stable, true),
+            ("0.9.1", "v0.9.1", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                false,
+            ),
+            (
+                "0.9.2",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                false,
+            ),
+            ("0.9.1", "v0.9.2-nightly.20261214.1", Channel::Stable, false),
+            ("0.9.1", "v0.9.2", Channel::Nightly, false),
+            ("0.9.3", "v0.9.2", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.10",
+                "v0.9.2-nightly.20261214.9",
+                Channel::Nightly,
+                false,
+            ),
+        ];
+        for (current, latest, channel, expected) in cases {
+            assert_eq!(
+                update_available(current, latest, channel),
+                expected,
+                "{current} vs {latest} ({channel:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_check_can_be_retried_from_settings() {
+        let mut session = Session::empty();
+        assert_eq!(session.settings().channel, Channel::Stable);
+        apply(&mut session, Message::ToggleSettings);
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Err("http 404".into())),
+        );
+        assert_eq!(session.settings().update, UpdateState::Failed);
+        // Reabrir a vista não refaz a checagem; o botão do painel refaz.
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::ToggleSettings);
+        assert_eq!(session.settings().update, UpdateState::Failed);
+        apply(&mut session, Message::CheckUpdate);
+        assert_eq!(session.settings().update, UpdateState::Checking);
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Available("v99.0.0".into())
+        );
+    }
+
+    #[test]
+    fn channel_switch_installs_a_step_back_and_a_failed_check_keeps_the_intent() {
+        // Só onde o app instala por conta própria; no Linux a troca vira oferta
+        // (teste `channel_switch_falls_back_to_the_offer_where_it_cannot_install`).
+        if !can_install_in_app() {
+            return;
+        }
+        let prefs = std::env::temp_dir().join(format!(
+            "tsuro-prefs-unit-{}-channel-switch",
+            std::process::id()
+        ));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            assert_eq!(session.settings().channel, Channel::Stable);
+
+            // Checagem falha durante a troca: o canal novo fica salvo, o app
+            // segue como está e a troca continua pendente para o retry.
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Err("http 404".into())),
+            );
+            assert_eq!(session.settings().update, UpdateState::Failed);
+            assert_eq!(session.settings().channel, Channel::Nightly);
+            assert_eq!(crate::prefs::read_channel(), Channel::Nightly);
+            assert!(session.settings().switch_pending, "troca segue pendente");
+            apply(&mut session, Message::CheckUpdate);
+            assert_eq!(session.settings().update, UpdateState::Checking);
+            let nightly = "v0.9.9-nightly.20261214.1";
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing(nightly.into()),
+                "o retry retoma a troca e instala"
+            );
+            assert!(
+                !session.settings().switch_pending,
+                "a instalação consumiu a troca pendente"
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::InstallFailed(nightly.into(), UpdateError::Download)
+            );
+
+            // Volta para Estável: o canal publica uma versão anterior à
+            // instalada (nightly 0.9.2 → estável 0.9.1). A troca foi pedida,
+            // mas descer de versão ainda pergunta antes de baixar.
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            assert_eq!(session.settings().update, UpdateState::Checking);
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Idle,
+                "nada é baixado antes da confirmação"
+            );
+            assert_eq!(
+                session.settings().downgrade_ask,
+                Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: Some(Channel::Nightly),
+                })
+            );
+            assert!(!session.settings().switch_pending);
+            apply(&mut session, Message::ConfirmDowngrade);
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::InstallFailed("v0.1.0".into(), UpdateError::Download)
+            );
+            assert_eq!(
+                crate::prefs::read_channel(),
+                Channel::Stable,
+                "a falha não desfaz o canal escolhido"
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
+    /// O clique em Estável vindo de uma nightly só troca depois da
+    /// confirmação: cancelar devolve o canal, confirma instala, e o "Tentar de
+    /// novo" de uma troca já confirmada não pergunta outra vez.
+    #[test]
+    fn a_channel_switch_that_steps_back_asks_before_installing() {
+        // Só onde o app instala por conta própria (Linux fica na oferta).
+        if !can_install_in_app() {
+            return;
+        }
+        let prefs = std::env::temp_dir().join(format!(
+            "tsuro-prefs-unit-{}-step-back-ask",
+            std::process::id()
+        ));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            let nightly = "v0.9.9-nightly.20261214.1";
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly.into())),
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing(nightly.into()),
+                "subir de canal continua em um clique"
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled(nightly.into(), Err(UpdateError::Download)),
+            );
+
+            // Estável publica uma versão anterior à instalada: pergunta.
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            assert_eq!(
+                session.settings().downgrade_ask,
+                Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: Some(Channel::Nightly),
+                })
+            );
+            assert_eq!(session.settings().update, UpdateState::Idle);
+
+            // Cancelar: canal anterior de volta, nada instalado.
+            apply(&mut session, Message::CancelDowngrade);
+            assert!(session.settings().downgrade_ask.is_none());
+            assert_eq!(session.settings().channel, Channel::Nightly);
+            assert_eq!(
+                crate::prefs::read_channel(),
+                Channel::Nightly,
+                "cancelar devolve o canal salvo"
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Checking,
+                "o canal anterior é checado de novo"
+            );
+
+            // De novo, agora confirmando: a escolha é salva e a versão baixa.
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.1.0".into())),
+            );
+            apply(&mut session, Message::ConfirmDowngrade);
+            assert_eq!(session.settings().channel, Channel::Stable);
+            assert_eq!(crate::prefs::read_channel(), Channel::Stable);
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+            // "Tentar de novo" de uma troca já confirmada não pergunta de novo.
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            assert!(session.settings().downgrade_ask.is_none());
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
+    /// A oferta "Voltar para" da linha de Atualização (build nightly, canal
+    /// Estável): o clique em instalar pergunta antes; cancelar deixa tudo como
+    /// estava e confirmar baixa.
+    #[test]
+    fn a_step_back_install_asks_before_installing_and_cancel_changes_nothing() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        let before = session.settings().update.clone();
+        apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+        assert_eq!(
+            session.settings().downgrade_ask,
+            Some(StepBackAsk {
+                tag: "v0.1.0".into(),
+                revert_to: None,
+            })
+        );
+        assert_eq!(
+            session.settings().update,
+            before,
+            "a pergunta não começa o download"
+        );
+        apply(&mut session, Message::CancelDowngrade);
+        assert!(session.settings().downgrade_ask.is_none());
+        assert_eq!(
+            session.settings().update,
+            before,
+            "cancelar não muda o estado nem o canal"
+        );
+        assert_eq!(session.settings().channel, crate::prefs::read_channel());
+
+        apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+        apply(&mut session, Message::ConfirmDowngrade);
+        assert!(session.settings().downgrade_ask.is_none());
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v0.1.0".into())
+        );
+    }
+
+    /// A confirmação vale para a troca que a pediu, não para sempre: o
+    /// "Tentar de novo" da mesma instalação não pergunta, mas escolher canal
+    /// de novo apaga o consentimento e a mesma tag volta a perguntar. Sem
+    /// depender de instalação in-app, que o Linux não tem.
+    #[test]
+    fn a_confirmed_step_back_asks_again_after_switching_channels() {
+        let prefs = std::env::temp_dir().join(format!(
+            "tsuro-prefs-unit-{}-consent-reset",
+            std::process::id()
+        ));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            apply(&mut session, Message::ConfirmDowngrade);
+            assert_eq!(
+                session.settings().downgrade_ok.as_deref(),
+                Some("v0.1.0"),
+                "a tag confirmada fica registrada para o retry"
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+
+            // Mesma tag, mesma troca: o retry não pergunta de novo.
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            assert!(session.settings().downgrade_ask.is_none());
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+            apply(
+                &mut session,
+                Message::UpdateInstalled("v0.1.0".into(), Err(UpdateError::Download)),
+            );
+
+            // Escolher canal de novo é pedido novo: o consentimento antigo não
+            // vale e a mesma tag pergunta outra vez.
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            assert_eq!(session.settings().downgrade_ok, None);
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            assert_eq!(
+                session.settings().downgrade_ask,
+                Some(StepBackAsk {
+                    tag: "v0.1.0".into(),
+                    revert_to: None,
+                }),
+                "a pergunta volta depois da troca de canal"
+            );
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Checking,
+                "e nada baixa sozinho"
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
+    /// Fechar Configurações (Esc) com a pergunta aberta não instala nada e não
+    /// perde a pergunta: o prefs fica com o canal clicado e reabrir mostra a
+    /// mesma pergunta.
+    #[test]
+    fn closing_settings_keeps_the_question_and_installs_nothing() {
+        let prefs =
+            std::env::temp_dir().join(format!("tsuro-prefs-unit-{}-ask-close", std::process::id()));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::InstallUpdate("v0.1.0".into()));
+            let ask = session.settings().downgrade_ask.clone();
+            assert!(ask.is_some());
+
+            apply(&mut session, Message::ClosePrintDialog);
+            assert!(!session.settings().open);
+            assert_eq!(session.settings().downgrade_ask, ask, "a pergunta fica");
+            assert_ne!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into()),
+                "Esc não instala"
+            );
+
+            // Reabrir mantém a pergunta e não começa download nenhum.
+            apply(&mut session, Message::ToggleSettings);
+            assert_eq!(session.settings().downgrade_ask, ask);
+            assert_ne!(
+                session.settings().update,
+                UpdateState::Installing("v0.1.0".into())
+            );
+        });
+        let _ = std::fs::remove_file(&prefs);
+    }
+
+    /// O caminho de sempre: versão mais nova instala em um clique.
+    #[test]
+    fn an_update_that_moves_forward_installs_in_one_click() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+        );
+        apply(&mut session, Message::InstallUpdate("v99.0.0".into()));
+        assert!(session.settings().downgrade_ask.is_none());
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v99.0.0".into())
+        );
+    }
+
+    #[test]
+    fn step_back_means_the_offered_tag_is_older_than_the_installed_one() {
+        assert!(is_step_back("0.9.2-nightly.20261214.39", "v0.9.1"));
+        assert!(!is_step_back("0.9.2-nightly.20261214.39", "v0.9.2"));
+        assert!(!is_step_back(
+            "0.9.2-nightly.20261214.39",
+            "v0.9.2-nightly.20261215.1"
+        ));
+        assert!(!is_step_back("0.9.1", "v0.9.2-nightly.20261214.1"));
+        assert!(
+            !is_step_back("0.9.1", "v0.9.1"),
+            "mesma versão não é degrau"
+        );
+        assert!(is_step_back("0.9.1", "v0.1.0"));
+        assert!(
+            is_step_back("0.9.1", "0.9.1-rc.1"),
+            "versão fora do formato não se ordena: pergunta"
+        );
+        assert!(
+            is_step_back("banana", "v0.1.0"),
+            "versão instalada ilegível também pergunta"
+        );
+        assert!(is_step_back("0.9.1", "git-describe-abc123"));
+    }
+
+    #[test]
+    fn channel_switch_rules_are_only_inside_the_deliberate_swap() {
+        for (current, latest, channel, expected) in [
+            // mesma linha, qualquer direção: instala
+            ("0.9.1", "v0.1.0", Channel::Stable, true),
+            ("0.9.1", "v9.9.9", Channel::Stable, true),
+            ("0.9.1", "v0.9.2-nightly.20261214.1", Channel::Nightly, true),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.2-nightly.20261214.10",
+                Channel::Nightly,
+                true,
+            ),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.1-nightly.20261213.2",
+                Channel::Nightly,
+                true,
+            ),
+            // já é a versão do canal: nada a instalar
+            ("0.9.1", "v0.9.1", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v0.9.2-nightly.20261214.1",
+                Channel::Nightly,
+                false,
+            ),
+            // tag de outro canal não serve para a troca
+            ("0.9.1", "v9.9.9-nightly.20261214.1", Channel::Stable, false),
+            (
+                "0.9.2-nightly.20261214.1",
+                "v9.9.9",
+                Channel::Nightly,
+                false,
+            ),
+            // lixo não instala
+            ("0.9.1", "garbage", Channel::Stable, false),
+            ("bad", "v0.1.0", Channel::Stable, false),
+        ] {
+            assert_eq!(
+                switch_installs(current, latest, channel),
+                expected,
+                "{current} vs {latest} ({channel:?})"
+            );
+        }
+    }
+
+    /// Linux até a 1.0: a troca de canal não instala nada (o auto-update é
+    /// `Unsupported`), então fica a oferta com o botão da página da release.
+    #[test]
+    fn channel_switch_falls_back_to_the_offer_where_it_cannot_install() {
+        if can_install_in_app() {
+            return;
+        }
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::SetChannel(Channel::Nightly));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Nightly, Ok("v0.9.9-nightly.20261214.1".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Available("v0.9.9-nightly.20261214.1".into())
+        );
+        assert_eq!(session.settings().channel, Channel::Nightly);
+    }
+
+    #[test]
+    fn channel_switch_is_ignored_while_an_install_runs() {
+        if !can_install_in_app() {
+            return;
+        }
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::SetChannel(Channel::Nightly));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Nightly, Ok("v0.9.9-nightly.20261214.1".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v0.9.9-nightly.20261214.1".into())
+        );
+        apply(&mut session, Message::SetChannel(Channel::Stable));
+        assert_eq!(
+            session.settings().channel,
+            Channel::Nightly,
+            "instalação em curso não muda de canal"
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v0.9.9-nightly.20261214.1".into())
+        );
+    }
+
+    /// A checagem do mesmo canal pode responder depois de o install começar
+    /// (A→B→A em segundos, ou a checagem de boot ainda em voo). A resposta
+    /// atrasada não pode reabrir o botão por cima do `install_release` em curso
+    /// nem apagar o pedido de reinício depois de instalada.
+    #[test]
+    fn late_same_channel_reply_does_not_reopen_or_erase_an_install() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::InstallUpdate("v1.2.3".into()));
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v1.2.3".into())
+        );
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v1.2.3".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installing("v1.2.3".into()),
+            "resposta atrasada não reabre a instalação"
+        );
+
+        apply(
+            &mut session,
+            Message::UpdateInstalled(
+                "v1.2.3".into(),
+                Ok(PathBuf::from("/nonexistent/TsuruPDF.app")),
+            ),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installed("v1.2.3".into())
+        );
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v1.2.3".into())),
+        );
+        assert_eq!(
+            session.settings().update,
+            UpdateState::Installed("v1.2.3".into()),
+            "instalada continua pedindo reinício"
+        );
+        update::disarm_relaunch();
+    }
+
+    #[test]
+    fn set_channel_persists_rechecks_immediately_and_ignores_stale_result() {
+        let prefs =
+            std::env::temp_dir().join(format!("tsuro-prefs-unit-{}-channel", std::process::id()));
+        crate::prefs::with_prefs_path(prefs.clone(), || {
+            let _ = std::fs::remove_file(&prefs);
+            let mut session = Session::empty();
+            assert_eq!(session.settings().channel, Channel::Stable);
+            apply(&mut session, Message::ToggleSettings);
+            let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok(current_tag.clone())),
+            );
+            assert_eq!(session.settings().update, UpdateState::Current);
+
+            apply(&mut session, Message::SetChannel(Channel::Nightly));
+            assert_eq!(session.settings().channel, Channel::Nightly);
+            assert_eq!(crate::prefs::read_channel(), Channel::Nightly);
+            assert_eq!(
+                session.settings().update,
+                UpdateState::Checking,
+                "trocar o canal re-checa na hora"
+            );
+            assert_eq!(Session::empty().settings().channel, Channel::Nightly);
+
+            // Resposta da checagem antiga não sobrescreve o canal novo.
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v99.0.0".into())),
+            );
+            assert_eq!(session.settings().update, UpdateState::Checking);
+
+            let next_minor = env!("CARGO_PKG_VERSION_MINOR").parse::<u64>().unwrap() + 1;
+            let nightly_tag = format!(
+                "v{}.{}.0-nightly.20261214.1",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                next_minor
+            );
+            // A troca de canal instala a versão do canal escolhido onde o app
+            // sabe instalar; nas outras plataformas fica a oferta.
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Nightly, Ok(nightly_tag.clone())),
+            );
+            if can_install_in_app() {
+                assert_eq!(
+                    session.settings().update,
+                    UpdateState::Installing(nightly_tag.clone())
+                );
+                // Instalação que falha não troca o app: o canal novo fica salvo.
+                apply(
+                    &mut session,
+                    Message::UpdateInstalled(nightly_tag, Err(UpdateError::Download)),
+                );
+            } else {
+                assert_eq!(
+                    session.settings().update,
+                    UpdateState::Available(nightly_tag)
+                );
+            }
+            assert_eq!(crate::prefs::read_channel(), Channel::Nightly);
+
+            apply(&mut session, Message::SetChannel(Channel::Stable));
+            assert_eq!(session.settings().channel, Channel::Stable);
+            assert_eq!(session.settings().update, UpdateState::Checking);
+            // Já está nessa versão: a troca só persiste o canal, sem instalar.
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok(current_tag)),
+            );
+            assert_eq!(session.settings().update, UpdateState::Current);
+            assert!(
+                !session.settings().switch_pending,
+                "mesma versão encerra a troca pendente"
+            );
+            assert_eq!(crate::prefs::read_channel(), Channel::Stable);
+        });
+        let _ = std::fs::remove_file(&prefs);
     }
 
     #[test]
@@ -13730,7 +14859,10 @@ mod tests {
         assert_eq!(tabs.active_index(), 1);
         assert_eq!(tabs.settings.update, UpdateState::Checking);
         apply(&mut session, Message::ToggleSettings);
-        apply(&mut session, Message::UpdateChecked(Ok("v99.99.99".into())));
+        apply(
+            &mut session,
+            Message::UpdateChecked(Channel::Stable, Ok("v99.99.99".into())),
+        );
         apply(&mut session, Message::ClosePrintDialog);
         apply(&mut session, Message::SelectTab(0));
         apply(&mut session, Message::ToggleSettings);
@@ -13772,7 +14904,10 @@ mod tests {
                 panic!("expected remaining tab");
             };
             assert_eq!(tabs.settings.update, UpdateState::Checking);
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("expected remaining tab");
             };
@@ -13782,7 +14917,10 @@ mod tests {
             assert!(matches!(session, Session::Empty(_)));
             // A checagem feita na aba segue para o Início: não se repete.
             assert_eq!(session.settings().update, UpdateState::Current);
-            apply(&mut session, Message::UpdateChecked(Ok("v99.99.99".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v99.99.99".into())),
+            );
             assert_eq!(
                 session.settings().update,
                 UpdateState::Available("v99.99.99".into())
@@ -13817,7 +14955,7 @@ mod tests {
             ("0.4.0-dev", "v1.0.0", false),
         ] {
             assert_eq!(
-                update_available(current, latest),
+                update_available(current, latest, Channel::Stable),
                 expected,
                 "{current} vs {latest}"
             );
@@ -13844,7 +14982,10 @@ mod tests {
             ("garbage", UpdateState::Failed),
             ("", UpdateState::Failed),
         ] {
-            apply(&mut session, Message::UpdateChecked(Ok(tag.into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok(tag.into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("expected ready tabs");
             };
@@ -13942,7 +15083,10 @@ mod tests {
             assert!(session.settings().open);
             apply(&mut session, Message::RotateView);
             assert_eq!(active_ready(&session).view_rotation, 0);
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("expected ready tabs");
             };
@@ -13976,7 +15120,10 @@ mod tests {
             );
             assert_eq!(tabs.settings.update, UpdateState::Checking);
             session.finish_open(Ok(second));
-            apply(&mut session, Message::UpdateChecked(Ok("v0.4.0".into())));
+            apply(
+                &mut session,
+                Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
+            );
             let Session::Ready(tabs) = &session else {
                 panic!("external delivery must open a new tab");
             };
@@ -23617,6 +24764,270 @@ mod tests {
                 .as_deref()
                 .is_some_and(|status| status.contains("indisponível")),
             "avisa pela linha de status"
+        );
+    }
+
+    /// CLA-85: o hit chega à folha — o bitmap que a view desenha — e a glifa
+    /// sob ele continua legível, no hit comum e no hit atual. Antes do conserto
+    /// a tinta era um `frame.fill` opaco no canvas e a medida era outra:
+    /// `guia-folio.pdf`, busca "leitor", escala 2×, 954 px de hit com 0 px de
+    /// tinta (1,00:1) e 444 px de hit atual também chapados.
+    #[test]
+    fn search_hit_is_painted_on_the_sheet_and_keeps_the_glyph() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::SearchChanged("leitor".into()));
+
+        // (px de tinta, contraste glifa × fundo do hit, fundo do hit × papel)
+        let measure = |session: &mut Session| -> Option<(usize, f32, f32)> {
+            let Session::Ready(tabs) = session else {
+                return None;
+            };
+            let ready = tabs.active_mut();
+            let page = PageNo::first();
+            let hit = *ready.search.hits().iter().find(|h| h.page == page)?;
+            let scale = Scale::from_factor(2.0);
+            let mut surface = ready.engine.render(page, scale, 0).expect("render");
+            ready.paint_sheet(page, 0, &mut surface);
+            let [x, y, w, h] = display_rect(
+                hit.quad,
+                ready.media(page),
+                0,
+                surface.bitmap.width as f32,
+                surface.bitmap.height as f32,
+            );
+            let px = |row: u32, col: u32| {
+                let i = (row * surface.bitmap.width + col) as usize * 4;
+                iced::Color::from_rgb8(
+                    surface.bitmap.rgba[i],
+                    surface.bitmap.rgba[i + 1],
+                    surface.bitmap.rgba[i + 2],
+                )
+            };
+            let mut tint = iced::Color::WHITE;
+            let mut seen = 0usize;
+            let mut darkest = 1.0f32;
+            let mut ink = 0usize;
+            for row in y as u32..(y + h) as u32 {
+                for col in x as u32..(x + w) as u32 {
+                    let p = px(row, col);
+                    // O fundo do hit é a cor mais comum do retângulo: o papel
+                    // e a glifa são casos raros.
+                    let count = (y as u32..(y + h) as u32)
+                        .flat_map(|r| (x as u32..(x + w) as u32).map(move |c| (r, c)))
+                        .filter(|&(r, c)| px(r, c) == p)
+                        .count();
+                    if count > seen {
+                        seen = count;
+                        tint = p;
+                    }
+                }
+            }
+            let on_tint = crate::kiri::luminance(tint);
+            // Glyph ink is ~40% darker than the tint: on a pastel hit the
+            // paper-tinted pixels sit at 0.6–0.9 and the letters at 0.01–0.2.
+            for row in y as u32..(y + h) as u32 {
+                for col in x as u32..(x + w) as u32 {
+                    let l = crate::kiri::luminance(px(row, col));
+                    if l < on_tint * 0.5 {
+                        ink += 1;
+                        darkest = darkest.min(l);
+                    }
+                }
+            }
+            Some((
+                ink,
+                crate::kiri::ratio(on_tint, darkest),
+                crate::kiri::ratio(on_tint, crate::kiri::luminance(iced::Color::WHITE)),
+            ))
+        };
+
+        let (ink, on_hit, over_paper) = measure(&mut session).expect("hit na página 1");
+        assert!(ink >= 40, "{ink} px de tinta sob o hit: a palavra some");
+        assert!(
+            on_hit >= 4.5,
+            "glifa sob o hit em {on_hit:.2}:1, abaixo de 4,5:1"
+        );
+        assert!(
+            over_paper >= 1.2,
+            "o hit não pinta o papel: a folha saiu como se não houvesse busca"
+        );
+
+        // A folha em cache carrega o hit: Enter muda o hit atual, a impressão
+        // digital muda e a superfície antiga (sem a tinta do atual) não vale.
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        let ready = tabs.active_mut();
+        let scale = Scale::from_factor(2.0);
+        let surface = ready
+            .engine
+            .render(PageNo::first(), scale, 0)
+            .expect("render");
+        ready.cache_surface(PageNo::first(), scale, 0, surface);
+        assert!(
+            ready.surface(PageNo::first(), scale).is_some(),
+            "folha guardada"
+        );
+        apply(&mut session, Message::SearchSubmit);
+        let Session::Ready(tabs) = &session else {
+            unreachable!()
+        };
+        assert!(
+            tabs.active().surface(PageNo::first(), scale).is_none(),
+            "o hit atual mudou e a folha em cache continua a antiga"
+        );
+        // O hit atual é o mesmo retângulo, com a tinta âmbar: a glifa também
+        // tem que ler.
+        let (ink, on_hit, _) = measure(&mut session).expect("hit atual");
+        assert!(
+            ink >= 40,
+            "{ink} px de tinta sob o hit atual: a palavra some"
+        );
+        assert!(
+            on_hit >= 4.5,
+            "glifa sob o hit atual em {on_hit:.2}:1, abaixo de 4,5:1"
+        );
+    }
+
+    /// CLA-85: o hit da busca é tinta no bitmap da página, e a glifa sob ele
+    /// continua legível. A medida é do que o leitor vê: os pixels da folha
+    /// depois do multiply que o cache aplica.
+    ///
+    /// Antes (`frame.fill` opaco no canvas, `guia-folio.pdf`, busca "leitor",
+    /// escala 2×): 444 px no retângulo do hit, 0 px de tinta — o retângulo
+    /// chapado cobria a palavra, 1,00:1 de contraste. É o mesmo erro que o
+    /// CLA-64 já tinha corrigido para o highlight, que a busca não usava.
+    #[test]
+    fn search_hit_is_multiplied_into_the_sheet_and_the_glyph_stays_readable() {
+        let media = MediaBox {
+            width: 100.0,
+            height: 100.0,
+        };
+        // Folha branca com um "texto": barras escuras dentro do quad do hit
+        // (espaço do papel, 1 px = 1 pt), como a glifa que o Pdfium rasteriza.
+        let glyph = |x: u32| if x % 8 < 4 { 26 } else { 255 };
+        let mut bitmap = Bitmap {
+            width: 100,
+            height: 100,
+            rgba: vec![255; 100 * 100 * 4],
+        };
+        for y in 40..60 {
+            for x in 10..90 {
+                let i = (y * 100 + x) as usize * 4;
+                let ink = glyph(x);
+                bitmap.rgba[i..i + 3].copy_from_slice(&[ink, ink, ink]);
+            }
+        }
+        // Quad do hit no espaço da página (Y para cima): tela em 10..90 × 40..60.
+        let quad = Quad::from_rect(10.0, 40.0, 90.0, 60.0);
+        let tokens = crate::kiri::Tokens::for_theme(Theme::Light, Lang::Pt);
+
+        let paint = |current: bool| {
+            let mut sheet = bitmap.clone();
+            let (r, g, b) = crate::kiri::search_hit_ink(tokens, current);
+            multiply_highlights(&mut sheet, media, 0, &[(r, g, b, quad)], (100, 100), (0, 0));
+            sheet
+        };
+        let grayscale = |px: &[u8]| iced::Color::from_rgb8(px[0], px[1], px[2]);
+        let paper = crate::kiri::luminance(iced::Color::WHITE);
+
+        for current in [false, true] {
+            let sheet = paint(current);
+            let mut ink = Vec::new();
+            let mut bg = 0.0f32;
+            for y in 40..60 {
+                for x in 10..90 {
+                    let i = (y * 100 + x) as usize * 4;
+                    let l = crate::kiri::luminance(grayscale(&sheet.rgba[i..i + 4]));
+                    bg = bg.max(l);
+                    if l < 0.5 {
+                        ink.push(l);
+                    }
+                }
+            }
+            // Metade do retângulo é glifa (o "texto" sintético): o hit não
+            // pode apagar a palavra.
+            assert!(
+                ink.len() * 4 >= 1600,
+                "página {current}: {} px de tinta sob o hit, a palavra sumiu",
+                ink.len()
+            );
+            let on_hit = crate::kiri::ratio(bg, ink.iter().cloned().fold(1.0f32, f32::min));
+            assert!(
+                on_hit >= 4.5,
+                "página {current}: glifa sob o hit em {on_hit:.2}:1, abaixo de 4,5:1"
+            );
+            // A tinta tem que aparecer: o hit pinta o papel, não o deixa branco.
+            assert!(
+                crate::kiri::ratio(bg, paper) >= 1.2,
+                "página {current}: hit indistinguível do papel"
+            );
+        }
+        // O hit atual se separa do resto pelo matiz, não por escurecer a
+        // glifa: as duas tintas ficam a ~33 de distância perceptual (ΔE) no
+        // papel, com a luz quase igual (1,1:1).
+        let hit = crate::kiri::search_hit_ink(tokens, false);
+        let current = crate::kiri::search_hit_ink(tokens, true);
+        let d = |a: u8, b: u8| (f32::from(a) - f32::from(b)).powi(2);
+        let apart = (d(hit.0, current.0) + d(hit.1, current.1) + d(hit.2, current.2)).sqrt();
+        assert!(
+            apart >= 60.0,
+            "o hit atual some no meio dos hits: {apart:.0} de distância RGB"
+        );
+    }
+    /// CLA-85, achado do revisor: em zoom de recorte a folha em cache é um
+    /// tile, e a busca muda a impressão digital sem mudar o raster. O tile
+    /// velho tem que continuar servindo a moldura — senão cada tecla digitada
+    /// trocava a página pelo "Renderizando página…".
+    #[test]
+    fn stale_tile_keeps_the_sheet_on_screen_while_the_hit_set_changes() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        let ready = tabs.active_mut();
+        let page = PageNo::first();
+        // Zoom em que a página inteira não cabe no teto do bitmap: o render
+        // vira recorte da moldura.
+        ready.zoom = Zoom::Manual(ZoomFactor::new(5.0));
+        let scale = ready.page_scale(page);
+        let region = ready.pane_region(page, scale, 0).expect("recorte");
+        let surface = PageSurface {
+            bitmap: Bitmap {
+                width: region.width,
+                height: region.height,
+                rgba: vec![255; (region.width * region.height * 4) as usize],
+            },
+            scale,
+            region: Some(region),
+        };
+        let marks = ready.marks_fingerprint(page);
+        ready.surfaces.insert(page, scale, 0, marks, surface);
+        assert!(ready.page_surface(page).is_some(), "tile na tela");
+
+        apply(&mut session, Message::SearchChanged("leitor".into()));
+        let Session::Ready(tabs) = &session else {
+            unreachable!()
+        };
+        let ready = tabs.active();
+        assert_ne!(
+            ready.marks_fingerprint(page),
+            marks,
+            "a busca mudou a tinta"
+        );
+        assert!(
+            ready.page_surface(page).is_some(),
+            "o tile velho sumiu da tela: a página pisca a cada tecla"
+        );
+        assert!(
+            ready.surface(page, scale).is_none(),
+            "a superfície antiga não vale como atual: o próximo render repinta"
         );
     }
 }
