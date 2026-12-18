@@ -59,8 +59,8 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Cartão de nota | `view.rs:2304 note_card` | §5 Diálogos | fila (lote 4) |
 | Painel de assinaturas | `view.rs:5521 signatures_panel`, `kiri.rs:2197 sheet_action_style` | §5 Diálogos | fila (lote 4) |
 | Ação primária de painel (CTA) | `kiri.rs:1136 panel_primary_style` | §5 Botões | fila (lote 2) |
-| Ação primária do HUD | `kiri.rs:1109 hud_primary_style` | §5 Botões | fila (lote 2) |
-| Ação secundária ghost | `kiri.rs:1164 hud_ghost_style` | §5 Botões | fila (lote 2) |
+| Ação primária do HUD | `ui/action.rs` (`primary`, `spec`), migrado de `view.rs` + `kiri::hud_primary_style` (segue no `settings_pill`) | §5 Botões | **lote 2** |
+| Ação secundária ghost | `ui/action.rs` (`ghost`, `spec`), migrado de `view.rs` + `kiri::hud_ghost_style` (segue no `settings_pill`) | §5 Botões | **lote 2** |
 | Barra de carregamento | `view.rs:5954 loading_bar`, `view.rs:5980 sweep_x_eased` | §5 Progresso | fila (lote 4) |
 | Pontos de envio | `view.rs:6005 sending_dots` | §5 Progresso | fila (lote 4) |
 | Skeleton de abertura | `view.rs:6077 skeleton_line` | §5 Diálogos | fila (lote 4) |

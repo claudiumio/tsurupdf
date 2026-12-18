@@ -2968,26 +2968,24 @@ fn print_footer(
         text(t.lang.pick("Imprimir", "Print")).size(13).into()
     };
     let secondary = |label: &'static str, message: Message| {
-        button(text(label).size(13))
-            .padding(Padding::from([8, 12]))
-            .style(kiri::hud_ghost_style(t))
+        crate::ui::action::ghost(t, text(label).size(13))
             .on_press_maybe((!busy).then_some(message))
+            .view()
     };
     let actions = row![
         Space::new().width(Length::Fill),
         // «Abrir PDF» espera a mesma origem da prévia: com as marcações ainda
         // em preparo, o PDF aberto sairia de outro documento.
-        button(text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
-            .padding(Padding::from([8, 12]))
-            .style(kiri::hud_ghost_style(t))
-            .on_press_maybe((!busy && !marks_pending).then_some(Message::PrintOpenPdf)),
+        crate::ui::action::ghost(t, text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
+            .on_press_maybe((!busy && !marks_pending).then_some(Message::PrintOpenPdf))
+            .view(),
         secondary(t.lang.pick("Cancelar", "Cancel"), Message::ClosePrintDialog),
         // Sem impressora ou com intervalo inválido o botão não age: sai do
         // acento para superfície neutra, para não parecer o CTA da tela.
-        button(primary)
-            .padding(Padding::from([8, 12]))
-            .style(kiri::panel_primary_style(t, busy))
-            .on_press_maybe((!busy && can_submit).then_some(Message::PrintSubmit)),
+        crate::ui::action::primary(t, primary)
+            .busy(busy)
+            .on_press_maybe((!busy && can_submit).then_some(Message::PrintSubmit))
+            .view(),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -3141,10 +3139,9 @@ fn note_card(draft: &NoteDraft, t: Tokens) -> Element<'_, Message> {
                         .on_press(Message::NoteCancel),
                 )
                 .push(
-                    button(text(t.lang.pick("Salvar", "Save")).size(13))
-                        .padding(Padding::from([8, 12]))
-                        .style(kiri::hud_primary_style(t))
-                        .on_press_maybe(can_save.then_some(Message::NoteSave)),
+                    crate::ui::action::primary(t, text(t.lang.pick("Salvar", "Save")).size(13))
+                        .on_press_maybe(can_save.then_some(Message::NoteSave))
+                        .view(),
                 ),
         ]
         .spacing(8),
@@ -3306,36 +3303,34 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     if ready.discard_ask {
         buttons = buttons
             .push(
-                button(text(lang.pick("Cancelar", "Cancel")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::RecoveryDiscardAsk(false)),
+                crate::ui::action::ghost(t, text(lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::RecoveryDiscardAsk(false))
+                    .view(),
             )
             .push(
-                button(text(lang.pick("Descartar", "Discard")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::RecoveryDiscardConfirm),
+                crate::ui::action::primary(t, text(lang.pick("Descartar", "Discard")).size(13))
+                    .on_press(Message::RecoveryDiscardConfirm)
+                    .view(),
             );
     } else {
         buttons = buttons.push(
-            button(text(lang.pick("Decidir depois", "Decide later")).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::RecoveryLater),
+            crate::ui::action::ghost(
+                t,
+                text(lang.pick("Decidir depois", "Decide later")).size(13),
+            )
+            .on_press(Message::RecoveryLater)
+            .view(),
         );
         buttons = buttons.push(
-            button(text(lang.pick("Descartar", "Discard")).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::RecoveryDiscardAsk(true)),
+            crate::ui::action::ghost(t, text(lang.pick("Descartar", "Discard")).size(13))
+                .on_press(Message::RecoveryDiscardAsk(true))
+                .view(),
         );
         if restorable {
             buttons = buttons.push(
-                button(text(lang.pick("Restaurar", "Restore")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::RecoveryRestore),
+                crate::ui::action::primary(t, text(lang.pick("Restaurar", "Restore")).size(13))
+                    .on_press(Message::RecoveryRestore)
+                    .view(),
             );
         }
     }
@@ -3390,22 +3385,21 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .size(13),
         );
         buttons = buttons.push(
-            button(text(start_over).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::PositionDismiss),
+            crate::ui::action::ghost(t, text(start_over).size(13))
+                .on_press(Message::PositionDismiss)
+                .view(),
         );
         buttons = buttons.push(
-            button(
+            crate::ui::action::primary(
+                t,
                 text(format!(
                     "{} {page}",
                     lang.pick("Retomar na página", "Resume at page")
                 ))
                 .size(13),
             )
-            .padding(Padding::from([8, 12]))
-            .style(kiri::hud_primary_style(t))
-            .on_press(Message::PositionResume(0)),
+            .on_press(Message::PositionResume(0))
+            .view(),
         );
     } else {
         body = body.push(
@@ -3422,7 +3416,8 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .enumerate()
         {
             body = body.push(
-                button(
+                crate::ui::action::ghost(
+                    t,
                     text(format!(
                         "{} — {} {}",
                         path.display(),
@@ -3432,16 +3427,14 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
                     .size(12),
                 )
                 .width(Length::Fill)
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::PositionResume(index)),
+                .on_press(Message::PositionResume(index))
+                .view(),
             );
         }
         buttons = buttons.push(
-            button(text(start_over).size(13))
-                .padding(Padding::from([8, 12]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::PositionDismiss),
+            crate::ui::action::ghost(t, text(start_over).size(13))
+                .on_press(Message::PositionDismiss)
+                .view(),
         );
     }
     container(body.push(buttons))
@@ -4609,18 +4602,18 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
             .size(13),
             row![
                 Space::new().width(Length::Fill),
-                button(text(t.lang.pick("Cancelar", "Cancel")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::CloseCancel),
-                button(text(t.lang.pick("Descartar", "Discard")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::CloseDiscard),
-                button(text(t.lang.pick("Salvar cópia", "Save copy")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::CloseSave),
+                crate::ui::action::ghost(t, text(t.lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::CloseCancel)
+                    .view(),
+                crate::ui::action::ghost(t, text(t.lang.pick("Descartar", "Discard")).size(13))
+                    .on_press(Message::CloseDiscard)
+                    .view(),
+                crate::ui::action::primary(
+                    t,
+                    text(t.lang.pick("Salvar cópia", "Save copy")).size(13)
+                )
+                .on_press(Message::CloseSave)
+                .view(),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -4756,14 +4749,15 @@ fn save_warning_card(t: Tokens) -> Element<'static, Message> {
             .size(13),
             row![
                 Space::new().width(Length::Fill),
-                button(text(t.lang.pick("Voltar", "Back")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_ghost_style(t))
-                    .on_press(Message::SaveCopyCancelled),
-                button(text(t.lang.pick("Salvar mesmo assim", "Save anyway")).size(13))
-                    .padding(Padding::from([8, 12]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::SaveCopyConfirmed),
+                crate::ui::action::ghost(t, text(t.lang.pick("Voltar", "Back")).size(13))
+                    .on_press(Message::SaveCopyCancelled)
+                    .view(),
+                crate::ui::action::primary(
+                    t,
+                    text(t.lang.pick("Salvar mesmo assim", "Save anyway")).size(13)
+                )
+                .on_press(Message::SaveCopyConfirmed)
+                .view(),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -5152,10 +5146,10 @@ fn open_bar(tabs_open: bool, t: Tokens) -> Element<'static, Message> {
                 ]
                 .spacing(4),
                 Space::new().width(Length::Fill),
-                button(text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
-                    .padding(Padding::from([6, 14]))
-                    .style(kiri::hud_primary_style(t))
-                    .on_press(Message::PickFile),
+                crate::ui::action::primary(t, text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
+                    .size(crate::ui::Size::Regular)
+                    .on_press(Message::PickFile)
+                    .view(),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
@@ -5391,17 +5385,17 @@ fn disk_stale_row(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     .align_y(Alignment::Center);
     if ready.marks_dirty() || ready.note_draft.is_some() {
         row = row.push(
-            button(text(t.lang.pick("Salvar cópia", "Save copy")).size(13))
-                .padding(Padding::from([4, 10]))
-                .style(kiri::hud_ghost_style(t))
-                .on_press(Message::SaveCopyRequested),
+            crate::ui::action::ghost(t, text(t.lang.pick("Salvar cópia", "Save copy")).size(13))
+                .size(crate::ui::Size::Mini)
+                .on_press(Message::SaveCopyRequested)
+                .view(),
         );
     }
     row.push(
-        button(text(t.lang.pick("Recarregar", "Reload")).size(13))
-            .padding(Padding::from([4, 10]))
-            .style(kiri::hud_primary_style(t))
-            .on_press(Message::ReloadDisk),
+        crate::ui::action::primary(t, text(t.lang.pick("Recarregar", "Reload")).size(13))
+            .size(crate::ui::Size::Mini)
+            .on_press(Message::ReloadDisk)
+            .view(),
     )
     .into()
 }
