@@ -1399,23 +1399,31 @@ impl PaletteItem {
         Self::Action { id, title, hint }
     }
 
-    pub(crate) fn title(&self) -> &str {
+    /// Nome do arquivo como `to_string_lossy`: nome não-UTF-8 (válido no
+    /// Linux) continua legível e buscável na paleta, em vez de virar linha em
+    /// branco (D-U4-2).
+    pub(crate) fn title(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            Self::Action { title, .. } => title,
-            Self::DocHit { excerpt, .. } | Self::GlobalHit { excerpt, .. } => excerpt,
-            Self::OutlineRow { title, .. } => title,
-            Self::Recent { path } | Self::File { path } => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .or_else(|| path.as_os_str().to_str())
-                .unwrap_or(""),
+            Self::Action { title, .. } => std::borrow::Cow::Borrowed(title),
+            Self::DocHit { excerpt, .. } | Self::GlobalHit { excerpt, .. } => {
+                std::borrow::Cow::Borrowed(excerpt)
+            }
+            Self::OutlineRow { title, .. } => std::borrow::Cow::Borrowed(title),
+            Self::Recent { path } | Self::File { path } => std::borrow::Cow::Owned(
+                path.file_name()
+                    .unwrap_or_else(|| path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             Self::AnnotHit {
                 note,
                 excerpt,
                 label,
                 ..
-            } => note.as_deref().or(excerpt.as_deref()).unwrap_or(label),
-            Self::BookmarkHit { label, .. } => label,
+            } => {
+                std::borrow::Cow::Borrowed(note.as_deref().or(excerpt.as_deref()).unwrap_or(label))
+            }
+            Self::BookmarkHit { label, .. } => std::borrow::Cow::Borrowed(label),
         }
     }
 
@@ -1508,11 +1516,16 @@ struct AnnotEntry {
 }
 
 impl AnnotEntry {
-    fn doc_name(&self) -> &str {
-        self.path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
+    /// Mesmo tratamento do título da paleta: `to_string_lossy`, nunca vazio
+    /// para um nome válido no sistema de arquivos (D-U4-2).
+    fn doc_name(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(
+            self.path
+                .file_name()
+                .unwrap_or_else(|| self.path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 
@@ -1590,7 +1603,7 @@ impl PaletteState {
                     .filter(|id| !home || id.on_home())
                     .map(|id| PaletteItem::action(id, lang))
                     .filter_map(|item| {
-                        palette_match(query, item.title())
+                        palette_match(query, &item.title())
                             .map(|score| (score, SourceRank::Action, item))
                     })
                     .collect();
@@ -1766,7 +1779,7 @@ impl PaletteContext {
             .iter()
             .filter_map(|path| {
                 let recent = PaletteItem::Recent { path: path.clone() };
-                palette_match(query, recent.title())
+                palette_match(query, &recent.title())
                     .map(|score| (score, SourceRank::Recent, recent))
             })
             .collect()
@@ -1778,7 +1791,7 @@ impl PaletteContext {
             .iter()
             .filter_map(|path| {
                 let file = PaletteItem::File { path: path.clone() };
-                palette_match(query, file.title()).map(|score| (score, SourceRank::File, file))
+                palette_match(query, &file.title()).map(|score| (score, SourceRank::File, file))
             })
             .collect()
     }
@@ -3104,9 +3117,8 @@ fn print_job_title(ready: &Ready) -> String {
         .source
         .path()
         .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("documento")
-        .to_string()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "documento".into())
 }
 
 /// Puro: o documento tem assinatura digital que a cópia marcada invalidaria?
@@ -6077,11 +6089,13 @@ impl Session {
             }
             Message::OsThemeQueried(os_dark) => {
                 // Só vale enquanto a preferência continua `Sistema`: a pessoa
-                // pode ter escolhido claro/escuro no meio da consulta.
+                // pode ter escolhido claro/escuro no meio da consulta. Sem
+                // resposta (`None`, portal e gsettings mudos) o Sistema aplica
+                // o default dele — senão sair de Claro para Sistema deixaria a
+                // janela clara até reiniciar, com a preferência dizendo outra
+                // coisa.
                 if self.settings().theme_pref == ThemePref::System {
-                    if let Some(dark) = os_dark {
-                        self.set_theme(resolve_theme(ThemePref::System, Some(dark)));
-                    }
+                    self.set_theme(resolve_theme(ThemePref::System, os_dark));
                 }
                 Task::none()
             }
@@ -13540,9 +13554,13 @@ mod tests {
         apply(&mut session, Message::OpenPalette);
         apply(&mut session, Message::PaletteQuery("open".into()));
         let palette = home_palette(&session).expect("paleta aberta");
-        let titles: Vec<&str> = palette.items().iter().map(|item| item.title()).collect();
+        let titles: Vec<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
         assert!(
-            titles.contains(&"Open PDF…"),
+            titles.iter().any(|title| title == "Open PDF…"),
             "títulos das ações seguem o idioma da sessão: {titles:?}"
         );
     }
@@ -14323,7 +14341,11 @@ mod tests {
             apply(&mut session, Message::OsThemeQueried(Some(false)));
             assert_eq!(session.theme(), Theme::Dark);
 
-            // Sem resposta (portal e gsettings mudos) o `Sistema` segue escuro.
+            // Sem resposta (portal e gsettings mudos) o `Sistema` pinta o
+            // default dele: sair de Claro não deixa a janela clara com a
+            // preferência dizendo `Sistema`.
+            apply(&mut session, Message::SetTheme(ThemePref::Light));
+            assert_eq!(session.theme(), Theme::Light);
             apply(&mut session, Message::SetTheme(ThemePref::System));
             apply(&mut session, Message::OsThemeQueried(None));
             assert_eq!(session.theme(), Theme::Dark);
@@ -23659,11 +23681,19 @@ mod tests {
             }
         }
         let mut palette = PaletteState::fresh(PaletteContext::default());
-        let refreshed: HashSet<&str> = palette.items().iter().map(|item| item.title()).collect();
-        assert_eq!(refreshed, titles);
+        let refreshed: HashSet<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
+        assert_eq!(refreshed, titles.iter().map(|t| t.to_string()).collect());
         palette.set_query(String::new());
-        let again: HashSet<&str> = palette.items().iter().map(|item| item.title()).collect();
-        assert_eq!(again, titles);
+        let again: HashSet<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
+        assert_eq!(again, titles.iter().map(|t| t.to_string()).collect());
     }
 
     #[test]
@@ -23677,7 +23707,11 @@ mod tests {
         assert_eq!(palette_match("   ", "qualquer"), Some(0));
         let mut palette = PaletteState::fresh(PaletteContext::default());
         palette.set_query("im".into());
-        let titles: Vec<&str> = palette.items().iter().map(|item| item.title()).collect();
+        let titles: Vec<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
         assert_eq!(
             titles,
             vec!["Diminuir zoom", "Imprimir…", "Salvar cópia com marcações…",]
@@ -23797,16 +23831,23 @@ mod tests {
         match &session {
             Session::Ready(tabs) => {
                 let palette = tabs.palette().expect("aberta");
-                let titles: Vec<&str> = palette.items().iter().map(|item| item.title()).collect();
+                let titles: Vec<String> = palette
+                    .items()
+                    .iter()
+                    .map(|item| item.title().into_owned())
+                    .collect();
                 for expect in ["A", "A1", "A2", "B", "outro.pdf", "terceiro.pdf"] {
-                    assert!(titles.contains(&expect), "falta {expect} em {titles:?}");
+                    assert!(
+                        titles.iter().any(|title| title == expect),
+                        "falta {expect} em {titles:?}"
+                    );
                 }
                 let current_name = current
                     .file_name()
                     .and_then(|name| name.to_str())
                     .expect("nome do fixture");
                 assert!(
-                    !titles.contains(&current_name),
+                    !titles.iter().any(|title| title == current_name),
                     "atual vazou para recents: {titles:?}"
                 );
                 assert_eq!(
@@ -23834,12 +23875,12 @@ mod tests {
         apply(&mut session, Message::PaletteQuery("a1".into()));
         match &session {
             Session::Ready(tabs) => {
-                let titles: Vec<&str> = tabs
+                let titles: Vec<String> = tabs
                     .palette()
                     .expect("aberta")
                     .items()
                     .iter()
-                    .map(|item| item.title())
+                    .map(|item| item.title().into_owned())
                     .collect();
                 assert_eq!(titles, vec!["A1"]);
             }
@@ -23848,12 +23889,12 @@ mod tests {
         apply(&mut session, Message::PaletteQuery("atas".into()));
         match &session {
             Session::Ready(tabs) => {
-                let titles: Vec<&str> = tabs
+                let titles: Vec<String> = tabs
                     .palette()
                     .expect("aberta")
                     .items()
                     .iter()
-                    .map(|item| item.title())
+                    .map(|item| item.title().into_owned())
                     .collect();
                 // "atas" casa o recent por substring e a ação de escopo por
                 // subsequência (a, t, a, s em "Marcações em todos os PDFs abertos").
@@ -25245,7 +25286,7 @@ mod tests {
     fn annot_titles(items: Vec<(u8, SourceRank, PaletteItem)>) -> Vec<String> {
         items
             .into_iter()
-            .map(|(_, _, item)| item.title().to_owned())
+            .map(|(_, _, item)| item.title().into_owned())
             .collect()
     }
 
@@ -25805,6 +25846,224 @@ mod tests {
         assert!(
             ready.surface(page, scale).is_none(),
             "a superfície antiga não vale como atual: o próximo render repinta"
+        );
+    }
+
+    // ============================================================
+    // Candidatos U4 (CLA-122) — lacunas de teste da frente Linux:
+    // cold start, vários PDFs, PDFs grandes e nome não-UTF-8.
+    // ============================================================
+
+    /// PDF cru com `pages` páginas vazias e um único stream de conteúdo
+    /// compartilhado: fixture sintética para medir o custo de abertura sem
+    /// depender de `public/samples` (que é somente leitura).
+    fn synthetic_pdf(pages: usize) -> Vec<u8> {
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", i + 4)).collect();
+        let mut body = String::from("%PDF-1.4\n");
+        let mut offsets: Vec<usize> = Vec::new();
+        let mut push = |body: &mut String, num: usize, payload: String| {
+            offsets.push(body.len());
+            body.push_str(&format!("{num} 0 obj\n{payload}\nendobj\n"));
+        };
+        push(
+            &mut body,
+            1,
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        );
+        push(
+            &mut body,
+            2,
+            format!(
+                "<< /Type /Pages /Count {pages} /Kids [{}] >>",
+                kids.join(" ")
+            ),
+        );
+        push(
+            &mut body,
+            3,
+            "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+        );
+        for page in 0..pages {
+            push(
+                &mut body,
+                page + 4,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 3 0 R >>"
+                    .to_string(),
+            );
+        }
+        let xref_at = body.len();
+        let size = offsets.len() + 1;
+        body.push_str(&format!("xref\n0 {size}\n0000000000 65535 f \n"));
+        for offset in &offsets {
+            body.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        body.push_str(&format!(
+            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
+        ));
+        body.into_bytes()
+    }
+
+    /// O custo de abrir não cresce com a contagem de páginas: a sessão pede o
+    /// render da página visível e nada mais. Um PDF de 400 páginas é o que
+    /// separa "abre em 1 s" de "abre em 40 s" na primeira pintura.
+    #[test]
+    fn a_long_document_opens_without_touching_every_page() {
+        let pages = 400;
+        let bytes = synthetic_pdf(pages);
+        let path = std::env::temp_dir().join("u4-long.pdf");
+        if std::fs::write(&path, &bytes).is_err() {
+            return;
+        }
+        let doc =
+            match Document::from_bytes(OpenSource::Path(path.clone()), Arc::<[u8]>::from(bytes)) {
+                Ok(doc) => doc,
+                Err(OpenError::Engine(err)) if err.contains("Pdfium") => {
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                Err(err) => panic!("o PDF sintético não abriu: {}", err.message(Lang::Pt)),
+            };
+        assert_eq!(doc.page_count(), pages as u32);
+        let mut session = Session::Ready(Tabs::single(doc));
+        let _ = session.schedule_work();
+        let ready = ready_mut(&mut session);
+        let mut requested: Vec<u32> = ready.render_inflight.iter().map(|key| key.0).collect();
+        requested.sort_unstable();
+        assert_eq!(
+            requested,
+            vec![0],
+            "só a página visível é pedida na abertura"
+        );
+        assert!(
+            ready.pages.text.iter().all(Option::is_none),
+            "nenhum texto é extraído na abertura, em página nenhuma"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// O auto-reload (L41) vigia todas as abas, não a primeira: fechar uma aba
+    /// tira o arquivo da vigia, senão um arquivo que não está mais aberto
+    /// continua acordando o app a cada 2 s.
+    #[test]
+    fn disk_watch_covers_every_open_tab_and_drops_a_closed_one() {
+        let Some((first, dir_a)) = temp_copy_ready() else {
+            return;
+        };
+        let Some((second, dir_b)) = temp_copy_ready() else {
+            return;
+        };
+        let path_a = first.source.path().to_path_buf();
+        let path_b = second.source.path().to_path_buf();
+        let mut session = Session::Ready(Tabs::single(first));
+        let _ = session.begin_open(second.source.clone());
+        let _ = session.finish_open(Ok(second));
+        let watched: Vec<PathBuf> = session
+            .disk_watch()
+            .0
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(watched, vec![path_a.clone(), path_b], "N abas, N vigias");
+
+        apply(&mut session, Message::CloseTab(1));
+        let watched: Vec<PathBuf> = session
+            .disk_watch()
+            .0
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(watched, vec![path_a], "aba fechada sai da vigia");
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Com duas abas, mudar um arquivo só emite um tique e a linha de base
+    /// anda para o outro também: o app não volta a repintar sozinho.
+    #[test]
+    fn a_change_in_one_of_two_tabs_ticks_once() {
+        use iced::futures::StreamExt;
+        use std::time::Duration;
+
+        let Some((first, dir_a)) = temp_copy_ready() else {
+            return;
+        };
+        let Some((second, dir_b)) = temp_copy_ready() else {
+            return;
+        };
+        let path_a = first.source.path().to_path_buf();
+        let path_b = second.source.path().to_path_buf();
+        let watch = DiskWatch(vec![
+            (path_a, first.disk_identity),
+            (path_b.clone(), second.disk_identity),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime do teste");
+        let mut stream = Box::pin(disk_changes_with(&watch, Duration::from_millis(20)));
+        std::fs::write(&path_b, b"%PDF-1.4 mudou").unwrap();
+        let tick = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), stream.next()).await });
+        assert!(
+            matches!(tick, Ok(Some(Message::FileTick))),
+            "a aba alterada emite um tique: {tick:?}"
+        );
+        let again = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(120), stream.next()).await
+        });
+        assert!(again.is_err(), "arquivo parado não repete o tique");
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Nome de arquivo não-UTF-8 é aceito na CLI (L31), mas a linha da paleta
+    /// fica em branco: o título vira "" e o arquivo deixa de ser achável pelo
+    /// nome. `window_title` já usa `to_string_lossy`; a paleta não.
+    /// (Defeito reproduzido em 2026-12-18 no candidato do stack Linux.)
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_recent_stays_named_and_findable_in_the_palette() {
+        use std::os::unix::ffi::OsStringExt;
+        let recent = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/docs/relat\xf3rio.pdf".to_vec(),
+        ));
+        let mut session = Session::Empty(EmptyState {
+            recents: vec![recent],
+            cwd: Some(PathBuf::from("/docs")),
+            ..EmptyState::default()
+        });
+        apply(&mut session, Message::OpenPalette);
+        assert_eq!(
+            palette_kinds(home_palette(&session).expect("paleta aberta")),
+            ["action Abrir PDF…", "recent relat\u{FFFD}rio.pdf"],
+            "o recente aparece com o nome legível, não em branco"
+        );
+        apply(&mut session, Message::PaletteQuery("relat".into()));
+        assert_eq!(
+            palette_kinds(home_palette(&session).unwrap()),
+            ["recent relat\u{FFFD}rio.pdf"],
+            "o recente se acha pelo nome que a pessoa digita"
+        );
+
+        // A pasta aberta mostra o nome legível na lista (`FsEntry.name` é
+        // lossy); a linha da paleta não pode perder esse nome de novo.
+        let entry = FsEntry {
+            path: PathBuf::from(std::ffi::OsString::from_vec(
+                b"/docs/relat\xf3rio.pdf".to_vec(),
+            )),
+            name: "relat\u{FFFD}rio.pdf".into(),
+            is_dir: false,
+        };
+        let mut session = Session::Empty(EmptyState {
+            listing: vec![entry],
+            cwd: Some(PathBuf::from("/docs")),
+            ..EmptyState::default()
+        });
+        apply(&mut session, Message::OpenPalette);
+        assert_eq!(
+            palette_kinds(home_palette(&session).expect("paleta aberta")),
+            ["action Abrir PDF…", "file relat\u{FFFD}rio.pdf"],
+            "o PDF da pasta aparece nomeado, não em branco"
         );
     }
 }
