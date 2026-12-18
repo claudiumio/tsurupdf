@@ -39,9 +39,14 @@ gerado aqui é o arquivo que sobe, e o `pkgver` dele tem de casar com o
 `PKGBUILD`. Antes do publish, `omarchy pkg aur add tsurupdf-bin` não
 existe — a RPC do AUR devolve `resultcount: 0`.
 
-O `.SRCINFO` **não** é commitado antes do corte porque o sha do
-tarball ainda não existe; um `.SRCINFO` com sha marcador seria pior
-que a ausência dele.
+O `.SRCINFO` **está commitado** neste diretório desde o começo, gerado
+de um `PKGBUILD` cujo `sha256sums` é o marcador
+`REPLACE_WITH_RELEASE_SHA256`. Isso não atrapalha nada: `makepkg`
+ignora o `.SRCINFO` (ele serve à RPC do AUR e a quem lê o metadado sem
+baixar o pacote) e só lê o `PKGBUILD`. No corte os dois são regerados
+juntos — `updpkgsums` muda o `sha256sums` do `PKGBUILD` e
+`makepkg --printsrcinfo > .SRCINFO` reescreve o metadado com o sha
+real, no mesmo commit.
 
 ## arm64 (aarch64): não publicado
 
