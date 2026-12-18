@@ -20,7 +20,7 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Barra de ferramentas (três zonas) | `view.rs:642 topbar` | §5 Barra | fila (lote 2) |
 | Separador vertical da barra | `kiri.rs:692 vsep` | §5 Barra | fila (lote 2) |
 | Pílula do documento (título + caminho) | `view.rs:660`–`690` (dentro de `topbar`), `kiri.rs:1203 bar_doc_style` | §5 Barra | fila (lote 2) |
-| Badge de versão nova | `ui/badge.rs` (`spec`, `width`, `pill`), migrado de `view.rs update_badge` + `kiri.rs bar_mark_style` (removido) | §5 Barra | **lote 2** |
+| Badge de versão nova | `ui/badge.rs` (`spec`, `width`, `pill`), migrado de `view.rs update_badge` + `kiri.rs bar_mark_style` (removido) | §2.3 | **lote 2** |
 | Faixa de abas | `view.rs:4449 tab_strip`, `kiri.rs:617 TAB_PILL_HEIGHT`, `kiri.rs:620 TAB_STRIP_AIR` | §5 Abas | fila (lote 2) |
 | Aba (pílula ativa/inativa) | `kiri.rs:788 tab_pill_style`, `view.rs:4470`–`4490` | §5 Abas | fila (lote 2) |
 | Barra de progresso | `view.rs:3824 progress`, `kiri.rs:632 PROGRESS_HEIGHT` | §5 Progresso | fila (lote 4) |
@@ -166,6 +166,7 @@ tooltip::tip(
 | `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16 |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
+| `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/16: prefixo 600, tag 500; `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |
 
 Tabela de pintura (resumo): fantasma repousa transparente, `hover` no ponteiro, `line` pressionado, `accent_bg` + `accent` selecionado, `faint` desabilitado; primário é `accent` com `bg` de conteúdo; perigoso é `danger` com `page`; foco é anel de 2 px `accent` (o iced desenha a borda dentro do alvo).
 

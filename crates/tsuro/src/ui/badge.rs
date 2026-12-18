@@ -51,9 +51,11 @@ pub fn spec(metrics: Metrics) -> Spec {
 /// tabela de avanços que o iced desenha. `tag` entra num peso menor que o
 /// rótulo; sem tag, a pílula é só glifo + rótulo.
 ///
-/// A tabela soma avanços sem kerning; o iced compõe com kerning. Medido no
-/// desenho, a soma fica 1,1% curta, então a reserva arredonda 2% para cima —
-/// um orçamento curto empurraria a pílula do documento para fora do eixo.
+/// A tabela soma avanços sem kerning e o iced compõe com kerning, que só tira
+/// largura: medido no desenho, a soma sai 0,75% (SemiBold) a 1,7% (Medium)
+/// mais longa que o texto. Os 2% em cima disso são folga, não conserto de uma
+/// soma curta — um orçamento curto empurraria a pílula do documento para fora
+/// do eixo, e sobra aparece como ar, não como corte.
 pub fn width(label: &str, tag: Option<&str>) -> f32 {
     let spec = spec(Metrics::current());
     let text = width_px_at(label, spec.text, Weight::SemiBold)
@@ -142,7 +144,7 @@ impl<'a, M: Clone + 'static> Badge<'a, M> {
         let state = forced.unwrap_or(State::Rest);
         let disabled = matches!(state, State::Disabled) || (forced.is_none() && on_press.is_none());
         let ink = content(tokens, role, disabled);
-        let mut content = row![
+        let word = row![
             kiri::ori_icon(icon, spec.icon, ink.icon),
             iced::widget::text(label)
                 .size(spec.text)
@@ -151,15 +153,21 @@ impl<'a, M: Clone + 'static> Badge<'a, M> {
         ]
         .spacing(spec.gap)
         .align_y(iced::Alignment::Center);
-        if let Some(tag) = tag {
-            content = content.push(
+        // Linha interna própria: `Row` do iced tem um único `spacing`, e um
+        // `word_gap` aplicado na linha inteira encolheria o vão glifo→rótulo
+        // que `width` orça por `gap`.
+        let content = match tag {
+            Some(tag) => row![
+                word,
                 iced::widget::text(tag)
                     .size(spec.text)
                     .font(text_weight(Weight::Medium))
-                    .color(ink.tag),
-            );
-        }
-        let content = content.spacing(spec.word_gap);
+                    .color(ink.tag)
+            ]
+            .spacing(spec.word_gap)
+            .align_y(iced::Alignment::Center),
+            None => row![word],
+        };
 
         let style = move |_theme: &iced::Theme, status: button::Status| {
             let forced_status = match forced {
@@ -415,6 +423,11 @@ mod tests {
         );
         assert_eq!(style.border.width, 1.0);
         assert_eq!(style.border.color.a, 0.3, "anel de repouso a 30%");
+        assert_eq!(
+            style.border.radius,
+            kiri::radius(Radius::Pill).into(),
+            "a pílula do documento é `Pill`, não o raio 6 do botão"
+        );
     }
 
     #[test]
