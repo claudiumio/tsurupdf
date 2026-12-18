@@ -20,12 +20,12 @@ use crate::ui::{lift, mix, Size, State};
 /// escolher um deles. O padrão é o 32 do HUD e dos diálogos; a spec §9 pede
 /// "botões 28 pílula" para diálogo, e unificar os três numa medida só é decisão
 /// de design, não de migração.
-/// Os dois papéis que esta ação desenha. O `Role` do stack é maior que isso —
-/// e não pode vazar para cá: um `match` sobre ele obrigaria a inventar pintura
-/// para papéis que nenhum construtor cria, e um `_` faria o papel novo herdar a
-/// pintura do fantasma sem ninguém decidir.
+/// Os dois papéis que esta ação desenha — o vocabulário do `spec`. O `Role` do
+/// stack é maior que isso e não entra na pintura: um `match` sobre ele obrigaria
+/// a inventar pintura para papéis que nenhum construtor cria, e um `_` faria o
+/// papel novo herdar a pintura do fantasma sem ninguém decidir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Primary,
     Ghost,
 }
@@ -38,7 +38,7 @@ pub struct Spec {
     pub radius: f32,
 }
 
-fn spec(kind: Kind, size: Size) -> Spec {
+pub fn spec(kind: Kind, size: Size) -> Spec {
     let (height, pad_y, pad_x) = match size {
         Size::Mini => (24.0, 4.0, 10.0),
         Size::Regular => (28.0, 6.0, 14.0),
@@ -308,6 +308,31 @@ mod tests {
         );
     }
 
+    /// A banda do doc é 1,4:1–1,9:1 contra a superfície do próprio controle:
+    /// abaixo o glifo some, acima ele lê como habilitado. Os dois temas em
+    /// teste porque o `faint` do escuro e o do claro erram por lados opostos —
+    /// o escuro encosta no teto, o claro no piso.
+    #[test]
+    fn disabled_ink_holds_the_band_in_both_themes() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let t = tokens(theme);
+            let off = paint(
+                t,
+                Kind::Primary,
+                Size::Large,
+                false,
+                false,
+                button::Status::Disabled,
+            );
+            assert_eq!(off.background, Some(Background::Color(t.track)));
+            let band = contrast(off.text_color, t.track);
+            assert!(
+                (1.4..=1.9).contains(&band),
+                "{theme:?}: {band:.2}:1 fora da banda 1,4–1,9"
+            );
+        }
+    }
+
     fn luma(color: Color) -> f32 {
         let channel = |v: f32| {
             if v <= 0.04045 {
@@ -363,13 +388,6 @@ mod tests {
         );
         assert_eq!(off.background, Some(Background::Color(t.track)));
         assert_ne!(off.text_color, t.accent, "desligado não disputa o acento");
-        // A banda do doc é 1,4:1–1,9:1 contra a superfície do próprio
-        // controle: abaixo o glifo some, acima ele lê como habilitado.
-        let band = contrast(off.text_color, t.track);
-        assert!(
-            (1.4..=1.9).contains(&band),
-            "{band:.2}:1 fora da banda 1,4–1,9"
-        );
         let busy = paint(
             t,
             Kind::Primary,
