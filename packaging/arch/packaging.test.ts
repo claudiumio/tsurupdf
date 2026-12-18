@@ -334,6 +334,19 @@ describe.skipIf(!linux || !hasBash)("PKGBUILD Arch", () => {
     },
   );
 
+  // Achado do TSUR-121 no #291: o StartupWMClass apontava para o nome do
+  // binário (`TsuruPDF`), mas o app publica `WM_CLASS = "tsurupdf"` — o
+  // iced_winit usa o mesmo `application_id` no X11 e no Wayland. O launcher
+  // então nunca agrupava a janela pela entrada.
+  test("StartupWMClass do .desktop é o application_id que o app publica", () => {
+    const main = readFileSync(join(REPO, "crates/tsuro/src/main.rs"), "utf8");
+    const appId = main.match(/application_id:\s*"([^"]+)"/)?.[1];
+    expect(appId).toBe("tsurupdf");
+    const pattern = new RegExp(`^StartupWMClass=${appId}$`, "m");
+    expect(readFileSync(join(FIXTURES, "tsurupdf.desktop"), "utf8")).toMatch(pattern);
+    expect(readFileSync(join(REPO, "scripts", "bundle-linux.sh"), "utf8")).toMatch(pattern);
+  });
+
   test("package() recusa o sha marcador com mensagem legível", () => {
     // PKGBUILD real (marcador): package() tem de abortar nomeando o motivo.
     const root = mkdtempSync(join(tmpdir(), "tsuro-arch-guard-"));
