@@ -10,11 +10,43 @@ mod macos_window;
 mod native_open;
 
 fn main() -> iced::Result {
+    // Sem sessão gráfica o iced/winit panica com stack cru (exit 134);
+    // avisar em texto claro e sair 1 é o primeiro contato de quem roda
+    // o pacote Linux num terminal sem DISPLAY.
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+        if !has_display {
+            eprintln!(
+                "TsuruPDF: nenhuma sessão gráfica detectada (WAYLAND_DISPLAY e DISPLAY vazios). \
+                 Abra o aplicativo dentro de uma sessão Wayland ou X11."
+            );
+            std::process::exit(1);
+        }
+    }
     let session = match std::env::args().nth(1) {
         Some(path) => Session::open_path(PathBuf::from(path)),
         None => Session::empty(),
     };
     run(session)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_specific() -> iced::window::settings::PlatformSpecific {
+    // app_id Wayland casa com o basename do .desktop (tsurupdf.desktop):
+    // sem ele o compositor não agrupa a janela com o ícone do launcher.
+    // No X11 o winit usa o mesmo nome como WM_CLASS (instância/classe), então o
+    // StartupWMClass do .desktop tem de ser "tsurupdf" e não o nome do binário.
+    #[cfg(target_os = "linux")]
+    let settings = iced::window::settings::PlatformSpecific {
+        application_id: "tsurupdf".to_string(),
+        ..Default::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let settings = Default::default();
+    settings
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -32,6 +64,7 @@ fn run(session: Session) -> iced::Result {
     .default_font(tsuro::font::INTER)
     .window(iced::window::Settings {
         min_size: Some(iced::Size::new(tsuro::view::MIN_WINDOW_WIDTH, 0.0)),
+        platform_specific: platform_specific(),
         ..iced::window::Settings::default()
     })
     .exit_on_close_request(false)

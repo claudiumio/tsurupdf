@@ -1,0 +1,82 @@
+# TsuruPDF para Fedora/RHEL e openSUSE: o mesmo payload do PKGBUILD do
+# Arch, a partir do tarball da release. Nada é compilado aqui.
+# Requires diretos por soname (não por nome de pacote): o Fedora entrega
+# libcups.so.2 no cups-libs e o openSUSE no libcups2 — o soname é o
+# contrato portável entre as duas famílias. libglvnd.so.0 NÃO é usado:
+# o binário liga libGL.so.1 (o dispatch), e o soname do dispatcher não
+# é fornecido como capability nas duas famílias (provado em container:
+# Fedora resolve para libglvnd-glx, openSUSE não provê o soname).
+Name:           tsurupdf-bin
+Version:        @VERSION@
+Release:        @RELEASE@%{?dist}
+Summary:        Leitor de PDF rapido e leve (ler, anotar, marcar, imprimir)
+License:        MIT
+URL:            https://github.com/claudiumio/tsurupdf
+BuildArch:      x86_64
+ExclusiveArch:  x86_64
+Source0:        TsuruPDF-@VERSION@-x86_64.tar.xz
+# Preparatorio ate a 1.0: a fonte e o tarball do branch/CI (o bundle
+# copia o .tar.xz real para ca); na 1.0 o Source0 passa a URL da release.
+Provides:       tsurupdf = %{version}-%{release}
+# O rpmbuild auto-gera Requires a partir dos simbolos, inclusive versoes
+# WEAK de glibc (o binario pede GLIBC_2.39 so como weak). Filtra as
+# versionadas e declara explicitamente o piso FORTE medido no binario:
+# sem isso o pacote recusa glibc 2.36/2.38 onde o app roda.
+%global __requires_exclude ^libc[.]so[.]6[(]GLIBC_
+Requires:       libc.so.6(GLIBC_@GLIBC@)(64bit)
+Requires:       libcups.so.2()(64bit)
+Requires:       libgcc_s.so.1()(64bit)
+Requires:       libGL.so.1()(64bit)
+Requires:       libxkbcommon.so.0()(64bit)
+Requires:       libxkbcommon-x11.so.0()(64bit)
+Requires:       libwayland-client.so.0()(64bit)
+Requires:       libwayland-egl.so.1()(64bit)
+Requires:       libX11.so.6()(64bit)
+Requires:       libXcursor.so.1()(64bit)
+Requires:       libXi.so.6()(64bit)
+Recommends:     libEGL.so.1()(64bit)
+Suggests:       cups
+
+%description
+Um binario glibc-linked unico com libpdfium.so ao lado, sem rpath: o
+engine carrega a lib por caminho absoluto ao lado do executavel. Os
+Requires sao os NEEDED diretos do binario mais libxkbcommon-x11 (que so
+chega por dlopen e sem ela o app aborta no X11); o piso de glibc e a
+maior versao FORTE de simbolo exigida. GL/EGL e drivers mesa vao em
+Recommends, e o cups em Suggests: imprimir precisa de libcups, nao do
+daemon.
+
+%prep
+%setup -q -c -T
+tar -xJf %{SOURCE0} -C .
+mv TsuruPDF-*/ TsuruPDF-%{version}.dir/
+mv TsuruPDF-%{version}.dir/* .
+rmdir TsuruPDF-%{version}.dir
+mkdir -p usr/lib/tsurupdf usr/share/applications usr/share/icons/hicolor/512x512/apps usr/share/licenses/tsurupdf-bin usr/bin
+install -Dm755 TsuruPDF usr/lib/tsurupdf/TsuruPDF
+install -Dm644 libpdfium.so usr/lib/tsurupdf/libpdfium.so
+install -Dm644 LICENSE usr/share/licenses/tsurupdf-bin/LICENSE
+install -Dm644 tsurupdf.png usr/share/icons/hicolor/512x512/apps/tsurupdf.png
+install -Dm644 tsurupdf.desktop usr/share/applications/tsurupdf.desktop
+ln -sf /usr/lib/tsurupdf/TsuruPDF usr/bin/tsurupdf
+sed -i "s|^Exec=TsuruPDF|Exec=/usr/lib/tsurupdf/TsuruPDF|" usr/share/applications/tsurupdf.desktop
+grep -qx 'Exec=/usr/lib/tsurupdf/TsuruPDF %F' usr/share/applications/tsurupdf.desktop
+
+%build
+
+%install
+cp -a usr %{buildroot}/
+
+%files
+%defattr(-,root,root,-)
+# Os diretorios precisam de %dir: sem isso `dnf remove` deixa os dois vazios.
+%dir /usr/lib/tsurupdf
+%dir /usr/share/licenses/tsurupdf-bin
+/usr/bin/tsurupdf
+/usr/lib/tsurupdf/TsuruPDF
+/usr/lib/tsurupdf/libpdfium.so
+/usr/share/applications/tsurupdf.desktop
+/usr/share/icons/hicolor/512x512/apps/tsurupdf.png
+/usr/share/licenses/tsurupdf-bin/LICENSE
+
+%changelog

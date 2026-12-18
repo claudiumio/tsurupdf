@@ -223,8 +223,47 @@ jobs:
           path: dist/TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe
           if-no-files-found: error
 
+  linux:
+    needs: gate
+    if: needs.gate.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      # Deps de build do iced/wgpu (X11/Wayland) e do CUPS que a crate
+      # printers linka em unix (#[link(name = "cups")]).
+      - name: Dependências do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libcups2-dev python3-pil rpm
+      - uses: ./.github/actions/pdfium-test
+        with:
+          asset: pdfium-linux-x64.tgz
+          lib: libpdfium.so
+          dests: target/debug/deps target/debug
+      - name: Tarball
+        run: ./scripts/bundle-linux.sh
+      - name: Pacotes .deb/.rpm
+        run: |
+          ./scripts/bundle-linux-packages.sh "dist/TsuruPDF-"*"-x86_64-unknown-linux-gnu.tar.xz" dist
+          test -n "$(ls dist/*.deb 2>/dev/null)"
+          test -n "$(ls dist/*.rpm 2>/dev/null)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-tarball
+          path: dist/TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+          if-no-files-found: error
+
   publish:
-    needs: [gate, macos, windows]
+    needs: [gate, macos, windows, linux]
     # Só a main e tags publicam: um dispatch numa branch arbitrária executaria
     # `scripts/publish-release.sh` do ref disparado com token de escrita.
     if: needs.gate.outputs.publish == 'true' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')

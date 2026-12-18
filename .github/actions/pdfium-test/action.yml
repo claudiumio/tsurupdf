@@ -1,0 +1,53 @@
+name: Pdfium + testes
+description: >-
+  Baixa o pdfium (chromium/8179), planta a lib ao lado do binário de teste e
+  roda os gates do job: cargo test -p tsuro/tsuro-sign, testes do instalador
+  Bun e bancada visual. O gate pdfium_binds_when_ci_requires_it exige a lib
+  sob CI. Aplicado hoje aos jobs Linux de release.yml/nightly.yml (o bloco de
+  testes é idêntico nos dois); macOS/Windows são o follow-up registrado —
+  quando vierem, só entram asset/lib/dests novos, sem cópia do corpo.
+
+inputs:
+  asset:
+    description: "Asset do pdfium-binaries (ex.: pdfium-linux-x64.tgz)"
+    required: true
+  lib:
+    description: "Nome da lib dentro do asset (ex.: libpdfium.so)"
+    required: true
+  dests:
+    description: "Diretórios (separados por espaço) onde plantar a lib ao lado do teste"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Pdfium
+      shell: bash
+      env:
+        PDFIUM_RELEASE: chromium/8179
+        ASSET: ${{ inputs.asset }}
+        LIB: ${{ inputs.lib }}
+        DESTS: ${{ inputs.dests }}
+      run: |
+        curl -fsSL --max-time 180 -o pdfium.tgz \
+          "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/${ASSET}"
+        mkdir -p pdfium-extract
+        tar xzf pdfium.tgz -C pdfium-extract
+        FOUND="$(find pdfium-extract -name "$LIB" -type f | head -n 1)"
+        test -n "$FOUND"
+        cargo test -p tsuro --lib --no-run -- --test-threads=1
+        for dest in $DESTS; do
+          mkdir -p "$dest"
+          cp "$FOUND" "$dest/$LIB"
+        done
+    - name: Testes Rust
+      shell: bash
+      run: |
+        cargo test -p tsuro --lib -- --test-threads=1
+        cargo test -p tsuro-sign --lib
+    - name: Testes do instalador Bun
+      shell: bash
+      run: bun test scripts/install-tsuro
+    - name: Teste da bancada visual
+      shell: bash
+      run: bun test scripts/verify-toolbar.test.ts
