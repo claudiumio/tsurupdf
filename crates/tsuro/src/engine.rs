@@ -886,14 +886,23 @@ fn thumbnail_from_file(
     let height = bitmap.height() as u32;
     let mut rgba = bitmap.as_rgba_bytes();
     // Linhas de cima para baixo (truncar mantém o topo) e, em página mais
-    // larga que o cartão, as laterais ao meio. A prévia nunca fica mais larga
-    // que a proporção do cartão: uma prévia mais larga faz o `image::draw` do
-    // iced 0.13 abrir uma camada só para ela, e camada aninhada não herda o
-    // recorte de quem a contém — a miniatura sobe por cima da barra ao rolar
-    // o Início (CLA-105). Daí `floor`/`ceil`: a proporção nunca cai abaixo da
-    // do cartão.
-    let crop = ((width as f32 * aspect).floor() as u32).clamp(1, height);
-    let crop_w = ((crop as f32 / aspect).ceil() as u32).clamp(1, width);
+    // larga que o cartão, as colunas ao meio: a prévia fica com a proporção do
+    // cartão a menos de meio pixel, e o cartão a desenha com
+    // `ContentFit::Fill`, que não distorce nada visível. Com `Cover`, uma
+    // prévia de proporção diferente transborda o widget, o `image::draw` do
+    // iced 0.13 abre uma camada só para ela e camada aninhada não herda o
+    // recorte de quem a contém — a miniatura subia por cima da barra ao rolar
+    // o Início (CLA-105). A sobra ímpar das colunas deixa o recorte meio pixel
+    // à esquerda do centro, abaixo do que a reamostragem de 144 px mostra.
+    let tall = ((width as f32 * aspect).round() as u32).max(1);
+    let (crop_w, crop) = if tall <= height {
+        (width, tall)
+    } else {
+        (
+            ((height as f32 / aspect).round() as u32).clamp(1, width),
+            height,
+        )
+    };
     if crop_w < width {
         let left = (width - crop_w) / 2;
         let mut packed = Vec::with_capacity((crop_w * crop * 4) as usize);
@@ -1693,20 +1702,41 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_of_a_wide_page_is_cropped_to_the_card_aspect() {
-        let path =
-            std::env::temp_dir().join(format!("tsuro-thumb-wide-{}.pdf", std::process::id()));
-        std::fs::write(&path, synthetic_pdf(&[(960.0, 540.0, 0)])).expect("pdf temporário");
-        let thumb = PdfiumEngine::thumbnail(&path, 80, 0.75);
-        let _ = std::fs::remove_file(&path);
-        let Ok(thumb) = thumb else {
-            return; // sem Pdfium ao lado do binário de teste
-        };
-        // 960×540 pt a 80 px de largura = 80×45; a prévia fica 60×45 (4:3),
-        // com as laterais cortadas ao meio: nunca mais larga que o cartão
-        // (CLA-105).
-        assert_eq!((thumb.width, thumb.height), (60, 45));
-        assert!((thumb.width as f32 / thumb.height as f32) >= 1.0 / 0.75);
+    fn thumbnail_keeps_the_card_aspect_for_any_page_shape() {
+        // (largura, altura) da página em pt, largura pedida da prévia e o
+        // recorte esperado. Inclui alturas que não dividem por 3 (76 e 29),
+        // onde arredondar a proporção erra por menos de um pixel.
+        let cases = [
+            ((100.0, 200.0), 80, (80, 60)),
+            ((960.0, 540.0), 80, (60, 45)),
+            ((1440.0, 760.0), 144, (101, 76)),
+            ((2000.0, 400.0), 144, (39, 29)),
+        ];
+        // O cartão desenha a prévia com `ContentFit::Fill`, então a proporção
+        // da prévia só precisa chegar perto da do cartão (1%) para não
+        // distorcer; é esse o teste que o `Cover` antigo não tinha (CLA-105).
+        let card = 1.0 / 0.75;
+        for (index, ((page_w, page_h), width, expected)) in cases.iter().enumerate() {
+            let path = std::env::temp_dir()
+                .join(format!("tsuro-thumb-{}-{index}.pdf", std::process::id()));
+            std::fs::write(&path, synthetic_pdf(&[(*page_w, *page_h, 0)])).expect("pdf temporário");
+            let thumb = PdfiumEngine::thumbnail(&path, *width, 0.75);
+            let _ = std::fs::remove_file(&path);
+            let Ok(thumb) = thumb else {
+                return; // sem Pdfium ao lado do binário de teste
+            };
+            assert_eq!((thumb.width, thumb.height), *expected, "caso {index}");
+            assert_eq!(
+                thumb.rgba.len(),
+                (thumb.width * thumb.height * 4) as usize,
+                "caso {index}"
+            );
+            let ratio = thumb.width as f32 / thumb.height as f32;
+            assert!(
+                (ratio - card).abs() <= card * 0.01,
+                "caso {index}: proporção {ratio} longe de {card}"
+            );
+        }
     }
 
     #[test]

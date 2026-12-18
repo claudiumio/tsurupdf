@@ -5192,7 +5192,14 @@ fn file_card<'a>(path: &std::path::Path, thumb: Option<&Thumb>, t: Tokens) -> El
         Some(Thumb::Ready(handle)) => image(handle.clone())
             .width(Length::Fixed(HOME_PREVIEW_W))
             .height(Length::Fixed(HOME_PREVIEW_H))
-            .content_fit(iced::ContentFit::Cover)
+            // `Fill` e não `Cover`: a prévia já vem recortada na proporção
+            // do cartão (ver `PdfiumEngine::thumbnail`), então `Fill` desenha
+            // o mesmo recorte e, ao contrário de `Cover`, nunca passa do
+            // widget — passar faz o `image::draw` do iced 0.13 abrir uma
+            // camada só para a imagem, e camada aninhada não herda o recorte
+            // do `scrollable`: a miniatura subia por cima da barra ao rolar
+            // o Início (CLA-105).
+            .content_fit(iced::ContentFit::Fill)
             .into(),
         _ => container(Space::new(
             Length::Fixed(HOME_PREVIEW_W),
