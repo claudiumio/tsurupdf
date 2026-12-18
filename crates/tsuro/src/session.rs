@@ -224,13 +224,14 @@ impl OpenSource {
     pub fn file_dialog_available() -> bool {
         #[cfg(target_os = "linux")]
         {
-            let tem_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            let tem_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
+            let tem_portal = Self::portal_desktop_present();
             let tem_zenity = std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).any(|dir| dir.join("zenity").is_file()))
                 .unwrap_or(false);
-            Self::file_dialog_available_from(tem_dbus, tem_zenity)
+            Self::file_dialog_available_from(tem_bus, tem_portal, tem_zenity)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -238,10 +239,28 @@ impl OpenSource {
         }
     }
 
+    /// O `xdg-desktop-portal` se anuncia por um arquivo de serviço D-Bus, e é
+    /// ele que o `ashpd` do rfd procura: bus sem portal (sway/Hyprland mínimo)
+    /// não basta. Só build Linux.
+    #[cfg(target_os = "linux")]
+    fn portal_desktop_present() -> bool {
+        let service = "dbus-1/services/org.freedesktop.portal.Desktop.service";
+        let mut dirs = vec![std::path::PathBuf::from("/usr/share")];
+        if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            dirs.extend(std::env::split_paths(&data_dirs));
+        }
+        dirs.iter().any(|dir| dir.join(service).is_file())
+    }
+
     /// Decisão pura de `file_dialog_available` (testável sem mexer no
-    /// ambiente do processo): há portal (sessão D-Bus) ou há `zenity`.
-    pub(crate) fn file_dialog_available_from(tem_dbus: bool, tem_zenity: bool) -> bool {
-        tem_dbus || tem_zenity
+    /// ambiente do processo): `zenity` no PATH, ou sessão D-Bus com o portal
+    /// de desktop instalado.
+    pub(crate) fn file_dialog_available_from(
+        tem_bus: bool,
+        tem_portal: bool,
+        tem_zenity: bool,
+    ) -> bool {
+        tem_zenity || (tem_bus && tem_portal)
     }
 
     /// Aviso de que não há seletor de arquivo neste ambiente (D2).
@@ -18925,12 +18944,17 @@ mod tests {
 
     #[test]
     fn no_file_dialog_backend_means_no_picker() {
-        // D2: portal (sessão D-Bus) ou zenity no PATH; nenhum dos dois e o
-        // seletor nem abre — o aviso ocupa o lugar do silêncio.
-        assert!(!OpenSource::file_dialog_available_from(false, false));
-        assert!(OpenSource::file_dialog_available_from(true, false));
-        assert!(OpenSource::file_dialog_available_from(false, true));
-        assert!(OpenSource::file_dialog_available_from(true, true));
+        // D2: zenity no PATH, ou bus com o portal instalado. Bus sem portal e
+        // sem zenity é o Arch mínimo: o ashpd falha e o fallback zenity dá
+        // spawn fail, então o seletor nem abre — o aviso ocupa o silêncio.
+        assert!(!OpenSource::file_dialog_available_from(false, false, false));
+        assert!(!OpenSource::file_dialog_available_from(true, false, false));
+        assert!(!OpenSource::file_dialog_available_from(false, true, false));
+        assert!(OpenSource::file_dialog_available_from(false, true, true));
+        assert!(OpenSource::file_dialog_available_from(true, true, false));
+        assert!(OpenSource::file_dialog_available_from(true, false, true));
+        assert!(OpenSource::file_dialog_available_from(false, false, true));
+        assert!(OpenSource::file_dialog_available_from(true, true, true));
     }
 
     #[test]

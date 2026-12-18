@@ -37,8 +37,8 @@ fn main() -> iced::Result {
 fn platform_specific() -> iced::window::settings::PlatformSpecific {
     // app_id Wayland casa com o basename do .desktop (tsurupdf.desktop):
     // sem ele o compositor não agrupa a janela com o ícone do launcher.
-    // No X11 o winit usa o mesmo nome como WM_CLASS (instância/classe);
-    // StartupWMClass no .desktop continua sendo a âncora X11.
+    // No X11 o winit usa o mesmo nome como WM_CLASS (instância/classe), então o
+    // StartupWMClass do .desktop tem de ser "tsurupdf" e não o nome do binário.
     #[cfg(target_os = "linux")]
     let settings = iced::window::settings::PlatformSpecific {
         application_id: "tsurupdf".to_string(),
