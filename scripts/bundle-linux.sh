@@ -59,7 +59,7 @@ import sys
 from PIL import Image
 Image.open(sys.argv[1]).resize((512, 512)).save(sys.argv[2])
 PY_EOF
-SIZE="$(python3 -c "from PIL import Image; print('%dx%d' % Image.open(sys.argv[1]).size)" "$STAGE/tsurupdf.png")"
+SIZE="$(python3 -c "import sys; from PIL import Image; print('%dx%d' % Image.open(sys.argv[1]).size)" "$STAGE/tsurupdf.png")"
 [ "$SIZE" = "512x512" ] || { echo "icone saiu $SIZE, esperado 512x512" >&2; exit 1; }
 cat >"$STAGE/tsurupdf.desktop" <<DESKTOP_EOF
 [Desktop Entry]
