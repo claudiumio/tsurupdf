@@ -41,7 +41,6 @@ pub const CARET_CLEARANCE: f32 = 1.0;
 pub struct Spec {
     pub height: f32,
     pub field_h_pad: f32,
-    pub inner_gap: f32,
     pub outer_gap: f32,
     pub pill_h_pad: f32,
     pub text: TextStyle,
@@ -52,7 +51,6 @@ pub fn spec(metrics: Metrics) -> Spec {
     Spec {
         height: track.item + 2.0 * track.track_padding,
         field_h_pad: track.track_padding,
-        inner_gap: track.track_padding,
         outer_gap: 4.0 * track.track_padding,
         pill_h_pad: track.icon / 2.0 + track.track_padding,
         text: kiri::text_style(TextKind::Body, false),
@@ -275,15 +273,28 @@ mod tests {
         Metrics::for_platform(Platform::MacOs)
     }
 
+    /// A pílula abraça o trilho do segmento em todas as plataformas: a altura
+    /// do Windows (32 de item) e a do Linux (34) não podem cair no 28 fixo do
+    /// macOS, que furava a superfície em 8 px.
     #[test]
     fn the_pill_hugs_the_segment_track() {
-        let spec = spec(mac());
-        let track = seg_spec::spec(Variant::Pill, Size::Regular, mac());
-        assert_eq!(spec.height, track.item + 2.0 * track.track_padding);
-        assert_eq!(spec.field_h_pad, track.track_padding);
-        assert_eq!(spec.inner_gap, track.track_padding);
-        assert_eq!(spec.outer_gap, 4.0 * track.track_padding);
-        assert_eq!(spec.pill_h_pad, track.icon / 2.0 + track.track_padding);
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            let metrics = Metrics::for_platform(platform);
+            let spec = spec(metrics);
+            let track = seg_spec::spec(Variant::Pill, Size::Regular, metrics);
+            assert_eq!(
+                spec.height,
+                track.item + 2.0 * track.track_padding,
+                "{platform:?}"
+            );
+            assert_eq!(spec.field_h_pad, track.track_padding, "{platform:?}");
+            assert_eq!(spec.outer_gap, 4.0 * track.track_padding, "{platform:?}");
+            assert_eq!(
+                spec.pill_h_pad,
+                track.icon / 2.0 + track.track_padding,
+                "{platform:?}"
+            );
+        }
     }
 
     /// O campo reserva só os dígitos do documento e, com rótulos, o maior
@@ -306,6 +317,44 @@ mod tests {
             field_width(900, 1, &spec),
             DIGIT_W * 3.0 + CARET_CLEARANCE + 2.0 * spec.field_h_pad
         );
+    }
+
+    /// O par `X /N` lê como uma unidade em qualquer documento e plataforma: o
+    /// campo reserva os dígitos do total mais a folga do caret e o respiro do
+    /// trilho, e a pílula abraça o segmento que ele acompanha. Sem mínimo de
+    /// dois dígitos (que fazia o número flutuar) e com a separação até as setas
+    /// quatro vezes o respiro interno.
+    #[test]
+    fn the_pair_reads_as_one_typographic_unit() {
+        let track = |metrics| seg_spec::spec(Variant::Pill, Size::Regular, metrics);
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            let metrics = Metrics::for_platform(platform);
+            let segment = track(metrics);
+            let spec = spec(metrics);
+            for pages in [1u32, 2, 9, 10, 99, 120, 900, 10_000] {
+                let digits = pages.to_string().len() as f32;
+                let field = field_width(pages, 0, &spec);
+                let where_ = "{platform:?} {pages}p";
+                assert!(
+                    (field - (DIGIT_W * digits + CARET_CLEARANCE + 2.0 * segment.track_padding))
+                        .abs()
+                        < 0.01,
+                    "{where_}: campo {field}"
+                );
+                assert!(
+                    field >= DIGIT_W * digits + CARET_CLEARANCE,
+                    "{where_}: caret sem folga em {field}"
+                );
+                assert_eq!(spec.field_h_pad, segment.track_padding, "{where_}");
+                assert_eq!(spec.outer_gap, 4.0 * segment.track_padding, "{where_}");
+                assert!(spec.outer_gap > spec.field_h_pad, "{where_}");
+                assert!(
+                    (spec.pill_h_pad - (segment.icon / 2.0 + segment.track_padding)).abs() < 0.01,
+                    "{where_}: pílula {}",
+                    spec.pill_h_pad
+                );
+            }
+        }
     }
 
     /// O texto do `/N` e o do campo centralizam na mesma caixa: o respiro
