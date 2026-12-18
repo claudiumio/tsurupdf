@@ -18,8 +18,8 @@ SF Pro não pode ser embarcada `[HIG]` e não pode ir para Windows/Linux (licen�
 |---|---|---|---|
 | Title 2 | 17 / 22 | 400 (600 enfático) | Título de cartão grande, nome do PDF no Início |
 | Title 3 | 15 / 20 | 400 (600) | Cabeçalho de seção do Início |
-| Headline | 13 / 16 | **700** | Título de alerta, nome da aba ativa |
-| Body | 13 / 16 | 400 (600) | Padrão: linhas de painel, menu, botão, campo |
+| Headline | 13 / 16 | **700** | Título de alerta |
+| Body | 13 / 16 | 400 (600) | Padrão: linhas de painel, menu, botão, campo; nome da aba ativa (600, §5 Abas) |
 | Callout | 12 / 15 | 400 (600) | Texto secundário em cartões |
 | Subheadline | 11 / 14 | 400 (600) | Rótulo de seção da sidebar (700), dica de atalho |
 | Footnote | 10 / 13 | 400 (600) | Rótulo de grupo, contador |
