@@ -246,12 +246,7 @@ fn actions_section(t: Tokens) -> Element<'static, Msg> {
                 ghost(State::Disabled),
             ]
             .spacing(6),
-            column![
-                text("em curso / mini").size(10).color(t.faint),
-                busy,
-                mini,
-            ]
-            .spacing(6),
+            column![text("em curso / mini").size(10).color(t.faint), busy, mini,].spacing(6),
         ]
         .spacing(10)
         .into(),

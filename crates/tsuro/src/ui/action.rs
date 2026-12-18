@@ -104,12 +104,12 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
     }
 
     pub fn on_press(mut self, message: M) -> Self {
-        self.on_press = Some(message);
+        self.on_press = clickable(self.busy, Some(message));
         self
     }
 
     pub fn on_press_maybe(mut self, message: Option<M>) -> Self {
-        self.on_press = message;
+        self.on_press = clickable(self.busy, message);
         self
     }
 
@@ -145,7 +145,7 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
             };
             paint(tokens, role, size, busy, status)
         };
-        let handler = if disabled { None } else { on_press };
+        let handler = clickable(busy, if disabled { None } else { on_press });
         let widget = button(content).height(Length::Fixed(spec.height));
         let widget = match width {
             Some(width) => widget.width(width),
@@ -156,6 +156,16 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
             .style(style)
             .on_press_maybe(handler)
             .into()
+    }
+}
+
+/// O trabalho em curso fecha o clique: o acento continua para o botão não
+/// parecer desligado, mas o ponteiro não dispara a ação de novo.
+fn clickable<M>(busy: bool, on_press: Option<M>) -> Option<M> {
+    if busy {
+        None
+    } else {
+        on_press
     }
 }
 
@@ -304,6 +314,15 @@ mod tests {
         assert_eq!(hot.text_color, t.ink);
         let off = paint(t, Role::Ghost, Size::Large, false, button::Status::Disabled);
         assert_eq!(off.text_color, t.faint);
+    }
+
+    /// Envio em curso não aceita um segundo clique: o `busy` fecha o clique,
+    /// senão salvar cópia e imprimir disparariam duas vezes.
+    #[test]
+    fn busy_closes_the_click_even_with_a_message() {
+        assert_eq!(clickable(true, Some(1)), None);
+        assert_eq!(clickable(false, Some(1)), Some(1));
+        assert_eq!(clickable(false, None::<u8>), None);
     }
 
     #[test]
