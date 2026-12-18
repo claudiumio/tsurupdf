@@ -19,6 +19,7 @@ pub struct Search {
     hits: Vec<Hit>,
     current: Option<usize>,
     truncated: bool,
+    incomplete: bool,
 }
 
 impl Search {
@@ -42,6 +43,18 @@ impl Search {
     /// `true` quando o teto de [`MAX_SEARCH_HITS`] cortou o total.
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// `true` quando alguma página que a busca varreu teve o texto lido só em
+    /// parte: o total encontrado não cobre o documento todo.
+    pub fn incomplete(&self) -> bool {
+        self.incomplete
+    }
+
+    /// Idem, só quando `partial`: página densa fora da busca ou texto cortado
+    /// no teto derrubaram a cobertura do documento.
+    pub(crate) fn mark_text_partial(&mut self, partial: bool) {
+        self.incomplete |= partial;
     }
 
     /// Passo com wrap: do vazio, +1 vai ao primeiro e −1 ao último.
@@ -91,6 +104,7 @@ impl Search {
                 hits: Vec::new(),
                 current: None,
                 truncated: false,
+                incomplete: false,
             };
         }
         let mut hits = Vec::new();
@@ -112,6 +126,7 @@ impl Search {
             hits,
             current: None,
             truncated: stopped,
+            incomplete: false,
         }
     }
 
