@@ -4,7 +4,8 @@
 //! Folha PDF é sempre branca (`Tokens::page`), independente do tema.
 //! Ícones Ori têm cor fixa no SVG — nunca aplique `svg::Style { color }`.
 
-use iced::widget::{button, container, scrollable, svg, text, text_input, Space};
+use iced::overlay::menu;
+use iced::widget::{button, container, pick_list, scrollable, svg, text, text_input, Space};
 use iced::{Background, Border, Color, Length, Shadow, Vector};
 
 use crate::i18n::Lang;
@@ -2289,6 +2290,58 @@ pub fn settings_search_style(
     }
 }
 
+/// Campo do `pick_list` (seletor de impressora): a superfície de controle do
+/// Kiri (`fill_1` com `hairline`), não o cinza do tema cru do iced — dentro
+/// da folha do painel o widget padrão aparecia claro sobre escuro (L46). O
+/// foco é o mesmo `muted` do campo de busca das Configurações.
+pub fn pick_list_style(
+    tokens: Tokens,
+) -> impl Fn(&iced::Theme, pick_list::Status) -> pick_list::Style {
+    move |_theme, status| {
+        let focused = matches!(
+            status,
+            pick_list::Status::Hovered | pick_list::Status::Opened { .. }
+        );
+        pick_list::Style {
+            text_color: tokens.ink,
+            placeholder_color: tokens.muted,
+            handle_color: tokens.muted,
+            background: Background::Color(tokens.surface),
+            border: Border {
+                color: if focused {
+                    tokens.muted
+                } else {
+                    tokens.hairline
+                },
+                width: if focused { 2.0 } else { 1.0 },
+                radius: radius(Radius::Button).into(),
+            },
+        }
+    }
+}
+
+/// Lista aberta do `pick_list`: menu elevado (mesma superfície do ⋯) e o
+/// realce do item sob o ponteiro/atual no acento do Kiri (`accent_bg`), no
+/// lugar do azul `#6B75FF` do iced.
+pub fn pick_list_menu_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> menu::Style {
+    move |_| menu::Style {
+        background: Background::Color(tokens.elevated),
+        border: Border {
+            color: tokens.line_elevated,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        text_color: tokens.ink,
+        selected_text_color: tokens.ink,
+        selected_background: Background::Color(tokens.accent_bg),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if tokens.is_dark { 0.35 } else { 0.12 }),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
+    }
+}
+
 /// Barra de rolagem da folha (spec §5): trilho invisível e polegar de 6 px em
 /// `label_3`, subindo para `label_2` no ponteiro. O padrão do iced pinta o
 /// polegar com o cinza do tema dele, que vira uma tarja clara sobre a folha
@@ -2449,6 +2502,32 @@ pub fn sheet_action_style(
 #[cfg(test)]
 mod print_panel_tests {
     use super::*;
+
+    /// O `pick_list` da impressão veste os tokens do Kiri, não o tema cru do
+    /// iced: campo `fill_1` com `hairline`, menu elevado e realce no
+    /// `accent_bg` (L46 — era `#DEDEDE` sobre folha `#303030`).
+    #[test]
+    fn pick_list_wears_the_kiri_tokens() {
+        let tokens = Tokens::for_theme(Theme::Dark, Lang::Pt);
+        let field = pick_list_style(tokens)(&iced::Theme::Dark, pick_list::Status::Active);
+        assert_eq!(field.background, Background::Color(tokens.surface));
+        assert_eq!(field.text_color, tokens.ink);
+        assert_eq!(field.border.color, tokens.hairline);
+        let open = pick_list_style(tokens)(
+            &iced::Theme::Dark,
+            pick_list::Status::Opened { is_hovered: false },
+        );
+        assert_eq!(open.border.color, tokens.muted, "aberto/selecionado acende");
+
+        let menu_style = pick_list_menu_style(tokens)(&iced::Theme::Dark);
+        assert_eq!(menu_style.background, Background::Color(tokens.elevated));
+        assert_eq!(
+            menu_style.selected_background,
+            Background::Color(tokens.accent_bg)
+        );
+        assert_eq!(menu_style.text_color, tokens.ink);
+        assert_eq!(menu_style.border.color, tokens.line_elevated);
+    }
 
     /// Ação primária do painel: ligada é acento, indisponível é superfície
     /// neutra com texto terciário — o CTA desligado não disputa com o acento.
