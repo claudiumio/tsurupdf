@@ -671,14 +671,11 @@ fn strip_section(t: Tokens) -> Element<'static, Msg> {
         } else {
             t.faint
         };
-        tsuro::ui::tab::tab(
-            t,
-            row![label, close(close_ink)]
-                .spacing(4)
-                .align_y(Alignment::Center),
-        )
-        .preview(surface)
-        .view()
+        // Sem `spacing`: o app monta `row![name, close]`, e o rótulo já traz o
+        // padding do botão — o catálogo mede o que o app desenha.
+        tsuro::ui::tab::tab(t, row![label, close(close_ink)].align_y(Alignment::Center))
+            .preview(surface)
+            .view()
     };
     let strip = tsuro::ui::tab_strip::strip(t)
         .push(pill("guia-folio.pdf", tsuro::ui::tab::Surface::Active))

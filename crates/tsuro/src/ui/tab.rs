@@ -254,9 +254,13 @@ mod tests {
             "a ativa passa do orçamento: {}",
             label_width(&active, Surface::Active)
         );
+        // Estrito: mutar `label_width` de volta para a Regular deixa os dois
+        // lados iguais e este `>` cai — é o que prende o orçamento ao peso.
         assert!(
-            label_width(&active, Surface::Active) >= label_width(&active, Surface::Rest),
-            "o mesmo nome é mais largo em 600"
+            label_width(&active, Surface::Active) > label_width(&active, Surface::Rest) + 1.0,
+            "o mesmo nome é mais largo em 600: {} vs {}",
+            label_width(&active, Surface::Active),
+            label_width(&active, Surface::Rest)
         );
     }
 

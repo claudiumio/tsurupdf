@@ -2282,7 +2282,13 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
             styled(
                 format!(
                     "{} · {} {}",
-                    short_name(ready.source.path()),
+                    // O cabeçalho do diálogo corta como a aba: o nome inteiro
+                    // empurra o "· N páginas" para a linha de baixo numa janela
+                    // estreita.
+                    crate::ui::tab::fit_label(
+                        &short_name(ready.source.path()),
+                        crate::ui::tab::Surface::Rest
+                    ),
                     count,
                     t.lang.pick("páginas", "pages")
                 ),
@@ -7167,21 +7173,6 @@ mod tests {
         assert_eq!(MIN_WINDOW_WIDTH, 700.0);
     }
 
-    /// O eixo do chrome é o da **janela**, nas três plataformas: com folga, o
-    /// centro do grupo cai no meio da janela — no macOS também, embora a margem
-    /// esquerda reserve os 68 px dos semáforos nativos e a direita 8, o que põe
-    /// o eixo do conteúdo 34 px à direita do eixo da janela. Ao apertar, o vão
-    /// recua sem degrau (1 px de janela move o grupo no máximo 1 px), o grupo
-    /// nunca passa do eixo para a direita e nunca sai pela margem esquerda.
-    ///
-    /// As larguras do grupo são as medidas no render macOS de 1024 (pílula 118,
-    /// faixa de comandos 477): com o orçamento igual ao desenho, o centro tem de
-    /// cair no eixo — era 550,5 a pílula e 503 a faixa antes desta conta.
-    ///
-    /// O vão vem do orçamento do desenho, `tab_pill_budget` e
-    /// `command_group_budget`, lendo um documento de verdade: reservar demais
-    /// (o trilho contado duas vezes) ou de menos move *este* centro para fora
-    /// por metade do erro.
     /// Largura da pílula da aba medida no render macOS de 1024 com o nome em
     /// 400, mais o que a fonte cresce quando a ativa vira 600 — o mesmo delta
     /// que o orçamento já paga (`ui::tab::label_width`), então os dois lados da
@@ -7194,15 +7185,31 @@ mod tests {
             - crate::ui::tab::label_width(&label, crate::ui::tab::Surface::Rest)
     }
 
+    /// O eixo do chrome é o da **janela**, nas três plataformas: com folga, o
+    /// centro do grupo cai no meio da janela — no macOS também, embora a margem
+    /// esquerda reserve os 68 px dos semáforos nativos e a direita 8, o que põe
+    /// o eixo do conteúdo 34 px à direita do eixo da janela. Ao apertar, o vão
+    /// recua sem degrau (1 px de janela move o grupo no máximo 1 px), o grupo
+    /// nunca passa do eixo para a direita e nunca sai pela margem esquerda.
+    ///
+    /// As larguras do grupo são as medidas no render macOS de 1024 (a pílula
+    /// sai de `drawn_pill`, a faixa de comandos é 477): com o orçamento igual ao
+    /// desenho, o centro tem de cair no eixo — era 550,5 a pílula e 503 a faixa
+    /// antes desta conta.
+    ///
+    /// O vão vem do orçamento do desenho, `tab_pill_budget` e
+    /// `command_group_budget`, lendo um documento de verdade: reservar demais
+    /// (o trilho contado duas vezes) ou de menos move *este* centro para fora
+    /// por metade do erro.
     #[test]
     fn centered_lead_puts_the_group_on_the_window_axis() {
         use crate::kiri::{Metrics, Platform};
         let mac = Metrics::for_platform(Platform::MacOs);
         let win = Metrics::for_platform(Platform::Windows);
         let linux = Metrics::for_platform(Platform::Linux);
-        // As larguras que o render mediu: a pílula é a mesma nas três
-        // plataformas (só texto), a faixa de comandos é a do macOS.
-        const DRAWN_PILL: f32 = 118.0;
+        // A largura que o render mediu para a pílula, já no peso da ativa: o
+        // mesmo número dos vizinhos, não um literal solto.
+        let pill = drawn_pill();
         const DRAWN_COMMAND: f32 = 477.0;
         // A folga da asserção é a do orçamento contra o pixel: a tabela de
         // avanços estima o texto que o iced compõe, ~1 px por lado. Um erro de
@@ -7254,7 +7261,7 @@ mod tests {
         for metrics in [mac, win, linux] {
             for window in [880.0, 1024.0, 1200.0, 1600.0] {
                 for (name, (center, left_edge, room, _)) in [
-                    ("aba", tab(metrics, window, DRAWN_PILL)),
+                    ("aba", tab(metrics, window, pill)),
                     ("comandos", command(metrics, window, DRAWN_COMMAND)),
                 ] {
                     assert!(
@@ -7267,9 +7274,9 @@ mod tests {
                 }
             }
         }
-        assert!((tab(mac, 1024.0, DRAWN_PILL).0 - 512.0).abs() < 0.01);
+        assert!((tab(mac, 1024.0, pill).0 - 512.0).abs() < 0.01);
         assert!((command(mac, 1024.0, DRAWN_COMMAND).0 - 512.0).abs() < 0.01);
-        assert!((tab(linux, 1024.0, DRAWN_PILL).0 - 512.0).abs() < 0.01);
+        assert!((tab(linux, 1024.0, pill).0 - 512.0).abs() < 0.01);
 
         // Contínuo e nunca para a direita do eixo: um pixel de janela move o
         // grupo no máximo um pixel, do piso da janela até a largura larga, sem
@@ -7278,7 +7285,7 @@ mod tests {
             for row in 0..2 {
                 let at = |window: f32| {
                     let (center, left_edge, _, shift) = if row == 0 {
-                        tab(metrics, window, DRAWN_PILL)
+                        tab(metrics, window, pill)
                     } else {
                         command(metrics, window, DRAWN_COMMAND)
                     };
@@ -7306,7 +7313,7 @@ mod tests {
             }
         }
         // Sem folga nenhuma o vão é zero e o grupo encosta na margem.
-        assert_eq!(tab(mac, 300.0, DRAWN_PILL).3, 0.0);
+        assert_eq!(tab(mac, 300.0, pill).3, 0.0);
         assert_eq!(command(mac, 300.0, DRAWN_COMMAND).3, 0.0);
 
         // O vão que o desenho usa vem do documento de verdade: os orçamentos
@@ -7372,7 +7379,7 @@ mod tests {
         assert!(dirty.marks_dirty(), "a marcação deixa a pílula suja");
 
         // Onde o centro da pílula desenhada cai com o vão que o orçamento pede.
-        let drawn = drawn_pill();
+        let measured = drawn_pill();
         let center = |group: f32, drawn: f32| {
             let (left, right) = super::bar_pad(mac);
             let frame = (super::ROOT_PAD + left, super::ROOT_PAD + right);
@@ -7381,9 +7388,9 @@ mod tests {
                 super::centered_lead(1024.0, frame, before, group, 247.0, super::TAB_CENTER_GAP);
             frame.0 + before + shift + drawn / 2.0
         };
-        let clean_center = center(super::tab_pill_budget(&clean, mac), drawn);
+        let clean_center = center(super::tab_pill_budget(&clean, mac), measured);
         // Com o dot, a linha desenha o dot e um vão a mais entre os itens.
-        let grown = drawn + super::TAB_DOT + super::DOC_ROW_GAP;
+        let grown = measured + super::TAB_DOT + super::DOC_ROW_GAP;
         let dirty_center = center(super::tab_pill_budget(&dirty, mac), grown);
         assert!(
             (dirty_center - clean_center).abs() < 0.01,
