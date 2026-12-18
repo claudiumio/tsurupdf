@@ -6,15 +6,25 @@
 # the wrong account. History rewriting is not allowed on main: catch it on the
 # PR instead.
 #
+# Only what the PR adds is judged: a base older than a squash on main leaves
+# main's own commits in "$base..HEAD", and the GitHub squash appends
+# "Co-authored-by: claudiumio <275856367+claudiumio@users.noreply.github.com>"
+# to them, so those are dropped and that identity is allowed.
+#
 # Usage: scripts/check-coauthors.sh [base-ref]   (default: origin/main)
 
 set -eu
 
 base="${1:-origin/main}"
-allowed='^(noreply@agentes\.chat|noreply@anthropic\.com|noreply@openai\.com|[0-9]+\+capy-ai\[bot\]@users\.noreply\.github\.com)$'
+allowed='^(noreply@agentes\.chat|noreply@anthropic\.com|noreply@openai\.com|[0-9]+\+capy-ai\[bot\]@users\.noreply\.github\.com|275856367\+claudiumio@users\.noreply\.github\.com)$'
 failed=0
 
-for sha in $(git rev-list "$base..HEAD"); do
+exclude=''
+if git rev-parse --verify --quiet 'origin/main^{commit}' >/dev/null; then
+  exclude='--not origin/main'
+fi
+
+for sha in $(git rev-list "$base..HEAD" $exclude); do
   while IFS= read -r author; do
     [ -n "$author" ] || continue
     email=$(printf '%s' "$author" | sed -n 's/.*<\(.*\)>.*/\1/p')
@@ -35,6 +45,7 @@ if [ "$failed" -ne 0 ]; then
 Use only the identity the platform adds on commit:
   Co-authored-by: <Agent> <noreply@agentes.chat>
   Co-authored-by: <Coding CLI> <noreply@anthropic.com>
+  Co-authored-by: claudiumio <275856367+claudiumio@users.noreply.github.com>
 Never type a co-author by hand: an address you make up credits a real account.
 MSG
   exit 1
