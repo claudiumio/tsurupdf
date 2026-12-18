@@ -7645,10 +7645,71 @@ fn query_os_dark() -> Option<bool> {
     }
 }
 
-/// Platforms without a query (Linux today): `None` → Dark.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Linux: o tema do sistema vem do portal de aparência quando ele é
+/// exportado (`org.freedesktop.portal.Settings`) e do `gsettings` do GNOME
+/// quando não — o Ubuntu 24.04 não exporta o portal Settings, e é o
+/// `color-scheme` do desktop que responde (A4 do TSUR-124). Sem ninguém para
+/// responder, `None` e o `System` segue no escuro.
+#[cfg(target_os = "linux")]
 fn query_os_dark() -> Option<bool> {
-    None
+    // `gdbus call … Read org.freedesktop.appearance color-scheme` responde
+    // `(<uint32 1>,)` quando o portal existe.
+    if let Ok(out) = std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            "/org/freedesktop/portal/desktop",
+            "--method",
+            "org.freedesktop.portal.Settings.Read",
+            "org.freedesktop.appearance",
+            "color-scheme",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            if let Some(dark) = parse_portal_color_scheme(&String::from_utf8_lossy(&out.stdout)) {
+                return Some(dark);
+            }
+        }
+    }
+    let out = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_gsettings_color_scheme(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `(<uint32 1>,)` = escuro, `2` = claro, `0` = sem preferência (A4).
+#[cfg(target_os = "linux")]
+fn parse_portal_color_scheme(stdout: &str) -> Option<bool> {
+    let digits: String = stdout
+        .split("uint32")
+        .nth(1)?
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    match digits.as_str() {
+        "1" => Some(true),
+        "2" => Some(false),
+        _ => None,
+    }
+}
+
+/// `'prefer-dark'` / `'prefer-light'` / `'default'` (A4).
+#[cfg(target_os = "linux")]
+fn parse_gsettings_color_scheme(stdout: &str) -> Option<bool> {
+    match stdout.trim().trim_matches('\'') {
+        "prefer-dark" => Some(true),
+        "prefer-light" => Some(false),
+        _ => None,
+    }
 }
 
 /// Eventos da janela e do teclado que viram mensagem (sem mouse).
@@ -14212,6 +14273,30 @@ mod tests {
         assert_eq!(session.settings().update, UpdateState::Idle);
         apply(&mut session, Message::ToggleSettings);
         assert_eq!(session.settings().update, UpdateState::Checking);
+    }
+
+    /// O `color-scheme` do desktop decide o tema `Sistema` no Linux (L47).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_desktop_color_scheme_decides_the_system_theme() {
+        // Portal Settings (quando exportado).
+        assert_eq!(parse_portal_color_scheme("(<uint32 1>,)\n"), Some(true));
+        assert_eq!(parse_portal_color_scheme("(<uint32 2>,)\n"), Some(false));
+        assert_eq!(parse_portal_color_scheme("(<uint32 0>,)\n"), None);
+        assert_eq!(parse_portal_color_scheme(""), None);
+        assert_eq!(parse_portal_color_scheme("Error: no such interface"), None);
+        // gsettings (Ubuntu 24.04, que não exporta o portal Settings).
+        assert_eq!(parse_gsettings_color_scheme("'prefer-dark'\n"), Some(true));
+        assert_eq!(
+            parse_gsettings_color_scheme("'prefer-light'\n"),
+            Some(false)
+        );
+        assert_eq!(parse_gsettings_color_scheme("'default'\n"), None);
+        assert_eq!(parse_gsettings_color_scheme(""), None);
+        // A decisão combinada com a preferência.
+        assert_eq!(resolve_theme(ThemePref::System, Some(false)), Theme::Light);
+        assert_eq!(resolve_theme(ThemePref::System, Some(true)), Theme::Dark);
+        assert_eq!(resolve_theme(ThemePref::System, None), Theme::Dark);
     }
 
     #[test]
