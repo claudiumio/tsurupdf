@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use iced::clipboard;
 use iced::event::{self, Event};
@@ -3540,6 +3540,8 @@ pub enum Message {
     PickFile,
     /// Abrir de novo o mesmo arquivo que falhou (spec v0.9, estado B).
     RetryOpen,
+    /// Resposta da consulta ao tema do desktop (L47), fora do boot.
+    OsThemeQueried(Option<bool>),
     /// Escolha do seletor nativo (assíncrona): `None` é cancelamento — o
     /// backend sem diálogo é barrado antes por `file_dialog_available`.
     PickedFile(Option<OpenSource>),
@@ -4021,6 +4023,11 @@ impl Session {
         } else {
             Task::none()
         };
+        let os_theme = if self.settings().theme_pref == ThemePref::System {
+            os_theme_task()
+        } else {
+            Task::none()
+        };
         let open = match &self {
             Session::Loading { source, gen, .. } => {
                 let source = source.clone();
@@ -4033,7 +4040,10 @@ impl Session {
             Session::Empty(_) => empty_tasks(self.lang()),
             _ => Task::none(),
         };
-        (self, Task::batch([open, check, crate::font::register()]))
+        (
+            self,
+            Task::batch([open, check, os_theme, crate::font::register()]),
+        )
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -6055,14 +6065,24 @@ impl Session {
             }
             Message::SetTheme(pref) => {
                 self.settings_mut().theme_pref = pref;
-                let os_dark = if pref == ThemePref::System {
-                    query_os_dark()
-                } else {
-                    None
-                };
-                self.set_theme(resolve_theme(pref, os_dark));
                 self.close_overflow();
                 let _ = save_theme_pref(pref);
+                if pref == ThemePref::System {
+                    // O desktop responde depois (`OsThemeQueried`): consultar
+                    // aqui congelava o clique enquanto o portal respondia.
+                    return os_theme_task();
+                }
+                self.set_theme(resolve_theme(pref, None));
+                Task::none()
+            }
+            Message::OsThemeQueried(os_dark) => {
+                // Só vale enquanto a preferência continua `Sistema`: a pessoa
+                // pode ter escolhido claro/escuro no meio da consulta.
+                if self.settings().theme_pref == ThemePref::System {
+                    if let Some(dark) = os_dark {
+                        self.set_theme(resolve_theme(ThemePref::System, Some(dark)));
+                    }
+                }
                 Task::none()
             }
             Message::CheckUpdate => self.settings_mut().start_update_check(),
@@ -7580,16 +7600,28 @@ impl Session {
     }
 }
 
-/// OS appearance, queried once per process: the boot path and every test
-/// binary pay for a single spawn (`LazyLock`, as in `engine.rs`).
-static OS_DARK: LazyLock<Option<bool>> = LazyLock::new(query_os_dark);
-
 /// Boot theme read: the preference from prefs (missing/invalid → System) and
-/// the resolved `kiri::Theme`. `System` consults the OS appearance once and
-/// caches it for the process lifetime.
+/// the resolved `kiri::Theme`. `System` pinta com o escuro e pergunta ao
+/// desktop depois da primeira pintura (`Message::OsThemeQueried`): a consulta
+/// é um processo do sistema que pode demorar segundos, e abrir a janela não
+/// espera por ela (L47).
 fn boot_theme() -> (ThemePref, Theme) {
     let pref = read_theme_pref();
-    (pref, resolve_theme(pref, *OS_DARK))
+    (pref, resolve_theme(pref, None))
+}
+
+/// Consulta do tema do desktop fora do boot, numa thread própria: o futuro do
+/// `Task::perform` não segura a pintura nem a thread do `update`.
+fn os_theme_task() -> Task<Message> {
+    // Teste não sobe processo do desktop (o `Task::perform` já roda na
+    // criação): a resposta é injetada à mão em `OsThemeQueried`.
+    if cfg!(test) {
+        return Task::none();
+    }
+    Task::perform(
+        async { std::thread::spawn(query_os_dark).join().ok().flatten() },
+        Message::OsThemeQueried,
+    )
 }
 
 /// Preference → rendered theme. `os_dark: None` (query unavailable or
@@ -7657,6 +7689,8 @@ fn query_os_dark() -> Option<bool> {
     if let Ok(out) = std::process::Command::new("gdbus")
         .args([
             "call",
+            "-t",
+            "1",
             "--session",
             "--dest",
             "org.freedesktop.portal.Desktop",
@@ -14275,6 +14309,28 @@ mod tests {
         assert_eq!(session.settings().update, UpdateState::Checking);
     }
 
+    /// A resposta do desktop chega depois da primeira pintura e manda só
+    /// enquanto a preferência é `Sistema` (L47).
+    #[test]
+    fn the_desktop_theme_applies_after_the_first_paint() {
+        isolated(|| {
+            let mut session = Session::empty();
+            apply(&mut session, Message::OsThemeQueried(Some(false)));
+            assert_eq!(session.theme(), Theme::Light, "a resposta do desktop vale");
+
+            // Escolha explícita não é sobrescrita por consulta atrasada.
+            apply(&mut session, Message::SetTheme(ThemePref::Dark));
+            apply(&mut session, Message::OsThemeQueried(Some(false)));
+            assert_eq!(session.theme(), Theme::Dark);
+
+            // Sem resposta (portal e gsettings mudos) o `Sistema` segue escuro.
+            apply(&mut session, Message::SetTheme(ThemePref::System));
+            apply(&mut session, Message::OsThemeQueried(None));
+            assert_eq!(session.theme(), Theme::Dark);
+            assert_eq!(session.settings().theme_pref, ThemePref::System);
+        });
+    }
+
     /// O `color-scheme` do desktop decide o tema `Sistema` no Linux (L47).
     #[cfg(target_os = "linux")]
     #[test]
@@ -16706,7 +16762,7 @@ mod tests {
             "documento novo nasce sem prefs"
         );
         let _ = session.begin_open(OpenSource::Path(sample_pdf()));
-        session.finish_open(Ok(other));
+        let _ = session.finish_open(Ok(other));
         apply(&mut session, Message::OpenPrintDialog);
         let dialog = active_ready(&session)
             .print_dialog
