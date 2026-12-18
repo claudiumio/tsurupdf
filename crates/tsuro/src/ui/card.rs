@@ -14,8 +14,9 @@ use crate::kiri::{self, Elevation, Radius, Tokens};
 pub enum Surface {
     /// Menu ⋯ e menus de contexto: raio 12, sombra de 4/24.
     Menu,
-    /// Folha de diálogo — Configurações, impressão, avisos, recuperação:
-    /// raio 26 e a sombra mais larga do popover.
+    /// Folha de diálogo — impressão, recuperação, posições, aviso de fechar,
+    /// aviso de salvar e Sobre: raio 26 e a sombra mais larga do popover.
+    /// Configurações não é uma delas: a folha dela tem estilo próprio.
     Sheet,
     /// Popover da paleta: raio 20, um por vez.
     Popover,
@@ -24,13 +25,13 @@ pub enum Surface {
 /// Medidas do cartão. O fio vem do preset de elevação: o iced não tem
 /// `shadow spread`, então o anel do kit é uma borda.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Spec {
+pub(crate) struct Spec {
     pub radius: f32,
     pub ring: Option<(f32, Color)>,
     pub shadows: [Option<Shadow>; 2],
 }
 
-pub fn spec(surface: Surface) -> Spec {
+pub(crate) fn spec(surface: Surface) -> Spec {
     let (role, preset) = match surface {
         Surface::Menu => (Radius::Menu, Elevation::Menu),
         Surface::Sheet => (Radius::Sheet, Elevation::Popover),

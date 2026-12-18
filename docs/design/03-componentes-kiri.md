@@ -76,7 +76,7 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Linha de recente (recuada) | `view.rs:1414 menu_recent` | §5 Menu | **lote 1** |
 | Linha desabilitada | `view.rs:1437 menu_disabled` | §5 Menu | **lote 1** |
 | Popover / paleta (cmd+k) | `view.rs palette_layer`, `palette_card`, `ui::card::Surface::Popover` | §2.3 | **lote 2** |
-| Folha de Configurações | `view.rs:2869 settings_layer`, `kiri.rs:922 sheet_style` | §5 Diálogos | fila (lote 3) |
+| Folha de Configurações | `view.rs settings_layer`, `kiri::settings_view_style` (superfície própria, fora do `ui::card`) | §5 Diálogos | fila (lote 3) |
 | Grupo de Configurações | `view.rs:3070 settings_group`, `kiri.rs:1952 settings_group_style` | §5 Sidebar | fila (lote 3) |
 | Linha de Configurações | `view.rs:3144 settings_row`, `kiri.rs:2019 settings_row_style` | §5 Sidebar | fila (lote 3) |
 | Trilho de navegação de Configurações | `view.rs:2977 settings_rail`, `kiri.rs:1977 settings_rail_style`, `kiri.rs:1992 settings_nav_style` | §5 Sidebar | fila (lote 3) |

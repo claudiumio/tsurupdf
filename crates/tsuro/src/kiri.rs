@@ -952,7 +952,7 @@ pub fn scrim() -> Color {
 }
 
 /// Dica (tooltip) de ícone/botão: fundo `elevated`, borda `line`, raio 6,
-/// sombra leve — mesmo vocabulário do `menu_style`, para o rótulo não boiar
+/// sombra leve — mesmo vocabulário do `ui::card::Surface::Menu`, para o rótulo não boiar
 /// solto sobre o conteúdo em nenhum tema. `text_color` sempre `ink` (não o
 /// padrão do iced), senão o contraste falha no tema claro.
 pub fn tooltip_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
