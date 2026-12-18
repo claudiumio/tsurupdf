@@ -53,19 +53,96 @@ sed -i "s|^Exec=TsuruPDF|Exec=/usr/lib/tsurupdf/TsuruPDF|" "$PAYLOAD/usr/share/a
 grep -qx 'Exec=/usr/lib/tsurupdf/TsuruPDF %F' "$PAYLOAD/usr/share/applications/tsurupdf.desktop" \
   || { echo "Exec do tsurupdf.desktop nao conferiu depois da reescrita" >&2; exit 1; }
 
+# soname -> pacote Debian / require cru do rpm. É a lista que o guarda de
+# drift confere contra o ELF real: um NEEDED novo sem entrada aqui falha o
+# build em vez de publicar um pacote que instala e quebra na primeira
+# execução (achado 4 da revisão TSUR-122).
+deb_pkg_for() {
+  case "$1" in
+    libc.so.6|libm.so.6|libpthread.so.0|ld-linux-x86-64.so.2) echo "libc6" ;;
+    libgcc_s.so.1) echo "libgcc-s1" ;;
+    libcups.so.2) echo "libcups2t64" ;;
+    *) return 1 ;;
+  esac
+}
+rpm_req_for() {
+  case "$1" in
+    # glibc/ld-linux são dependidas pelo rpmbuild a partir do ELF.
+    libc.so.6|libm.so.6|libpthread.so.0|ld-linux-x86-64.so.2) echo "" ;;
+    libgcc_s.so.1) echo "libgcc_s.so.1()(64bit)" ;;
+    libcups.so.2) echo "libcups.so.2()(64bit)" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Sonames que o binário e a lib realmente ligam (`readelf -d`), ordenados.
+needed_sonames() {
+  { readelf -d "$PAYLOAD/usr/lib/tsurupdf/TsuruPDF"
+    readelf -d "$PAYLOAD/usr/lib/tsurupdf/libpdfium.so"; } \
+    | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u
+}
+
+# Campo Depends do control, com as linhas de continuacao, e SÓ ele: procurar
+# no arquivo inteiro dava verde falso porque o mesmo pacote aparece em
+# Recommends (provado removendo libcups2t64 do Depends).
+deb_depends_field() {
+  awk '/^Depends:/{f=1} f&&/^[^ ]/&&!/^Depends:/{f=0} f' "$1"
+}
+
+assert_deb_depends() {
+  local control="$1" so pkg field
+  field="$(deb_depends_field "$control")"
+  for so in $(needed_sonames); do
+    pkg="$(deb_pkg_for "$so")" || { echo "soname sem pacote Debian mapeado: $so (veja deb_pkg_for)" >&2; exit 1; }
+    printf '%s\n' "$field" | grep -q -- "$pkg" \
+      || { echo "Depends nao declara $pkg (NEEDED $so)" >&2; exit 1; }
+  done
+}
+
+assert_rpm_requires() {
+  local spec="$1" so req requires
+  # Só as linhas Requires: as mesmas libs aparecem em Recommends.
+  requires="$(grep -E '^Requires:' "$spec")"
+  for so in $(needed_sonames); do
+    req="$(rpm_req_for "$so")" || { echo "soname sem Require rpm mapeado: $so (veja rpm_req_for)" >&2; exit 1; }
+    if [ -n "$req" ]; then
+      printf '%s\n' "$requires" | grep -qF -- "$req" \
+        || { echo "Requires nao declara $req (NEEDED $so)" >&2; exit 1; }
+    fi
+  done
+}
+
 control_template() {
   local tmpl="$1"
   sed \
-    -e "s/@VERSION@/$VERSION/g" \
+    -e "s/@VERSION@/$DEB_VERSION/g" \
     -e "s/@ARCH@/$(dpkg --print-architecture 2>/dev/null || echo amd64)/g" \
     "$tmpl"
 }
+
+# O nightly tem de ordenar ABAIXO do estável que ele precede: quem instalou
+# 1.0.1-nightly precisa subir para 1.0.1 com `apt upgrade`/`dnf upgrade`.
+# No Debian isso é o `~` (1.0.1~nightly.x < 1.0.1); no rpm, Version base
+# igual e Release 0.1.x < 1 (achado 2 da revisão TSUR-122).
+BASE_VERSION="${VERSION%%-*}"
+case "$VERSION" in
+  *"-nightly."*)
+    NIGHTLY_SUFFIX="${VERSION#*-nightly.}"
+    DEB_VERSION="${BASE_VERSION}~nightly.${NIGHTLY_SUFFIX}"
+    RPM_RELEASE="0.1.${NIGHTLY_SUFFIX//./}nightly"
+    ;;
+  *) DEB_VERSION="$VERSION"; RPM_RELEASE="1" ;;
+esac
 
 # --- .deb -------------------------------------------------------------------
 DEBROOT="$STAGE/deb"
 mkdir -p "$DEBROOT/DEBIAN"
 cp -a "$PAYLOAD/." "$DEBROOT/"
 control_template "$ROOT/packaging/debian/control.in" > "$DEBROOT/DEBIAN/control"
+# Todo NEEDED do ELF real tem de aparecer no Depends gerado. Sem isto, um
+# soname novo no binário publica um pacote que instala e quebra na primeira
+# execução (achado 4 da revisão TSUR-122).
+assert_deb_depends "$DEBROOT/DEBIAN/control"
 DEBOUT="$OUTDIR/TsuruPDF-${VERSION}-x86_64.deb"
 if command -v dpkg-deb >/dev/null 2>&1; then
   dpkg-deb --root-owner-group --build "$DEBROOT" "$DEBOUT"
@@ -83,18 +160,10 @@ mkdir -p "$RPMROOT"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 # nascer de nightly): a versão nightly vira Version base + Release com a
 # data e o run; a estável fica Version=versão, Release=1. O spec extrai
 # o tarball no %prep e reparte o payload — o BUILD nasce do %setup.
-BASE_VERSION="${VERSION%%-*}"
-case "$VERSION" in
-  *"-nightly."*)
-    NIGHTLY_SUFFIX="${VERSION#*-nightly.}"
-    RPM_RELEASE="${NIGHTLY_SUFFIX//./}"; RPM_RELEASE="${RPM_RELEASE%%[^0-9]*}"
-    RPM_RELEASE="${RPM_RELEASE:-1}nightly"
-    ;;
-  *) RPM_RELEASE="1" ;;
-esac
 cp "$TARBALL" "$RPMROOT/SOURCES/TsuruPDF-$BASE_VERSION-x86_64.tar.xz"
 sed -e "s/@VERSION@/$BASE_VERSION/g" -e "s/@RELEASE@/$RPM_RELEASE/g" \
   "$ROOT/packaging/rpm/tsurupdf.spec.in" > "$RPMROOT/SPECS/tsurupdf.spec"
+assert_rpm_requires "$RPMROOT/SPECS/tsurupdf.spec"
 RPMBUILD=(rpmbuild --define "_topdir $RPMROOT" --define "_build_id_links none" -bb)
 if command -v fakeroot >/dev/null 2>&1 && [ "$(id -u)" -ne 0 ]; then
   fakeroot "${RPMBUILD[@]}" "$RPMROOT/SPECS/tsurupdf.spec"

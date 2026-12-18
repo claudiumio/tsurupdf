@@ -80,8 +80,12 @@ function sh(args: string[], cwd = REPO): string {
 }
 
 /** Monta um tarball sintético no formato da release dentro de root/src-pin. */
-function buildTarball(root: string, opts: { omit?: string; extra?: string } = {}): string {
-  const stage = join(root, "stage", `TsuruPDF-${VERSION}`);
+function buildTarball(
+  root: string,
+  opts: { omit?: string; extra?: string; version?: string } = {},
+): string {
+  const version = opts.version ?? VERSION;
+  const stage = join(root, "stage", `TsuruPDF-${version}`);
   mkdirSync(stage, { recursive: true });
   for (const name of ARCHIVE_FILES) {
     if (name === opts.omit) continue;
@@ -90,12 +94,16 @@ function buildTarball(root: string, opts: { omit?: string; extra?: string } = {}
   }
   if (opts.extra) writeFileSync(join(stage, opts.extra), "extra\n");
   chmodSync(join(stage, "TsuruPDF"), 0o755);
-  const tarball = join(root, `TsuruPDF-${VERSION}-x86_64-unknown-linux-gnu.tar.xz`);
-  sh(["tar", "-cJf", tarball, "-C", join(root, "stage"), `TsuruPDF-${VERSION}`]);
+  const tarball = join(root, `TsuruPDF-${version}-x86_64-unknown-linux-gnu.tar.xz`);
+  sh(["tar", "-cJf", tarball, "-C", join(root, "stage"), `TsuruPDF-${version}`]);
   return tarball;
 }
 
-function buildPackages(root: string, tarball: string): { deb: string; rpm: string; out: string } {
+function buildPackages(
+  root: string,
+  tarball: string,
+  version = VERSION,
+): { deb: string; rpm: string; out: string } {
   const out = join(root, "out");
   mkdirSync(out, { recursive: true });
   const run = Bun.spawnSync(["bash", SCRIPT, tarball, out], { cwd: REPO });
@@ -103,8 +111,8 @@ function buildPackages(root: string, tarball: string): { deb: string; rpm: strin
     throw new Error(`bundle-linux-packages.sh falhou: ${run.stderr.toString().trim()}`);
   }
   return {
-    deb: join(out, `TsuruPDF-${VERSION}-x86_64.deb`),
-    rpm: join(out, `TsuruPDF-${VERSION}-x86_64.rpm`),
+    deb: join(out, `TsuruPDF-${version}-x86_64.deb`),
+    rpm: join(out, `TsuruPDF-${version}-x86_64.rpm`),
     out,
   };
 }
@@ -248,6 +256,42 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // Achado 2 da revisão TSUR-122: o nightly tem de ordenar ABAIXO do estável
+  // que ele precede, senão quem instalou o canal instável nunca sobe para o
+  // estável com `apt upgrade`/`dnf upgrade`.
+  test.skipIf(!hasDpkgDeb || !hasRpm)(
+    "versão nightly ordena abaixo do estável nos dois formatos",
+    () => {
+      const nightly = "9.9.9-nightly.20261213.22";
+      const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-order-"));
+      try {
+        const built = buildPackages(root, buildTarball(root, { version: nightly }), nightly);
+        const debVersion = debControl(built.deb).Version;
+        expect(debVersion).toBe("9.9.9~nightly.20261213.22");
+        // dpkg: nightly < estável da mesma versão.
+        expect(Bun.spawnSync(["dpkg", "--compare-versions", debVersion, "lt", "9.9.9"]).exitCode).toBe(0);
+
+        const nevra = sh(["rpm", "-qp", "--queryformat", "%{VERSION}-%{RELEASE}", built.rpm]).trim();
+        expect(nevra).toBe("9.9.9-0.1.2026121322nightly");
+        const cmp = sh(["rpm", "--eval", "%{lua: print(rpm.vercmp(\"9.9.9-1\", \"9.9.9-0.1.2026121322nightly\"))}"]).trim();
+        expect(cmp).toBe("1");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // Achado 3 da revisão TSUR-122: ` Homepage:` indentado vira continuação da
+  // Description e o .deb sai sem o campo.
+  test.skipIf(!hasDpkgDeb)("o .deb carrega Homepage e Description como campos distintos", () => {
+    withPackages(({ deb }) => {
+      const control = debControl(deb);
+      expect(control.Homepage).toBe("https://github.com/claudiumio/tsurupdf");
+      expect(control.Description).toContain("TsuruPDF");
+      expect(control.Description).not.toContain("Homepage");
+    });
   });
 
   test("control.in e tsurupdf.spec.in declaram nome e sufixo -bin", () => {

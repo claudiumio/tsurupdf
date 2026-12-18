@@ -6,10 +6,10 @@ Architecture: @ARCH@
 Maintainer: Claudio Junior <claudioorjunior@gmail.com>
 Depends: libc6 (>= 2.39), libcups2t64 | libcups2, libgcc-s1, libglvnd0, libgl1, libxkbcommon0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6
 Recommends: mesa-libgallium | libgl1-mesa-glx, libegl1, libcups2t64 | libcups2, cups
+Homepage: https://github.com/claudiumio/tsurupdf
 Description: TsuruPDF — fast, light PDF reader (read, annotate, mark, print)
  A single glibc-linked binary with libpdfium.so side by side (no rpath):
  the engine loads the library by absolute path next to the executable.
  Depends are the direct NEEDED of the binary (libcups2t64|libcups2 is the
  t64 rename in Debian 13/Ubuntu 24.04+); dlopen-only libraries (GL/EGL,
  mesa drivers) are Recommends so the app still opens without a GPU stack.
- Homepage: https://github.com/claudiumio/tsurupdf

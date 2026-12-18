@@ -75,6 +75,12 @@ sudo zypper install --no-gpg-checks ./dist/TsuruPDF-*-x86_64.rpm   # openSUSE
   — o binário liga `libGL.so.1`, o dispatch.
 - O `rpmbuild` recusa `-` no `Version`: versão nightly vira
   `Version` base + `Release` com data/run; a estável fica inteira.
+- **O nightly ordena abaixo do estável** da mesma versão nos dois
+  formatos: `.deb` sai com `Version: 1.0.1~nightly.…` e o `.rpm` com
+  `Release: 0.1.…nightly`, então quem instalou o canal instável sobe
+  para o estável com `apt upgrade`/`dnf upgrade` em vez de ficar preso.
+  O nome do arquivo continua carregando a versão crua, igual ao asset
+  da release.
 - RPM local não assinado: o `zypper` exige `--no-gpg-checks` (o `dnf`
   avisa e instala). Assinatura de pacote é trabalho pós-1.0.
 
