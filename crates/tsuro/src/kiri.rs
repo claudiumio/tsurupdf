@@ -1402,27 +1402,6 @@ pub fn bar_input_style(
     }
 }
 
-/// Campo de busca da barra (spec §5): superfície própria de 24 px, raio
-/// pílula e borda de 1 px `separator`. No escuro a superfície é `fill_1` (o
-/// branco do kit é do tema claro); o anel de acento do foco fica no
-/// `bar_input_style` do campo interno, que é transparente.
-pub fn search_field_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(if tokens.is_dark {
-            tokens.surface
-        } else {
-            tokens.elevated
-        })),
-        border: Border {
-            color: tokens.line,
-            width: 1.0,
-            radius: radius(Radius::Pill).into(),
-        },
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
-    }
-}
-
 // ── Fatia estado vazio (Stitch) ────────────────────────────────────────────
 
 /// Dropzone do estado vazio (Stitch): fundo `surface`, raio 12. O tracejado

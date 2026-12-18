@@ -1942,42 +1942,25 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
             .style(kiri::tab_pill_style(t, true));
         // Busca (zona final, spec §5): campo próprio, 24 de altura, raio
         // pílula. A navegação (contador + ‹ ›) fica dentro do campo.
-        let search = container(
-            row![
-                tip(
-                    t,
-                    kiri::ori_small!("search", t.accent),
-                    if cfg!(target_os = "macos") {
-                        t.lang
-                            .pick("Buscar no documento (Cmd+F)", "Find in document (Cmd+F)")
-                    } else {
-                        t.lang
-                            .pick("Buscar no documento (Ctrl+F)", "Find in document (Ctrl+F)")
-                    },
-                    Position::Bottom
-                ),
-                text_input(
-                    t.lang.pick("Buscar no documento...", "Find in document..."),
-                    ready.search.query()
-                )
-                .id(search_input_id())
-                .on_input(Message::SearchChanged)
-                .on_submit(Message::SearchSubmit)
-                .style(kiri::bar_input_style(t))
-                .padding([4, 8])
-                .size(body.size)
-                .line_height(body.line_height)
-                .width(Length::Fixed(150.0)),
-                search_nav(ready, t),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
+        let search = crate::ui::field::search_field(
+            t,
+            ready.search.query(),
+            t.lang.pick("Buscar no documento...", "Find in document..."),
         )
-        .height(Length::Fixed(kiri::control_height(
-            kiri::ControlHeight::Regular,
-        )))
-        .padding(Padding::from([0, 10]))
-        .style(kiri::search_field_style(t));
+        .id(search_input_id())
+        .on_input(Message::SearchChanged)
+        .on_submit(Message::SearchSubmit)
+        .tone(crate::ui::button::Tone::Accent)
+        .tip(if cfg!(target_os = "macos") {
+            t.lang
+                .pick("Buscar no documento (Cmd+F)", "Find in document (Cmd+F)")
+        } else {
+            t.lang
+                .pick("Buscar no documento (Ctrl+F)", "Find in document (Ctrl+F)")
+        })
+        .trailing(search_nav(ready, t))
+        .width(Length::Fixed(150.0))
+        .view();
 
         // O fim da barra é o que sobrou do chrome depois que os painéis
         // desceram para a faixa de comandos: o aviso de versão e o ⋯.
@@ -8707,10 +8690,11 @@ mod tests {
         );
         // 23 antes da ferramenta (issue #274): os verbos H/U/S/N foram
         // quatro dicas em alvo para um `verb` com uma só — três sítios a
-        // menos, 20. Itens sobem de 8 para 10: os dois do grupo de ferramenta.
+        // menos, 20. A dica do glifo de busca desceu para o
+        // `ui::field::search_field` (`.tip`), então o `view.rs` fica com 19.
         assert_eq!(
             VIEW.matches(below).count(),
-            20,
+            19,
             "dicas penduradas em alvo, uma por sítio do `view.rs`"
         );
         assert_eq!(

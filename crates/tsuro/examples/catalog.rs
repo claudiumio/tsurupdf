@@ -390,11 +390,26 @@ fn fields_section<'a>(t: Tokens, query: &'a str, on_input: fn(String) -> Msg) ->
         .width(Length::Fixed(180.0))
         .trailing(clear)
         .view();
+    let chrome = field::search_field(t, query, "Buscar no documento...")
+        .on_input(on_input)
+        .width(Length::Fixed(180.0))
+        .tone(button::Tone::Accent)
+        .tip("Buscar no documento (Cmd+F)")
+        .trailing(
+            button::icon(t, "x")
+                .size(Size::Mini)
+                .on_press(Msg::Nope)
+                .view(),
+        )
+        .view();
     section(
         t,
         "Campo de busca · 24, pílula",
         column![
-            row![rest, cell(t, "com limpar", with_trailing)]
+            row![rest, cell(t, "do chrome · glifo acento + dica", chrome)]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            row![cell(t, "com limpar", with_trailing)]
                 .spacing(12)
                 .align_y(Alignment::Center),
             row![cell(t, "foco", focus), cell(t, "desabilitado", disabled)].spacing(12),

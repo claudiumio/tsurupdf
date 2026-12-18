@@ -14,6 +14,8 @@ use iced::widget::{container, text_input, Row};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::kiri::{self, TextKind, TextStyle, Tokens};
+use crate::ui::button::Tone;
+use crate::ui::tooltip::{self, Position};
 use crate::ui::State;
 
 /// Medidas do campo.
@@ -55,6 +57,8 @@ pub struct SearchField<'a, M> {
     on_submit: Option<M>,
     trailing: Option<Element<'a, M>>,
     width: Length,
+    tone: Tone,
+    tip: Option<String>,
 }
 
 pub fn search_field<'a, M>(
@@ -71,6 +75,8 @@ pub fn search_field<'a, M>(
         on_submit: None,
         trailing: None,
         width: Length::Shrink,
+        tone: Tone::Neutral,
+        tip: None,
     }
 }
 
@@ -101,6 +107,19 @@ impl<'a, M: Clone + 'static> SearchField<'a, M> {
         self
     }
 
+    /// Tom do glifo. O campo do chrome desenha o ícone em `accent` (spec §5);
+    /// o de painel é `muted` e não compete com o conteúdo.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// Dica do glifo de busca — o atalho, para quem chega de teclado.
+    pub fn tip(mut self, label: impl Into<String>) -> Self {
+        self.tip = Some(label.into());
+        self
+    }
+
     pub fn view(self) -> Element<'a, M> {
         self.build(None)
     }
@@ -120,6 +139,8 @@ impl<'a, M: Clone + 'static> SearchField<'a, M> {
             on_submit,
             trailing,
             width,
+            tone,
+            tip,
         } = self;
         let spec = spec();
         let disabled = matches!(forced, Some(State::Disabled));
@@ -143,10 +164,20 @@ impl<'a, M: Clone + 'static> SearchField<'a, M> {
                 input = input.on_submit(on_submit);
             }
         }
-        let mut content: Vec<Element<'a, M>> = vec![
-            kiri::ori_icon("search", spec.icon, tokens.muted),
-            input.into(),
-        ];
+        let ink = match tone {
+            Tone::Accent => tokens.accent,
+            Tone::Neutral => tokens.muted,
+        };
+        let icon: Element<'a, M> = match tip {
+            Some(label) => tooltip::tip(
+                tokens,
+                kiri::ori_icon("search", spec.icon, ink),
+                label,
+                Position::Bottom,
+            ),
+            None => kiri::ori_icon("search", spec.icon, ink),
+        };
+        let mut content: Vec<Element<'a, M>> = vec![icon, input.into()];
         if let Some(trailing) = trailing {
             content.push(trailing);
         }
