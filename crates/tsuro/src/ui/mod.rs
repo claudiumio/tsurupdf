@@ -30,6 +30,7 @@ pub mod menu;
 pub mod pager;
 pub mod segmented;
 pub mod tab;
+pub mod tab_strip;
 pub mod tooltip;
 
 use iced::Padding;

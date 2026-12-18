@@ -144,10 +144,12 @@ pub(crate) fn width_px(text: &str, size: f32) -> f32 {
 
 /// Nome inteiro se couber em `budget` px; senão elipse no meio, metade cabeça
 /// e metade cauda, encolhendo até o resultado medido caber. Sem espaço nem
-/// para a elipse, devolve `"…"`.
-pub(crate) fn fit(name: &str, budget: f32, size: f32) -> String {
+/// para a elipse, devolve `"…"`. O peso é argumento porque o nome da aba ativa
+/// é 600: medir o corte na Regular deixa a elipse curta e o texto desenhado
+/// passa do orçamento.
+pub(crate) fn fit_at(name: &str, budget: f32, size: f32, weight: Weight) -> String {
     let name: String = name.nfc().collect();
-    if width_px(&name, size) <= budget {
+    if width_px_at(&name, size, weight) <= budget {
         return name;
     }
     let chars: Vec<char> = name.chars().collect();
@@ -162,7 +164,7 @@ pub(crate) fn fit(name: &str, budget: f32, size: f32) -> String {
             .chain(std::iter::once(ELLIPSIS))
             .chain(chars[n - tail..].iter().copied())
             .collect();
-        if width_px(&out, size) <= budget {
+        if width_px_at(&out, size, weight) <= budget {
             return out;
         }
         // Encolhe a cauda e a cabeça em revezamento, para o corte ficar no
@@ -184,7 +186,7 @@ pub(crate) fn fit(name: &str, budget: f32, size: f32) -> String {
 mod tests {
     use unicode_normalization::UnicodeNormalization;
 
-    use crate::fit::{advance, advance_at, fit, width_px, width_px_at, Weight};
+    use crate::fit::{advance, advance_at, fit_at, width_px, width_px_at, Weight};
     use crate::kiri::TAB_NAME_MAX;
 
     /// Nomes reais e os piores casos: acento longo, CJK e emoji.
@@ -262,7 +264,7 @@ mod tests {
     #[test]
     fn long_name_gets_a_middle_ellipsis_within_budget() {
         let name = "Relatorio_de_Atividades_2024_final_v3.pdf";
-        let out = fit(name, 200.0, 13.0);
+        let out = fit_at(name, 200.0, 13.0, Weight::Regular);
         assert!(out.contains('…'));
         assert!(!out.starts_with('…') && !out.ends_with('…'));
         assert!(
@@ -274,12 +276,15 @@ mod tests {
 
     #[test]
     fn short_name_is_untouched() {
-        assert_eq!(fit("guia-folio.pdf", 200.0, 13.0), "guia-folio.pdf");
+        assert_eq!(
+            fit_at("guia-folio.pdf", 200.0, 13.0, Weight::Regular),
+            "guia-folio.pdf"
+        );
     }
 
     #[test]
     fn accented_long_name_respects_the_budget() {
-        let out = fit("RELAÇÃO_DE_ÇÕES_ÓRGÃOS.pdf", 200.0, 13.0);
+        let out = fit_at("RELAÇÃO_DE_ÇÕES_ÓRGÃOS.pdf", 200.0, 13.0, Weight::Regular);
         assert!(
             width_px(&out, 13.0) <= 200.0,
             "{out} {}",
@@ -292,7 +297,7 @@ mod tests {
         let composed = "Locação_e_Ação_2024.pdf";
         let decomposed: String = composed.nfd().collect();
         assert_ne!(composed, decomposed);
-        let out = fit(&decomposed, 400.0, 13.0);
+        let out = fit_at(&decomposed, 400.0, 13.0, Weight::Regular);
         assert_eq!(out, composed);
         assert_eq!(width_px(&decomposed, 13.0), width_px(composed, 13.0));
     }
@@ -301,7 +306,7 @@ mod tests {
     fn every_budget_holds_the_measured_invariant() {
         for budget in [60.0, 120.0, 200.0, 400.0] {
             for name in NAMES {
-                let out = fit(name, budget, 13.0);
+                let out = fit_at(name, budget, 13.0, Weight::Regular);
                 assert!(
                     width_px(&out, 13.0) <= budget,
                     "{name} budget {budget} out {out} {}",
@@ -314,7 +319,7 @@ mod tests {
     #[test]
     fn budget_below_the_ellipsis_gives_the_ellipsis() {
         for name in NAMES {
-            assert_eq!(fit(name, 5.0, 13.0), "…");
+            assert_eq!(fit_at(name, 5.0, 13.0, Weight::Regular), "…");
         }
     }
 
