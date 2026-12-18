@@ -32,7 +32,7 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Botão de barra (ícone 28×28) | `view.rs:336 bar_button`, `view.rs:331 bar_icon`, `kiri.rs:732 bar_btn_style` | §5 Barra | **lote 1** |
 | Botão de ícone (painel/folha) | `view.rs:313 control_style`, `view.rs:320 control_active`, `kiri.rs:705 ibtn_style` | §5 Botões | **lote 1** |
 | Grupo segmentado da barra (‹ ›, zoom) | `view.rs:352 control_seg`, `kiri.rs:771 seg_style` | §5 Segmentado | **lote 1** (variante `Pill`) |
-| Pílula de busca | `view.rs:690`–`723`, `kiri.rs:1279 search_field_style`, `kiri.rs:1251 bar_input_style`, `view.rs:610 search_nav` | §5 Busca | **lote 1** (campo) + fila (navegação) |
+| Pílula de busca | `ui::field::search_field` (o campo da barra usa `.tone(Accent)` e `.tip(..)`), `view.rs search_nav`; painel e paleta seguem com `kiri::bar_input_style` em contêiner próprio | §5 Busca | **lote 1** (campo) + fila (navegação) |
 | Pílula central de página/zoom | `view.rs:728`–`794`, `kiri.rs:758 pill_style` | §5 Barra | fila (lote 2) |
 | Campo de página | `view.rs:733`–`743` (`bar_input_style`) | §5 Busca | fila (lote 2) |
 | Dica (tooltip) | 29 sítios chamando `ui::tooltip::tip` — 23 em `view.rs`, 6 nos itens de `ui::segmented` (contados por chamada, não por grep de texto); `kiri.rs:943 tooltip_style` só até a etapa 7 | §5 Tooltip | **lote 1** |
