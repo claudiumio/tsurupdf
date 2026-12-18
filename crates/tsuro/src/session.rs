@@ -14181,21 +14181,16 @@ mod tests {
         });
     }
 
-    /// O botão "Abrir outro" continua ligado ao seletor: o estado de erro
-    /// aceita `PickFile` e uma escolha leva direto a abrir o arquivo (L34).
+    /// O botão "Abrir outro" continua ligado ao seletor: uma escolha na tela de
+    /// erro leva direto a abrir o arquivo (L34). O `PickFile` em si levanta o
+    /// painel do SO e não roda em teste — o que se prova aqui é o roteamento
+    /// da escolha, que era onde o gesto morria.
     #[test]
-    fn pick_file_from_the_failed_screen_opens_the_chosen_document() {
+    fn a_pick_from_the_failed_screen_opens_the_chosen_document() {
         isolated(|| {
             let mut session = Session::from_cli(vec![PathBuf::from("/tmp/sumiu.pdf")]);
             let _ = session.finish_open(Err(OpenError::Io("sumiu".into())));
             assert!(matches!(session, Session::Failed { .. }));
-            // O clique em si é um `Task` (o painel do SO abre fora daqui):
-            // o que o teste prova é que ele não é engolido no roteamento.
-            let _ = session.update(Message::PickFile);
-            assert!(
-                matches!(session, Session::Failed { .. }),
-                "pedir o seletor não mexe no estado"
-            );
             apply(
                 &mut session,
                 Message::PickedFile {
@@ -14210,13 +14205,11 @@ mod tests {
         });
     }
 
-    /// Mesmo wiring na tela vazia: o botão "Abrir PDF" pede o seletor.
+    /// Mesmo wiring na tela vazia: o botão "Abrir PDF" abre o que foi escolhido.
     #[test]
-    fn pick_file_from_the_empty_screen_is_not_swallowed() {
+    fn a_pick_from_the_empty_screen_opens_the_chosen_document() {
         isolated(|| {
             let mut session = Session::empty();
-            let _ = session.update(Message::PickFile);
-            assert!(matches!(session, Session::Empty(_)));
             apply(
                 &mut session,
                 Message::PickedFile {
