@@ -82,6 +82,7 @@ fn page<'a>(
         fields_section(t, query, on_input),
         menu_section(t),
         badge_section(t),
+        tab_section(t),
         tooltip_section(t),
     ]
     .spacing(14)
@@ -134,6 +135,15 @@ fn cell<'a>(t: Tokens, label: &'a str, element: Element<'a, Msg>) -> Element<'a,
         .spacing(4)
         .align_x(Alignment::Center)
         .width(Length::Fixed(66.0))
+        .into()
+}
+
+/// Célula de controle largo (campo, aba): a largura é a do elemento, não a
+/// coluna fixa de 66 do `cell`, senão a pílula de 180 ou de 26 sai cortada.
+fn fit_cell<'a>(t: Tokens, label: &'a str, element: Element<'a, Msg>) -> Element<'a, Msg> {
+    column![element, text(label).size(10).color(t.faint)]
+        .spacing(4)
+        .align_x(Alignment::Center)
         .into()
 }
 
@@ -405,12 +415,6 @@ fn segmented_section(t: Tokens) -> Element<'static, Msg> {
 }
 
 fn fields_section<'a>(t: Tokens, query: &'a str, on_input: fn(String) -> Msg) -> Element<'a, Msg> {
-    let field_cell = move |label: &'a str, element: Element<'a, Msg>| -> Element<'a, Msg> {
-        column![element, text(label).size(10).color(t.faint)]
-            .spacing(4)
-            .align_x(Alignment::Center)
-            .into()
-    };
     let width = Length::Fixed(220.0);
     let rest = field::search_field(t, query, "Buscar no documento...")
         .on_input(on_input)
@@ -447,15 +451,15 @@ fn fields_section<'a>(t: Tokens, query: &'a str, on_input: fn(String) -> Msg) ->
         t,
         "Campo de busca · 24, pílula",
         column![
-            row![rest, field_cell("do chrome · glifo acento + dica", chrome)]
+            row![rest, fit_cell(t, "do chrome · glifo acento + dica", chrome)]
                 .spacing(12)
                 .align_y(Alignment::Center),
-            row![field_cell("com limpar", with_trailing)]
+            row![fit_cell(t, "com limpar", with_trailing)]
                 .spacing(12)
                 .align_y(Alignment::Center),
             row![
-                field_cell("foco", focus),
-                field_cell("desabilitado", disabled)
+                fit_cell(t, "foco", focus),
+                fit_cell(t, "desabilitado", disabled)
             ]
             .spacing(12),
         ]
@@ -549,6 +553,49 @@ fn badge_section(t: Tokens) -> Element<'static, Msg> {
     ]
     .spacing(10);
     section(t, "Pílula de update · controle + 4, raio 99", states.into())
+}
+
+fn tab_section(t: Tokens) -> Element<'static, Msg> {
+    let close = |ink| {
+        iced::widget::button(text("×").size(13).line_height(16.0).color(ink))
+            .padding(Padding::from([4, 6]))
+            .style(kiri::ibtn_style(t, false))
+            .on_press(Msg::Nope)
+    };
+    let dot = container(Space::new().width(Length::Fixed(6.0)))
+        .width(Length::Fixed(6.0))
+        .height(Length::Fixed(6.0))
+        .style(kiri::bar_dot_style(t));
+    let name = |ink| text("guia-folio.pdf").size(13).line_height(16.0).color(ink);
+    let bar = tsuro::ui::tab::tab(
+        t,
+        row![dot, name(t.ink), close(t.muted)]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .placement(tsuro::ui::tab::Placement::Bar)
+    .preview(tsuro::ui::tab::Surface::Active)
+    .view();
+    let active = tsuro::ui::tab::tab(t, row![name(t.ink), close(t.muted)].spacing(6))
+        .preview(tsuro::ui::tab::Surface::Active)
+        .view();
+    let rest = tsuro::ui::tab::tab(t, row![name(t.muted), close(t.faint)].spacing(6))
+        .preview(tsuro::ui::tab::Surface::Rest)
+        .view();
+    section(
+        t,
+        "Aba · 26, raio 9",
+        column![
+            fit_cell(t, "barra (inset 9)", bar),
+            row![
+                fit_cell(t, "faixa · ativa", active),
+                fit_cell(t, "faixa · repouso", rest)
+            ]
+            .spacing(12),
+        ]
+        .spacing(10)
+        .into(),
+    )
 }
 
 fn tooltip_section(t: Tokens) -> Element<'static, Msg> {

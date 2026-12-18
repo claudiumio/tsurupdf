@@ -812,24 +812,6 @@ pub fn seg_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
     }
 }
 
-/// Aba (spec §5): 26 de altura, raio 9, sem moldura. A ativa leva `fill_1` e
-/// peso 600 (no `view.rs`); a inativa é transparente com texto `label_2`.
-pub fn tab_pill_style(tokens: Tokens, active: bool) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(if active {
-            tokens.surface
-        } else {
-            Color::TRANSPARENT
-        })),
-        border: Border {
-            radius: radius(Radius::Tab).into(),
-            ..Border::default()
-        },
-        text_color: Some(if active { tokens.ink } else { tokens.muted }),
-        ..container::Style::default()
-    }
-}
-
 /// Gravidade de uma verificação exibida na ficha de assinatura. Não existe
 /// "válida" global: cada dimensão tem a sua cor, e o dot do escudo mostra a pior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1749,23 +1731,6 @@ mod tests {
             (s.size, s.line_height, s.weight),
             (11.0, iced::Pixels(14.0), 700)
         );
-    }
-
-    #[test]
-    fn tab_pill_fills_active_and_keeps_inactive_flat() {
-        // Spec §5: a aba ativa leva `fill_1` (`surface`); a inativa é
-        // transparente, sem moldura, e o texto cai para `label_2`.
-        let dark = Tokens::for_theme(Theme::Dark, Lang::Pt);
-        let style = tab_pill_style(dark, false)(&iced::Theme::Dark);
-        assert!(matches!(style.background, Some(Background::Color(c)) if c.a == 0.0));
-        assert_eq!(style.border.width, 0.0);
-        assert_eq!(style.text_color, Some(dark.muted));
-        let style = tab_pill_style(dark, true)(&iced::Theme::Dark);
-        assert!(matches!(style.background, Some(Background::Color(c)) if c == dark.surface));
-        assert_eq!(style.text_color, Some(dark.ink));
-        let light = Tokens::for_theme(Theme::Light, Lang::Pt);
-        let style = tab_pill_style(light, true)(&iced::Theme::Light);
-        assert!(matches!(style.background, Some(Background::Color(c)) if c == light.surface));
     }
 
     #[test]
