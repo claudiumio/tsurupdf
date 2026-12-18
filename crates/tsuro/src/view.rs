@@ -1891,7 +1891,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // Aba do documento na barra: dot (marcas da sessão ainda não salvas) +
         // nome do arquivo com elipse no meio + × de fechar. É a aba ativa na
         // linguagem da faixa de abas — mesma superfície, mesmo raio, mesma
-        // altura de pílula (`tab_pill_style`) —, então com um documento só o
+        // altura de pílula (`ui::tab`) —, então com um documento só o
         // leitor já vê que o PDF aberto é uma aba, sem a faixa entrar e sem
         // custar altura de chrome. A faixa de verdade continua a partir de dois
         // documentos; aqui nada muda em `chrome_rows`.
@@ -1946,15 +1946,10 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // nascia a 1 px do canto arredondado e parecia cortado. O × leva
         // [4, 6] para medir os 24 da caixa (26 − 2 de moldura): com [2, 5] o
         // conteúdo media 20 e a linha ficava 2 px acima do centro da pílula.
-        let doc_pill = container(doc_row)
-            .padding(Padding {
-                top: 1.0,
-                right: 1.0,
-                bottom: 1.0,
-                left: 9.0,
-            })
-            .height(Length::Fixed(kiri::TAB_PILL_HEIGHT))
-            .style(kiri::tab_pill_style(t, true));
+        let doc_pill = crate::ui::tab::tab(t, doc_row)
+            .active(true)
+            .inset_left(9.0)
+            .view();
         // Busca (zona final, spec §5): campo próprio, 24 de altura, raio
         // pílula. A navegação (contador + ‹ ›) fica dentro do campo.
         let search = crate::ui::field::search_field(
@@ -5439,10 +5434,9 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
         );
         // Padding de 1px: o hover dos botões não cobre a moldura.
         strip = strip.push(
-            container(row![name, close].align_y(Alignment::Center))
-                .padding(1)
-                .height(Length::Fixed(kiri::TAB_PILL_HEIGHT))
-                .style(kiri::tab_pill_style(t, active)),
+            crate::ui::tab::tab(t, row![name, close].align_y(Alignment::Center))
+                .active(active)
+                .view(),
         );
     }
     // Faixa de abas (issue #40): o grupo centra na janela como a pílula da
