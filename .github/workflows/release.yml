@@ -225,7 +225,9 @@ jobs:
 
   publish:
     needs: [gate, macos, windows]
-    if: needs.gate.outputs.publish == 'true'
+    # Só a main e tags publicam: um dispatch numa branch arbitrária executaria
+    # `scripts/publish-release.sh` do ref disparado com token de escrita.
+    if: needs.gate.outputs.publish == 'true' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     runs-on: ubuntu-latest
     permissions:
       contents: write
