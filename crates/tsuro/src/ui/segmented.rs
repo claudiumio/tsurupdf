@@ -677,16 +677,14 @@ mod tests {
         assert_eq!(focus.border.width, 2.0);
     }
 
-    /// A `Mark` repete pixel a pixel o `kiri::bar_mark_style` que ela
-    /// substituiu no grupo de marcar e na barra de seleção — fundo, fio, raio
-    /// e a cor de texto herdada pelo rótulo. Se um dos dois mudar sozinho, o
-    /// grupo volta a divergir sem ninguém ver.
-    ///
-    /// O último usuário de `bar_mark_style` é o selo de atualização. Quando ele
-    /// passar para esta variante, a função pode sair: os valores esperados viram
-    /// literais aqui, com os mesmos números, em vez de o teste ser apagado.
+    /// A `Mark` herdou pixel a pixel o `kiri::bar_mark_style` que ela substituiu
+    /// no grupo de marcar e na barra de seleção: fundo, fio, raio e a cor de
+    /// texto herdada pelo rótulo. O último chamador daquele estilo era o selo de
+    /// atualização, que desde a pílula de update (`ui::badge`) também usa esta
+    /// geometria — o estilo saiu do `kiri.rs` e os números ficam aqui, literais,
+    /// para um deles não mudar sozinho.
     #[test]
-    fn mark_track_paints_the_same_as_the_style_it_replaced() {
+    fn mark_track_keeps_the_paint_of_the_style_it_replaced() {
         for theme in [Theme::Light, Theme::Dark] {
             let t = Tokens::for_theme(theme, Lang::Pt);
             let mark = spec(Variant::Mark, Size::Regular, mac());
@@ -696,10 +694,15 @@ mod tests {
                 "{theme:?}: a geometria da Mark é a da pílula"
             );
             let ours = track_style(t, Variant::Mark, mark)(&iced::Theme::Light);
-            let theirs = crate::kiri::bar_mark_style(t)(&iced::Theme::Light);
-            assert_eq!(ours.background, theirs.background, "{theme:?}: fundo");
-            assert_eq!(ours.border, theirs.border, "{theme:?}: fio e raio");
-            assert_eq!(ours.text_color, theirs.text_color, "{theme:?}: texto");
+            assert_eq!(
+                ours.background,
+                Some(iced::Background::Color(t.elevated)),
+                "{theme:?}: fundo `elevated`"
+            );
+            assert_eq!(ours.border.width, 1.0, "{theme:?}: fio de 1 px");
+            assert_eq!(ours.border.radius, 99.0.into(), "{theme:?}: raio 99");
+            assert_eq!(ours.border.color.a, 0.3, "{theme:?}: fio é o acento a 30%");
+            assert_eq!(ours.text_color, Some(t.ink), "{theme:?}: texto herdado");
         }
     }
 

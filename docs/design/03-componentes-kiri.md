@@ -20,7 +20,7 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Barra de ferramentas (três zonas) | `view.rs:642 topbar` | §5 Barra | fila (lote 2) |
 | Separador vertical da barra | `kiri.rs:692 vsep` | §5 Barra | fila (lote 2) |
 | Pílula do documento (título + caminho) | `view.rs:660`–`690` (dentro de `topbar`), `kiri.rs:1203 bar_doc_style` | §5 Barra | fila (lote 2) |
-| Badge de versão nova | `view.rs:439 update_badge`, `kiri.rs:1231 bar_mark_style` | §5 Barra | fila (lote 2) |
+| Badge de versão nova | `ui/badge.rs` (`spec`, `width`, `pill`), migrado de `view.rs update_badge` + `kiri.rs bar_mark_style` (removido) | §2.3 | **lote 2** |
 | Faixa de abas | `view.rs:4449 tab_strip`, `kiri.rs:617 TAB_PILL_HEIGHT`, `kiri.rs:620 TAB_STRIP_AIR` | §5 Abas | fila (lote 2) |
 | Aba (pílula ativa/inativa) | `kiri.rs:788 tab_pill_style`, `view.rs:4470`–`4490` | §5 Abas | fila (lote 2) |
 | Barra de progresso | `view.rs:3824 progress`, `kiri.rs:632 PROGRESS_HEIGHT` | §5 Progresso | fila (lote 4) |
@@ -166,6 +166,7 @@ tooltip::tip(
 | `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16 |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
+| `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/15,6: prefixo 600, tag 500 — a pílula fixa `.size(12)` e o peso, sem `line_height`, então a entrelinha é a padrão do iced (1,3 × 12); `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |
 | `ui::action` (rótulo) | 24 / 28 / 32 | ∞ no primário, 6 no fantasma | — | 4/10 · 6/14 · 8/12 | 13/16 |
 
 `ui::action` é o botão de rótulo (diálogos, HUD, cartões). Exporta `primary` e `ghost`, não perigoso: o `Danger` da §5 não tem chamador em nenhum sítio e sai quando tiver. Altura é a da spec porque o rótulo mede uma linha; quem recebe rótulo de comprimento variável com largura cheia (a lista de posições do HUD, `caminho — página N`) chama `.wrap(true)` e a altura passa a ser a do conteúdo. `.focus(bool)` desenha o anel de 2 px: `accent` no fantasma, `ink` no preenchido (acento sobre acento não aparece). Desabilitado, o primário pinta `track` e o rótulo é `faint` puxado 8% na direção dessa superfície — `faint` puro dava 1,98:1 no escuro, acima do teto 1,9 da banda, e um rótulo claro demais lê como habilitado; com os 8% os dois temas ficam dentro (1,86 escuro / 1,57 claro). **Divergência registrada:** a §5 de `01-fundacao-visual.md` desenha os botões de diálogo em 28 px com padding 8 e raio pílula; o código migrado mede 32 com padding 8/12 e pílula só no primário (o fantasma é raio 6). Ficou o código — é a fonte de verdade desde a liberação da Fase 2 — e é essa a tabela para a etapa 3.
