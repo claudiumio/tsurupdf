@@ -3,8 +3,13 @@ import { createHash } from "node:crypto";
 export const REPO = "claudiumio/tsuro-pdf";
 export const CLONE_URL = "https://github.com/claudiumio/tsuro-pdf.git";
 export const TRACKING_ISSUE = "https://github.com/claudiumio/tsuro-pdf/issues/5";
-/** Base da API; `TSURU_API_BASE` aponta para um servidor local nos testes do CLI. */
-export const API_BASE = process.env.TSURU_API_BASE ?? `https://api.github.com/repos/${REPO}`;
+/**
+ * Base da API do GitHub. Constante de propósito: quem baixa o binário também
+ * entrega o digest, então apontar isso para outro host por variável de
+ * ambiente transformaria o SHA-256 em teatro. Os testes injetam a base pelo
+ * parâmetro de `main`, que não existe no caminho do CLI.
+ */
+export const API_BASE = `https://api.github.com/repos/${REPO}`;
 export const MAC_APP_DEST = "/Applications/TsuruPDF.app";
 /** Instalação por usuário no Linux (XDG_DATA_HOME ou ~/.local/share). */
 export const LINUX_APP_DEST = "tsurupdf";
