@@ -66,6 +66,7 @@ pub fn tip<'a, M: Clone + 'a>(
 
 fn paint(tokens: Tokens, spec: Spec) -> container::Style {
     container::Style {
+        snap: true,
         background: Some(Background::Color(tokens.elevated)),
         border: Border {
             color: tokens.line,

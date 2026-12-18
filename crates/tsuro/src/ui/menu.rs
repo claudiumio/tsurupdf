@@ -178,7 +178,7 @@ impl<'a, M: Clone + 'static> MenuRow<'a, M> {
                 .color(ink)
                 .wrapping(Wrapping::None),
         );
-        content = content.push(Space::with_width(Length::Fill));
+        content = content.push(Space::new().width(Length::Fill));
         if let Some(hint) = hint {
             content = content.push(
                 text(hint)
