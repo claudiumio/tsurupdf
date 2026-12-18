@@ -164,10 +164,7 @@ impl<'a, M: Clone + 'static> SearchField<'a, M> {
                 input = input.on_submit(on_submit);
             }
         }
-        let ink = match tone {
-            Tone::Accent => tokens.accent,
-            Tone::Neutral => tokens.muted,
-        };
+        let ink = glyph_ink(tokens, tone);
         let icon: Element<'a, M> = match tip {
             Some(label) => tooltip::tip(
                 tokens,
@@ -207,6 +204,15 @@ fn frame_style(tokens: Tokens, spec: Spec) -> container::Style {
         },
         text_color: Some(tokens.ink),
         ..container::Style::default()
+    }
+}
+
+/// Cor do glifo pelo tom: o campo do chrome pede `Accent` (spec §5) e o de
+/// painel `Neutral`, que lê em `muted` para não competir com o conteúdo.
+fn glyph_ink(tokens: Tokens, tone: Tone) -> Color {
+    match tone {
+        Tone::Accent => tokens.accent,
+        Tone::Neutral => tokens.muted,
     }
 }
 
@@ -301,6 +307,16 @@ mod tests {
         assert!(ratio(luminance(light.muted), luminance(light.elevated)) >= 4.5);
         let dark = Tokens::for_theme(crate::kiri::Theme::Dark, crate::i18n::Lang::Pt);
         assert!(ratio(luminance(dark.muted), luminance(dark.surface)) >= 4.5);
+    }
+
+    #[test]
+    fn the_accent_tone_is_the_chrome_glyph() {
+        for theme in [crate::kiri::Theme::Light, crate::kiri::Theme::Dark] {
+            let t = Tokens::for_theme(theme, crate::i18n::Lang::Pt);
+            assert_eq!(glyph_ink(t, Tone::Accent), t.accent, "{theme:?}");
+            assert_eq!(glyph_ink(t, Tone::Neutral), t.muted, "{theme:?}");
+            assert_ne!(glyph_ink(t, Tone::Accent), glyph_ink(t, Tone::Neutral));
+        }
     }
 
     #[test]

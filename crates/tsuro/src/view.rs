@@ -8748,10 +8748,12 @@ mod tests {
     }
 
     /// O campo da barra é o único do kit com o glifo em `accent` (spec §5);
-    /// painel e paleta ficam em `muted`. Quem escolhe é o sítio, então o
-    /// guarda do tom mora aqui: trocar `Accent` por `Neutral` no
-    /// `search_field` da barra derruba este teste (não há outra asserção
-    /// sobre a cor do glifo em sítio nenhum — o catálogo só desenha).
+    /// painel e paleta ficam em `muted`, e quem escolhe é o sítio. Este
+    /// guarda é **tripwire, não prova de comportamento**: pega quem troca ou
+    /// apaga o `Tone::Accent` na chamada; um tom que chegue por variável cai
+    /// como falso-negativo, e um refactor que mova a chamada derruba como
+    /// falso-positivo. O comportamento do tom mora em
+    /// `ui::field::the_accent_tone_is_the_chrome_glyph`.
     #[test]
     fn the_bar_search_field_keeps_its_accent_glyph() {
         const VIEW: &str = include_str!("view.rs");
