@@ -52,6 +52,8 @@ pub struct Action<'a, M> {
     content: Element<'a, M>,
     size: Size,
     width: Option<Length>,
+    wrap: bool,
+    focus: bool,
     busy: bool,
     on_press: Option<M>,
 }
@@ -64,6 +66,8 @@ pub fn primary<'a, M: 'a>(tokens: Tokens, content: impl Into<Element<'a, M>>) ->
         content: content.into(),
         size: Size::Large,
         width: None,
+        wrap: false,
+        focus: false,
         busy: false,
         on_press: None,
     }
@@ -77,6 +81,8 @@ pub fn ghost<'a, M: 'a>(tokens: Tokens, content: impl Into<Element<'a, M>>) -> A
         content: content.into(),
         size: Size::Large,
         width: None,
+        wrap: false,
+        focus: false,
         busy: false,
         on_press: None,
     }
@@ -92,6 +98,22 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
     /// HUD é uma coluna de botões de largura cheia).
     pub fn width(mut self, width: Length) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Rótulo que pode quebrar: a altura deixa de ser a da spec e passa a ser a
+    /// do conteúdo mais o padding. A spec mede uma linha; com largura cheia e
+    /// caminho longo, o `Fixed` cortaria a segunda linha — e com ela o número
+    /// da página.
+    pub fn wrap(mut self, wrap: bool) -> Self {
+        self.wrap = wrap;
+        self
+    }
+
+    /// Anel de foco do kit (spec §5). O iced não dá foco a botão: quem rastreia
+    /// teclado passa o estado aqui, como o `ui::button` faz.
+    pub fn focus(mut self, focus: bool) -> Self {
+        self.focus = focus;
         self
     }
 
@@ -130,10 +152,13 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
             content,
             size,
             width,
+            wrap,
+            focus,
             busy,
             on_press,
         } = self;
         let spec = spec(role, size);
+        let focus = focus || matches!(forced, Some(State::Focus));
         let disabled = match forced {
             Some(state) => state == State::Disabled,
             None => on_press.is_none(),
@@ -143,10 +168,15 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
                 Some(state) => state.status(),
                 None => status,
             };
-            paint(tokens, role, size, busy, status)
+            paint(tokens, role, size, focus, busy, status)
         };
         let handler = clickable(busy, if disabled { None } else { on_press });
-        let widget = button(content).height(Length::Fixed(spec.height));
+        let height = if wrap {
+            Length::Shrink
+        } else {
+            Length::Fixed(spec.height)
+        };
+        let widget = button(content).height(height);
         let widget = match width {
             Some(width) => widget.width(width),
             None => widget,
@@ -174,6 +204,7 @@ pub(crate) fn paint(
     tokens: Tokens,
     role: Role,
     size: Size,
+    focus: bool,
     busy: bool,
     status: button::Status,
 ) -> button::Style {
@@ -188,15 +219,6 @@ pub(crate) fn paint(
                 (lift(tokens.accent, 0.08), tokens.bg)
             } else {
                 (tokens.accent, tokens.bg)
-            }
-        }
-        Role::Danger => {
-            if disabled {
-                (tokens.track, tokens.faint)
-            } else if hot {
-                (lift(tokens.danger, 0.08), tokens.page)
-            } else {
-                (tokens.danger, tokens.page)
             }
         }
         _ => {
@@ -218,13 +240,26 @@ pub(crate) fn paint(
         }
     };
     let spec = spec(role, size);
+    // No preenchido o anel é o `ink`: um anel de acento sobre acento não
+    // apareceria.
+    let (ring, ring_width) = if focus && !disabled {
+        let color = if matches!(role, Role::Primary) {
+            tokens.ink
+        } else {
+            tokens.accent
+        };
+        (color, 2.0)
+    } else {
+        (Color::TRANSPARENT, 0.0)
+    };
     button::Style {
         snap: true,
         background: Some(Background::Color(background)),
         text_color,
         border: Border {
+            color: ring,
+            width: ring_width,
             radius: spec.radius.into(),
-            ..Border::default()
         },
         shadow: Shadow::default(),
     }
@@ -262,13 +297,21 @@ mod tests {
     #[test]
     fn primary_fills_with_the_accent_and_keeps_it_while_busy() {
         let t = tokens(Theme::Dark);
-        let rest = paint(t, Role::Primary, Size::Large, false, button::Status::Active);
+        let rest = paint(
+            t,
+            Role::Primary,
+            Size::Large,
+            false,
+            false,
+            button::Status::Active,
+        );
         assert_eq!(rest.background, Some(Background::Color(t.accent)));
         assert_eq!(rest.text_color, t.bg);
         let hot = paint(
             t,
             Role::Primary,
             Size::Large,
+            false,
             false,
             button::Status::Hovered,
         );
@@ -285,6 +328,7 @@ mod tests {
             Role::Primary,
             Size::Large,
             false,
+            false,
             button::Status::Disabled,
         );
         assert_eq!(off.background, Some(Background::Color(t.track)));
@@ -293,6 +337,7 @@ mod tests {
             t,
             Role::Primary,
             Size::Large,
+            false,
             true,
             button::Status::Disabled,
         );
@@ -303,16 +348,77 @@ mod tests {
         );
     }
 
+    /// O foco é o anel de 2 px do kit, e no preenchido ele é `ink` — acento
+    /// sobre acento não aparece.
+    #[test]
+    fn focus_rings_the_action() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let t = tokens(theme);
+            let ghost = paint(
+                t,
+                Role::Ghost,
+                Size::Large,
+                true,
+                false,
+                button::Status::Active,
+            );
+            assert_eq!(ghost.border.color, t.accent, "{theme:?}");
+            assert_eq!(ghost.border.width, 2.0);
+            let primary = paint(
+                t,
+                Role::Primary,
+                Size::Large,
+                true,
+                false,
+                button::Status::Active,
+            );
+            assert_eq!(primary.border.color, t.ink, "{theme:?}");
+            let off = paint(
+                t,
+                Role::Ghost,
+                Size::Large,
+                true,
+                false,
+                button::Status::Disabled,
+            );
+            assert_eq!(
+                off.border.width, 0.0,
+                "{theme:?}: desabilitado não tem anel"
+            );
+        }
+    }
+
     #[test]
     fn ghost_rises_from_transparent_to_hover() {
         let t = tokens(Theme::Dark);
-        let rest = paint(t, Role::Ghost, Size::Large, false, button::Status::Active);
+        let rest = paint(
+            t,
+            Role::Ghost,
+            Size::Large,
+            false,
+            false,
+            button::Status::Active,
+        );
         assert_eq!(rest.background, Some(Background::Color(Color::TRANSPARENT)));
         assert_eq!(rest.text_color, t.muted);
-        let hot = paint(t, Role::Ghost, Size::Large, false, button::Status::Hovered);
+        let hot = paint(
+            t,
+            Role::Ghost,
+            Size::Large,
+            false,
+            false,
+            button::Status::Hovered,
+        );
         assert_eq!(hot.background, Some(Background::Color(t.hover)));
         assert_eq!(hot.text_color, t.ink);
-        let off = paint(t, Role::Ghost, Size::Large, false, button::Status::Disabled);
+        let off = paint(
+            t,
+            Role::Ghost,
+            Size::Large,
+            false,
+            false,
+            button::Status::Disabled,
+        );
         assert_eq!(off.text_color, t.faint);
     }
 
@@ -323,13 +429,5 @@ mod tests {
         assert_eq!(clickable(true, Some(1)), None);
         assert_eq!(clickable(false, Some(1)), Some(1));
         assert_eq!(clickable(false, None::<u8>), None);
-    }
-
-    #[test]
-    fn danger_is_the_red_of_the_kit() {
-        let t = tokens(Theme::Light);
-        let rest = paint(t, Role::Danger, Size::Large, false, button::Status::Active);
-        assert_eq!(rest.background, Some(Background::Color(t.danger)));
-        assert_eq!(rest.text_color, t.page);
     }
 }

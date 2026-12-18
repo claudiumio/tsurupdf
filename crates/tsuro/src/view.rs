@@ -3427,6 +3427,7 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
                     .size(12),
                 )
                 .width(Length::Fill)
+                .wrap(true)
                 .on_press(Message::PositionResume(index))
                 .view(),
             );

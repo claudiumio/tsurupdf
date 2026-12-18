@@ -221,9 +221,14 @@ fn actions_section(t: Tokens) -> Element<'static, Msg> {
             .on_press(Msg::Nope)
             .preview(state)
     };
+    let headline = |label| text(label).size(10).color(t.faint);
     let busy = action::primary(t, text("Enviando").size(13))
         .busy(true)
         .preview(State::Disabled);
+    let regular = action::primary(t, text("Abrir PDF").size(13))
+        .size(Size::Regular)
+        .on_press(Msg::Nope)
+        .preview(State::Rest);
     let mini = action::ghost(t, text("Recarregar").size(13))
         .size(Size::Mini)
         .on_press(Msg::Nope)
@@ -233,20 +238,22 @@ fn actions_section(t: Tokens) -> Element<'static, Msg> {
         "Ação com rótulo · 32/28/24, primário pílula",
         row![
             column![
-                text("primário").size(10).color(t.faint),
+                headline("primário"),
                 primary(State::Rest),
                 primary(State::Hover),
                 primary(State::Focus),
+                primary(State::Disabled),
             ]
             .spacing(6),
             column![
-                text("fantasma").size(10).color(t.faint),
+                headline("fantasma"),
                 ghost(State::Rest),
                 ghost(State::Hover),
+                ghost(State::Focus),
                 ghost(State::Disabled),
             ]
             .spacing(6),
-            column![text("em curso / mini").size(10).color(t.faint), busy, mini,].spacing(6),
+            column![headline("em curso · 28 · 24"), busy, regular, mini,].spacing(6),
         ]
         .spacing(10)
         .into(),

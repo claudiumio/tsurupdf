@@ -166,6 +166,9 @@ tooltip::tip(
 | `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16 |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
+| `ui::action` (rótulo) | 24 / 28 / 32 | ∞ no primário, 6 no fantasma | — | 4/10 · 6/14 · 8/12 | 13/16 |
+
+`ui::action` é o botão de rótulo (diálogos, HUD, cartões). Exporta `primary` e `ghost`, não perigoso: o `Danger` da §5 não tem chamador em nenhum sítio e sai quando tiver. Altura é a da spec porque o rótulo mede uma linha; quem recebe rótulo de comprimento variável com largura cheia (a lista de posições do HUD, `caminho — página N`) chama `.wrap(true)` e a altura passa a ser a do conteúdo. `.focus(bool)` desenha o anel de 2 px: `accent` no fantasma, `ink` no preenchido (acento sobre acento não aparece). **Divergência registrada:** a §5 de `01-fundacao-visual.md` desenha os botões de diálogo em 28 px com padding 8 e raio pílula; o código migrado mede 32 com padding 8/12 e pílula só no primário (o fantasma é raio 6). Ficou o código — é a fonte de verdade desde a liberação da Fase 2 — e é essa a tabela para a etapa 3.
 
 Tabela de pintura (resumo): fantasma repousa transparente, `hover` no ponteiro, `line` pressionado, `accent_bg` + `accent` selecionado, `faint` desabilitado; primário é `accent` com `bg` de conteúdo; perigoso é `danger` com `page`; foco é anel de 2 px `accent` (o iced desenha a borda dentro do alvo).
 
