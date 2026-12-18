@@ -140,8 +140,8 @@ function withPackages<T>(
 /** Maior versão de símbolo GLIBC exigida de forma FORTE (weak não conta). */
 function strongGlibcFloor(elves: string[]): string {
   const versions = elves.flatMap((elf) =>
-    [...sh(["readelf", "--version-info", elf]).matchAll(/Name: GLIBC_([0-9.]+)\s+Flags: ([a-z]+)/g)]
-      .filter((m) => m[2] !== "weak")
+    [...sh(["readelf", "--version-info", elf]).matchAll(/Name: GLIBC_([0-9.]+)\s+Flags: ([A-Za-z]+)/g)]
+      .filter((m) => m[2].toLowerCase() !== "weak")
       .map((m) => m[1]),
   );
   return versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).at(-1)!;
@@ -490,3 +490,87 @@ describe.skipIf(!linux || !hasBash || !hasTar)("receita manual de sistemas imut�
     }
   });
 });
+
+describe.skipIf(!linux || !hasBash || !hasDpkgDeb || !hasReadelf)(
+  "piso de glibc: só símbolo FORTE conta, sem depender do caixa do readelf",
+  () => {
+    // O readelf real imprime `Flags: WEAK` em maiúsculo nas linhas weak; um
+    // filtro [a-z] deixava essas linhas vazias e o piso saía por acidente.
+    // O stub devolve a saída do readelf real em tudo, menos no --version-info
+    // do binário, onde entra o caso pedido.
+    const cases: Array<{ name: string; lines: string[]; floor: string }> = [
+      {
+        name: "WEAK maiúsculo 2.39 ao lado de forte 2.35",
+        lines: [
+          " 0x0010:   Name: GLIBC_2.32  Flags: none  Version: 3",
+          " 0x0038:   Name: GLIBC_2.35  Flags: none  Version: 5",
+          " 0x0050:   Name: GLIBC_2.39  Flags: WEAK  Version: 6",
+        ],
+        floor: "2.35",
+      },
+      {
+        name: "weak minúsculo 2.38 acima do forte 2.20",
+        lines: [
+          " 0x0010:   Name: GLIBC_2.20  Flags: none  Version: 3",
+          " 0x0038:   Name: GLIBC_2.38  Flags: weak  Version: 5",
+        ],
+        floor: "2.20",
+      },
+      {
+        name: "só símbolos fortes",
+        lines: [
+          " 0x0010:   Name: GLIBC_2.17  Flags: none  Version: 3",
+          " 0x0038:   Name: GLIBC_2.28  Flags: none  Version: 5",
+        ],
+        floor: "2.28",
+      },
+    ];
+    for (const item of cases) {
+      test(item.name, () => {
+      const root = mkdtempSync(join(tmpdir(), "tsuro-floor-"));
+      try {
+        const tarball = buildTarball(root, { version: VERSION });
+        const bin = join(root, "bin");
+        mkdirSync(bin, { recursive: true });
+        const stub = join(bin, "readelf");
+        writeFileSync(
+          stub,
+          [
+            "#!/bin/sh",
+            `REAL="${Bun.which("readelf")}"`,
+            'if [ "$1" = "--version-info" ]; then',
+            '  case "$2" in',
+            "    */TsuruPDF)",
+            "      echo \"Version needs section '.gnu.version_r' contains 3 entries:\"",
+            ...item.lines.map((line) => `      echo '${line}'`),
+            "      exit 0",
+            "      ;;",
+            "  esac",
+            "fi",
+            'exec "$REAL" "$@"',
+            "",
+          ].join("\n"),
+        );
+        chmodSync(stub, 0o755);
+        const out = join(root, "out");
+        mkdirSync(out, { recursive: true });
+        const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--deb-only"], {
+          cwd: REPO,
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+        });
+        if (run.exitCode !== 0) throw new Error(run.stderr.toString().trim());
+        const depends = (debControl(join(out, `TsuruPDF-${VERSION}-x86_64.deb`)).Depends ?? "")
+          .split(",")
+          .map((d) => d.trim());
+        expect(depends).toContain(`libc6 (>= ${item.floor})`);
+        for (const other of ["2.36", "2.38", "2.39"]) {
+          if (other === item.floor) continue;
+          expect(depends).not.toContain(`libc6 (>= ${other})`);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+      });
+    }
+  },
+);

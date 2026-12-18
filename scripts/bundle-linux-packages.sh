@@ -106,9 +106,12 @@ glibc_floor() {
   floor=""
   for elf in "$@"; do
     local one
+    # readelf imprime `Flags: WEAK` (maiusculo) nas linhas weak e `Flags:
+    # none` nas fortes: casar so [a-z] deixava a linha weak vazia e o piso
+    # saia certo por acidente (string vazia ordena antes de tudo).
     one="$(readelf --version-info "$elf" 2>/dev/null \
-      | sed -n 's/.*Name: GLIBC_\([0-9.]*\)[[:space:]]*Flags: \([a-z]*\).*/\2 \1/p' \
-      | awk '$1 != "weak" {print $2}' | sort -V | tail -n 1)"
+      | sed -n 's/.*Name: GLIBC_\([0-9.]*\)[[:space:]]*Flags: \([A-Za-z]*\).*/\2 \1/p' \
+      | awk 'NF == 2 && tolower($1) != "weak" {print $2}' | sort -V | tail -n 1)"
     if [ -n "$one" ] && { [ -z "$floor" ] || [ "$(printf '%s\n%s\n' "$floor" "$one" | sort -V | tail -n 1)" = "$one" ]; }; then
       floor="$one"
     fi
