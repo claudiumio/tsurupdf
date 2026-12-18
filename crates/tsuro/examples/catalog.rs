@@ -254,6 +254,19 @@ fn actions_section(t: Tokens) -> Element<'static, Msg> {
             ]
             .spacing(6),
             column![headline("em curso · 28 · 24"), busy, regular, mini,].spacing(6),
+            column![
+                headline("rótulo que quebra"),
+                action::ghost(
+                    t,
+                    text("/Users/claudio/Documents/Projetos/relatorio-anual-2026.pdf — página 12")
+                        .size(12)
+                )
+                .width(Length::Fixed(240.0))
+                .wrap(true)
+                .on_press(Msg::Nope)
+                .preview(State::Rest),
+            ]
+            .spacing(6),
         ]
         .spacing(10)
         .into(),
