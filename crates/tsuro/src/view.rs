@@ -5317,20 +5317,14 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
         } else {
             crate::ui::tab::Surface::Rest
         };
-        let style = crate::ui::tab::label_style(surface);
-        let label = crate::ui::tab::fit_label(&short_name(doc.source.path()), surface);
         let name = tip(
             t,
-            button(
-                text(label)
-                    .size(style.size)
-                    .line_height(style.line_height)
-                    .font(style.font())
-                    .color(if active { t.ink } else { t.muted }),
-            )
-            .padding(Padding::from([4, 8]))
-            .style(kiri::ibtn_style(t, false))
-            .on_press(Message::SelectTab(index)),
+            crate::ui::tab::label_button(
+                t,
+                &short_name(doc.source.path()),
+                surface,
+                Message::SelectTab(index),
+            ),
             identity_tip(doc.source.path()),
             Position::Bottom,
         );

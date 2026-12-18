@@ -8,7 +8,7 @@
 //! esquerda — 9 na barra, onde o nome nasce do canto arredondado, e 1 na
 //! faixa —, então ele é papel ([`Placement`]) e não número do chamador.
 
-use iced::widget::container;
+use iced::widget::{button, container, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Theme};
 
 use crate::kiri::{self, Radius, Tokens};
@@ -60,6 +60,38 @@ pub fn fit_label(name: &str, surface: Surface) -> String {
 pub fn label_width(text: &str, surface: Surface) -> f32 {
     let style = label_style(surface);
     crate::fit::width_px_at(text, style.size, fit_weight(surface))
+}
+
+/// Padding do nome dentro da pílula. Mora aqui porque é o mesmo nos dois
+/// sítios: sem ele a pílula do catálogo saía 16 px mais estreita que a real.
+pub const LABEL_PAD: Padding = Padding {
+    top: 4.0,
+    right: 8.0,
+    bottom: 4.0,
+    left: 8.0,
+};
+
+/// Nome da aba como botão. Fonte, corte e padding do rótulo saem todos daqui,
+/// então o app e a bancada do catálogo desenham a mesma pílula em vez de duas
+/// parecidas.
+pub fn label_button<'a, M: 'a>(
+    tokens: Tokens,
+    name: &str,
+    surface: Surface,
+    on_press: M,
+) -> button::Button<'a, M> {
+    let style = label_style(surface);
+    let active = surface == Surface::Active;
+    button(
+        text(fit_label(name, surface))
+            .size(style.size)
+            .line_height(style.line_height)
+            .font(style.font())
+            .color(if active { tokens.ink } else { tokens.muted }),
+    )
+    .padding(LABEL_PAD)
+    .style(kiri::ibtn_style(tokens, false))
+    .on_press(on_press)
 }
 
 /// Medidas da pílula. A altura é a de `chrome_rows` — a faixa de abas e a

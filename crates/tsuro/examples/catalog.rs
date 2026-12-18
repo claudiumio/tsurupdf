@@ -655,27 +655,23 @@ fn strip_section(t: Tokens) -> Element<'static, Msg> {
             .on_press(Msg::Nope)
     };
     let pill = |name: &'static str, surface: tsuro::ui::tab::Surface| {
-        let style = tsuro::ui::tab::label_style(surface);
-        let ink = if surface == tsuro::ui::tab::Surface::Active {
-            t.ink
-        } else {
-            t.muted
-        };
-        let label = text(tsuro::ui::tab::fit_label(name, surface))
-            .size(style.size)
-            .line_height(style.line_height)
-            .font(style.font())
-            .color(ink);
         let close_ink = if surface == tsuro::ui::tab::Surface::Active {
             t.muted
         } else {
             t.faint
         };
-        // Sem `spacing`: o app monta `row![name, close]`, e o rótulo já traz o
-        // padding do botão — o catálogo mede o que o app desenha.
-        tsuro::ui::tab::tab(t, row![label, close(close_ink)].align_y(Alignment::Center))
-            .preview(surface)
-            .view()
+        // O nome vem de `ui::tab::label_button`, o mesmo botão do app: fonte,
+        // corte e padding do rótulo não são recriados aqui.
+        tsuro::ui::tab::tab(
+            t,
+            row![
+                tsuro::ui::tab::label_button(t, name, surface, Msg::Nope),
+                close(close_ink)
+            ]
+            .align_y(Alignment::Center),
+        )
+        .preview(surface)
+        .view()
     };
     let strip = tsuro::ui::tab_strip::strip(t)
         .push(pill("guia-folio.pdf", tsuro::ui::tab::Surface::Active))
