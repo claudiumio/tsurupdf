@@ -673,11 +673,23 @@ fn strip_section(t: Tokens) -> Element<'static, Msg> {
         .preview(surface)
         .view()
     };
+    // Larguras de exemplo: aqui a bancada só mostra o desenho, e a medida real
+    // de cada pílula vem de `view::tab_width` no app.
+    let width = 170.0;
     let strip = tsuro::ui::tab_strip::strip(t)
-        .push(pill("guia-folio.pdf", tsuro::ui::tab::Surface::Active))
-        .push(pill("sumario-folio.pdf", tsuro::ui::tab::Surface::Rest))
-        .push(pill("contrato-assinado.pdf", tsuro::ui::tab::Surface::Rest))
-        .view();
+        .push(
+            pill("guia-folio.pdf", tsuro::ui::tab::Surface::Active),
+            width,
+        )
+        .push(
+            pill("sumario-folio.pdf", tsuro::ui::tab::Surface::Rest),
+            width,
+        )
+        .push(
+            pill("contrato-assinado.pdf", tsuro::ui::tab::Surface::Rest),
+            width,
+        )
+        .view(600.0);
     section(
         t,
         "Faixa de abas · pílula 26 + 4 de respiro, gap 4",

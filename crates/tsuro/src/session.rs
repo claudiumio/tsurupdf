@@ -2071,6 +2071,10 @@ pub struct Tabs {
     /// Maior geração de uma aba que já saiu da faixa. Guardada para que fechar a
     /// aba de maior geração não faça a próxima reusá-la: respostas velhas casariam.
     retired_gen: u64,
+    /// Rolagem horizontal da faixa de abas em px. A faixa rola quando as abas
+    /// não cabem; guardar o número faz o "trazer a ativa" andar o que falta em
+    /// vez de saltar para o começo.
+    strip_offset: f32,
 }
 
 /// Fechamento que ainda precisa de confirmação.
@@ -2099,6 +2103,7 @@ impl Tabs {
             home: None,
             hud: HudState::default(),
             retired_gen: 0,
+            strip_offset: 0.0,
         }
     }
 
@@ -2413,6 +2418,24 @@ impl Tabs {
             self.active = index;
             self.retarget_palette();
         }
+    }
+
+    /// Rola a faixa até a aba ativa quando ela sai da vista — abrir, trocar,
+    /// fechar e redimensionar passam por aqui. Sem largura de janela ainda
+    /// (primeiro quadro), `reveal` devolve zero e não há o que rolar; o resize
+    /// traz o número e chama de novo.
+    fn strip_follow(&mut self) -> Task<Message> {
+        let widths = crate::view::tab_widths(self);
+        let view = crate::view::strip_available(self.active().viewport().width);
+        let offset = crate::ui::tab_strip::reveal(self.strip_offset, &widths, view, self.active);
+        if (offset - self.strip_offset).abs() < 0.5 {
+            return Task::none();
+        }
+        self.strip_offset = offset;
+        operation::scroll_to(
+            crate::ui::tab_strip::scroll_id(),
+            operation::AbsoluteOffset { x: offset, y: 0.0 },
+        )
     }
 
     /// Ctrl+Tab (e Ctrl+Shift+Tab) dão a volta na faixa.
@@ -3760,6 +3783,8 @@ pub enum Message {
         x: f32,
         y: f32,
     },
+    /// Rolagem horizontal da faixa de abas (px), vinda do `scrollable` dela.
+    TabsScrolled(f32),
     /// ⋯ → Modo de página: página única ou rolagem contínua.
     SetViewMode(ViewMode),
     BrowseTo(Option<PathBuf>),
@@ -3999,7 +4024,7 @@ impl Session {
                 self.apply_open(gen, result);
                 // Modo contínuo restaurado: a primeira vista já fica na página.
                 let follow = match self {
-                    Session::Ready(ready) => nav_follow(ready),
+                    Session::Ready(tabs) => Task::batch([nav_follow(tabs), tabs.strip_follow()]),
                     _ => Task::none(),
                 };
                 // O documento pode ficar pronto depois do primeiro resize (a
@@ -4495,7 +4520,8 @@ impl Session {
                     // Toda aba vê a mesma janela: as inativas não recebem evento.
                     tabs.set_viewport(Viewport { width, height });
                     tabs.bump_render_gen();
-                    nav_follow(tabs)
+                    // A janela nova muda quantas abas cabem: a ativa volta à vista.
+                    Task::batch([nav_follow(tabs), tabs.strip_follow()])
                 } else {
                     Task::none()
                 };
@@ -5924,6 +5950,12 @@ impl Session {
                 }
                 self.schedule_work()
             }
+            Message::TabsScrolled(x) => {
+                if let Session::Ready(tabs) = self {
+                    tabs.strip_offset = x;
+                }
+                Task::none()
+            }
             Message::HistoryBack => {
                 if let Session::Ready(ready) = self {
                     ready.history_go(false);
@@ -6573,9 +6605,9 @@ impl Session {
     }
 
     /// `nav_follow` do documento ativo (sem aba aberta é `Task::none`).
-    fn nav_follow_active(&self) -> Task<Message> {
+    fn nav_follow_active(&mut self) -> Task<Message> {
         match self {
-            Session::Ready(tabs) => nav_follow(tabs),
+            Session::Ready(tabs) => Task::batch([nav_follow(tabs), tabs.strip_follow()]),
             _ => Task::none(),
         }
     }

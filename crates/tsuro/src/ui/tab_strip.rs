@@ -3,13 +3,19 @@
 //! tab_strip_height` (a pílula de 26 mais `TAB_STRIP_AIR` em cima e embaixo),
 //! fundo `chrome`, gap de 4 entre pílulas e 8 de respiro nas pontas.
 //!
-//! O grupo centra na janela, como a pílula da barra e a faixa de comandos: as
-//! duas sobras `Fill` dos lados recuam quando as abas não cabem e a faixa volta
-//! a começar na borda. Não há `preview`: a faixa em si não tem estado — quem
-//! escolhe superfície (e peso do rótulo) é a pílula, em `ui::tab`.
+//! O grupo centra na janela, como a pílula da barra e a faixa de comandos,
+//! enquanto as abas cabem. Quando não cabem — acima de 13 numa janela de 1440
+//! as seguintes ficavam inalcançáveis —, a faixa rola no eixo horizontal, e o
+//! app move a rolagem para a aba ativa ([`reveal`]): a pílula ativa fora da
+//! vista tirava o documento aberto do caminho de leitura. Não há `preview`: a
+//! faixa em si não tem estado — quem escolhe superfície (e peso do rótulo) é a
+//! pílula, em `ui::tab`; quem guarda a rolagem é o app.
 
-use iced::widget::{container, row, Row, Space};
+use iced::widget::scrollable::{Direction, Scrollbar, Viewport};
+use iced::widget::{container, row, scrollable, Id, Row, Space};
 use iced::{Alignment, Background, Element, Length, Padding, Theme};
+
+use crate::ui::tab::{self, Placement};
 
 use crate::kiri::{self, Metrics, Tokens};
 
@@ -32,6 +38,47 @@ pub fn spec(metrics: Metrics) -> Spec {
     }
 }
 
+/// Id do `scrollable` da faixa: a troca de aba rola até a ativa por ele.
+pub fn scroll_id() -> Id {
+    Id::new("tsuro-tab-strip")
+}
+
+/// Largura do conteúdo de `widths` com o `gap` entre vizinhas; zero sem pílula.
+pub fn content_width(widths: &[f32]) -> f32 {
+    let Some((_, rest)) = widths.split_last() else {
+        return 0.0;
+    };
+    let gap = spec(Metrics::current()).gap;
+    widths.iter().sum::<f32>() + gap * rest.len() as f32
+}
+
+/// Deslocamento que deixa a pílula `active` inteira numa vista de `view` px,
+/// partindo de `offset`: só anda quando ela está fora, e o mínimo para caber.
+/// A pílula mais larga que a vista encosta na borda esquerda, que é o que há
+/// para mostrar. Sem largura de janela (primeiro quadro) o resultado é zero.
+pub fn reveal(offset: f32, widths: &[f32], view: f32, active: usize) -> f32 {
+    if widths.is_empty() || view <= 0.0 || !view.is_finite() {
+        return 0.0;
+    }
+    let total = content_width(widths);
+    // Com sobra a faixa centra; rolar além da sobra mostraria faixa vazia.
+    let lead = ((view - total) / 2.0).max(0.0);
+    let max = (lead + total - view).max(0.0);
+    let offset = offset.clamp(0.0, max);
+    let index = active.min(widths.len() - 1);
+    let gap = spec(Metrics::current()).gap;
+    let left = lead + widths[..index].iter().sum::<f32>() + gap * index as f32;
+    let right = left + widths[index];
+    let target = if left < offset {
+        left
+    } else if right > offset + view {
+        right - view
+    } else {
+        offset
+    };
+    target.clamp(0.0, max)
+}
+
 /// Estilo da tira: fundo `chrome`, sem moldura — a faixa separa a barra das
 /// abas pelo próprio fundo, e o fio fica com quem vem abaixo dela.
 pub fn style(tokens: Tokens) -> impl Fn(&Theme) -> container::Style {
@@ -41,46 +88,68 @@ pub fn style(tokens: Tokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Faixa em construção. Cada pílula chega pronta de `ui::tab`; a faixa só
-/// espaça, centraliza e pinta o fundo.
+/// Faixa em construção. Cada pílula chega pronta de `ui::tab`, com a largura em
+/// que ela é desenhada; a faixa só espaça, centraliza, rola e pinta o fundo.
 pub struct Strip<'a, M> {
     tokens: Tokens,
     pills: Vec<Element<'a, M>>,
+    widths: Vec<f32>,
+    on_scroll: Option<Box<dyn Fn(f32) -> M + 'a>>,
 }
 
 pub fn strip<'a, M>(tokens: Tokens) -> Strip<'a, M> {
     Strip {
         tokens,
         pills: Vec::new(),
+        widths: Vec::new(),
+        on_scroll: None,
     }
 }
 
 impl<'a, M: 'a> Strip<'a, M> {
-    pub fn push(mut self, pill: impl Into<Element<'a, M>>) -> Self {
+    pub fn push(mut self, pill: impl Into<Element<'a, M>>, width: f32) -> Self {
         self.pills.push(pill.into());
+        self.widths.push(width);
         self
     }
 
-    pub fn view(self) -> Element<'a, M> {
+    /// A faixa rola de fato: o deslocamento horizontal volta pelo app, que o
+    /// guarda para o próximo "trazer a ativa" andar só o que falta.
+    pub fn on_scroll(mut self, f: impl Fn(f32) -> M + 'a) -> Self {
+        self.on_scroll = Some(Box::new(f));
+        self
+    }
+
+    /// Faixa para `available` px de largura interna (a janela já sem as margens
+    /// da raiz e o respiro das pontas). Cabendo tudo, centra como sempre; não
+    /// cabendo, rola — roda do mouse com Shift e gesto de duas dedos andam.
+    pub fn view(self, available: f32) -> Element<'a, M> {
         let spec = spec(Metrics::current());
+        let lead = ((available - content_width(&self.widths)) / 2.0).max(0.0);
         let mut line: Row<'a, M> = Row::new().spacing(spec.gap).align_y(Alignment::Center);
         for pill in self.pills {
             line = line.push(pill);
         }
-        container(
-            row![
-                Space::new().width(Length::Fill),
-                line,
-                Space::new().width(Length::Fill)
-            ]
-            .align_y(Alignment::Center),
+        // A sobra vai como `Space` antes da linha (e não como dois `Fill`), para
+        // caber no `scrollable` sem contar `gap` na conta da centralização.
+        let mut scroller = scrollable(
+            row![Space::new().width(Length::Fixed(lead)), line].align_y(Alignment::Center),
         )
+        .id(scroll_id())
+        .direction(Direction::Horizontal(Scrollbar::hidden()))
         .width(Length::Fill)
-        .height(Length::Fixed(spec.height))
-        .padding(Padding::from([spec.air, spec.side_pad]))
-        .align_y(Alignment::Center)
-        .style(style(self.tokens))
-        .into()
+        .height(Length::Fixed(tab::spec(Placement::Strip).height));
+        if let Some(on_scroll) = self.on_scroll {
+            scroller = scroller
+                .on_scroll(move |viewport: Viewport| on_scroll(viewport.absolute_offset().x));
+        }
+        container(scroller)
+            .width(Length::Fill)
+            .height(Length::Fixed(spec.height))
+            .padding(Padding::from([spec.air, spec.side_pad]))
+            .align_y(Alignment::Center)
+            .style(style(self.tokens))
+            .into()
     }
 }
 
@@ -126,5 +195,83 @@ mod tests {
                 "{theme:?}"
             );
         }
+    }
+
+    /// Largura de uma pílula `doc-NN.pdf` e largura interna da janela de
+    /// 1440x900 — os números que o U2 mediu por clique na faixa.
+    const PILL: f32 = 110.0;
+    const GAP: f32 = 4.0;
+    const VIEW: f32 = 1416.0;
+
+    /// Onde começa e onde acaba a pílula `index` com a faixa em `offset`.
+    fn span(widths: &[f32], offset: f32, index: usize) -> (f32, f32) {
+        let total = widths.iter().sum::<f32>() + GAP * (widths.len() - 1) as f32;
+        let lead = ((VIEW - total) / 2.0).max(0.0);
+        let left = lead + widths[..index].iter().sum::<f32>() + GAP * index as f32 - offset;
+        (left, left + widths[index])
+    }
+
+    #[test]
+    fn the_content_is_the_pills_plus_the_gaps() {
+        assert_eq!(content_width(&[]), 0.0);
+        assert_eq!(content_width(&[PILL]), PILL);
+        assert_eq!(content_width(&[PILL; 3]), 3.0 * PILL + 2.0 * GAP);
+        // 13 abas de 110 já passam dos 1416 de vista: é onde o defeito começa.
+        assert!(content_width(&[PILL; 13]) > VIEW);
+        assert!(content_width(&[PILL; 12]) < VIEW);
+    }
+
+    /// O defeito T1: a aba ativa fora da vista. De 14 a 80 abas, escolhendo
+    /// qualquer aba, ela fica inteira entre as bordas da faixa.
+    #[test]
+    fn every_active_pill_ends_up_inside_the_view() {
+        for n in [14usize, 15, 20, 40, 80] {
+            let widths = vec![PILL; n];
+            for active in 0..n {
+                let offset = reveal(0.0, &widths, VIEW, active);
+                let (left, right) = span(&widths, offset, active);
+                assert!(
+                    left >= -0.01 && right <= VIEW + 0.01,
+                    "n={n} ativa={active} offset={offset}: {left}..{right} fora de 0..{VIEW}"
+                );
+            }
+        }
+    }
+
+    /// A última aba de 80 põe a faixa no fim do conteúdo — nem um pixel de
+    /// faixa vazia depois dela.
+    #[test]
+    fn the_last_tab_ends_the_scroll_at_the_content_edge() {
+        let widths = vec![PILL; 80];
+        let total = content_width(&widths);
+        let offset = reveal(0.0, &widths, VIEW, 79);
+        assert!((offset - (total - VIEW)).abs() < 0.01, "{offset}");
+        let (_, right) = span(&widths, offset, 79);
+        assert!((right - VIEW).abs() < 0.01, "{right}");
+    }
+
+    /// Cabendo tudo a faixa não rola: o offset volta a zero mesmo pedindo a
+    /// última aba, e qualquer rolagem anterior é descartada.
+    #[test]
+    fn a_fitting_strip_never_scrolls() {
+        let widths = vec![PILL; 10];
+        assert_eq!(reveal(0.0, &widths, VIEW, 9), 0.0);
+        assert_eq!(reveal(240.0, &widths, VIEW, 0), 0.0);
+        // Sem janela medida (primeiro quadro) também não há rolagem.
+        assert_eq!(reveal(120.0, &widths, 0.0, 9), 0.0);
+    }
+
+    /// A aba ativa já visível não move a faixa: a rolagem do usuário fica onde
+    /// ele deixou, e só a aba que sai da vista puxa a faixa.
+    #[test]
+    fn reveal_moves_the_least_needed() {
+        let widths = vec![PILL; 80];
+        // 500..1916 mostra as abas 4..16; a 5 está dentro.
+        assert_eq!(reveal(500.0, &widths, VIEW, 5), 500.0);
+        // A 3 ficou à esquerda: encosta a faixa no começo dela.
+        assert!((reveal(500.0, &widths, VIEW, 3) - (3.0 * (PILL + GAP))).abs() < 0.01);
+        // A 20 ficou à direita: encosta no fim dela.
+        let right = 20.0 * (PILL + GAP) + PILL;
+        assert!((reveal(500.0, &widths, VIEW, 20) - (right - VIEW)).abs() < 0.01);
     }
 }
