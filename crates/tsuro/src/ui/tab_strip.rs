@@ -52,6 +52,16 @@ pub fn content_width(widths: &[f32]) -> f32 {
     widths.iter().sum::<f32>() + gap * rest.len() as f32
 }
 
+/// Largura do véu de cada ponta: o pedaço de faixa que ele cobre, e o respiro
+/// que [`reveal`] deixa para a pílula ativa nunca cair embaixo dele.
+pub const VEIL: f32 = 16.0;
+
+/// Maior rolagem possível: com o véu no fim, o conteúdo termina `VEIL` antes da
+/// borda direita, e é ali que o véu cobre faixa vazia em vez de pílula.
+fn max_offset(lead: f32, total: f32, view: f32) -> f32 {
+    (lead + total - (view - VEIL).max(1.0)).max(0.0)
+}
+
 /// Pontas com aba fora da vista: a esquerda quando já se rolou para dentro, a
 /// direita enquanto o fim do conteúdo não chegou. É o que o véu das pontas usa —
 /// sem ele a faixa cortada fica idêntica a uma que cabe.
@@ -59,7 +69,7 @@ pub fn edges(offset: f32, lead: f32, total: f32, view: f32) -> (bool, bool) {
     if total <= view {
         return (false, false);
     }
-    let max = (lead + total - view).max(0.0);
+    let max = max_offset(lead, total, view);
     (offset > 0.5, offset < max - 0.5)
 }
 
@@ -74,16 +84,18 @@ pub fn reveal(offset: f32, widths: &[f32], view: f32, active: usize) -> f32 {
     let total = content_width(widths);
     // Com sobra a faixa centra; rolar além da sobra mostraria faixa vazia.
     let lead = ((view - total) / 2.0).max(0.0);
-    let max = (lead + total - view).max(0.0);
+    let max = max_offset(lead, total, view);
     let offset = offset.clamp(0.0, max);
     let index = active.min(widths.len() - 1);
     let gap = spec(Metrics::current()).gap;
     let left = lead + widths[..index].iter().sum::<f32>() + gap * index as f32;
     let right = left + widths[index];
-    let target = if left < offset {
-        left
-    } else if right > offset + view {
-        right - view
+    // A folga do véu entra na conta: encostar a ativa na borda a poria embaixo
+    // do véu — e é o clique na ativa que o conserto tem de atender.
+    let target = if left < offset + VEIL {
+        left - VEIL
+    } else if right > offset + view - VEIL {
+        right + VEIL - view
     } else {
         offset
     };
@@ -144,9 +156,18 @@ impl<'a, M: 'a> Strip<'a, M> {
             line = line.push(pill);
         }
         // A sobra vai como `Space` antes da linha (e não como dois `Fill`), para
-        // caber no `scrollable` sem contar `gap` na conta da centralização.
+        // caber no `scrollable` sem contar `gap` na conta da centralização. Com a
+        // faixa transbordando, o fim ganha o respiro do véu: sem ele o próprio
+        // `scrollable` corta a rolagem em `conteúdo - vista` e o `reveal` não
+        // consegue deixar a ativa longe da borda.
+        let tail = if total > available { VEIL } else { 0.0 };
         let mut scroller = scrollable(
-            row![Space::new().width(Length::Fixed(lead)), line].align_y(Alignment::Center),
+            row![
+                Space::new().width(Length::Fixed(lead)),
+                line,
+                Space::new().width(Length::Fixed(tail))
+            ]
+            .align_y(Alignment::Center),
         )
         .id(scroll_id())
         .direction(Direction::Horizontal(Scrollbar::hidden()))
@@ -176,7 +197,13 @@ impl<'a, M: 'a> Strip<'a, M> {
 /// Véu das pontas: degraus de `chrome` que apagam a pílula cortada, no mesmo
 /// idioma do `rail_fade` das miniaturas. Não ocupa layout — cobre o `scrollable`.
 fn veil<'a, M: 'a>(tokens: Tokens, left: bool, right: bool) -> Element<'a, M> {
-    const STEPS: [(f32, f32); 4] = [(4.0, 0.95), (4.0, 0.72), (4.0, 0.42), (4.0, 0.16)];
+    let step_w = VEIL / 4.0;
+    let steps: [(f32, f32); 4] = [
+        (step_w, 0.95),
+        (step_w, 0.72),
+        (step_w, 0.42),
+        (step_w, 0.16),
+    ];
     let step = move |(w, a): (f32, f32)| -> Element<'a, M> {
         container(Space::new().width(Length::Fixed(w)).height(Length::Fill))
             .width(Length::Fixed(w))
@@ -189,13 +216,13 @@ fn veil<'a, M: 'a>(tokens: Tokens, left: bool, right: bool) -> Element<'a, M> {
     };
     let mut row: Row<'a, M> = Row::new().spacing(0).height(Length::Fill);
     if left {
-        for st in STEPS {
+        for st in steps {
             row = row.push(step(st));
         }
     }
     row = row.push(Space::new().width(Length::Fill).height(Length::Fill));
     if right {
-        for st in STEPS.into_iter().rev() {
+        for st in steps.into_iter().rev() {
             row = row.push(step(st));
         }
     }
@@ -271,11 +298,14 @@ mod tests {
     }
 
     /// O defeito T1: a aba ativa fora da vista. De 14 a 80 abas, escolhendo
-    /// qualquer aba, ela fica inteira entre as bordas da faixa.
+    /// qualquer aba, ela fica inteira entre as bordas da faixa e — o caso do
+    /// review — fora do véu da ponta para onde o `reveal` a empurrou. O véu
+    /// cobre o `×` e as primeiras letras quando a ativa encosta na borda.
     #[test]
-    fn every_active_pill_ends_up_inside_the_view() {
+    fn every_active_pill_ends_up_inside_the_view_and_clear_of_the_veil() {
         for n in [14usize, 15, 20, 40, 80] {
             let widths = vec![PILL; n];
+            let total = content_width(&widths);
             for active in 0..n {
                 let offset = reveal(0.0, &widths, VIEW, active);
                 let (left, right) = span(&widths, offset, active);
@@ -283,20 +313,33 @@ mod tests {
                     left >= -0.01 && right <= VIEW + 0.01,
                     "n={n} ativa={active} offset={offset}: {left}..{right} fora de 0..{VIEW}"
                 );
+                let (left_veil, right_veil) = edges(offset, 0.0, total, VIEW);
+                if left_veil {
+                    assert!(
+                        left >= VEIL - 0.01,
+                        "n={n} ativa={active}: {left} debaixo do véu esquerdo"
+                    );
+                }
+                if right_veil {
+                    assert!(
+                        right <= VIEW - VEIL + 0.01,
+                        "n={n} ativa={active}: {right} debaixo do véu direito"
+                    );
+                }
             }
         }
     }
 
-    /// A última aba de 80 põe a faixa no fim do conteúdo — nem um pixel de
-    /// faixa vazia depois dela.
+    /// A última aba de 80 põe a faixa no fim do conteúdo — e o conteúdo acaba
+    /// na largura do véu antes da borda, que é faixa vazia coberta por ele.
     #[test]
     fn the_last_tab_ends_the_scroll_at_the_content_edge() {
         let widths = vec![PILL; 80];
         let total = content_width(&widths);
         let offset = reveal(0.0, &widths, VIEW, 79);
-        assert!((offset - (total - VIEW)).abs() < 0.01, "{offset}");
+        assert!((offset - (total - (VIEW - VEIL))).abs() < 0.01, "{offset}");
         let (_, right) = span(&widths, offset, 79);
-        assert!((right - VIEW).abs() < 0.01, "{right}");
+        assert!((right - (VIEW - VEIL)).abs() < 0.01, "{right}");
     }
 
     /// O véu marca só a ponta que esconde pílula: nenhuma com tudo à vista,
@@ -306,7 +349,10 @@ mod tests {
         let widths = vec![PILL; 40];
         let total = content_width(&widths);
         assert_eq!(edges(0.0, 0.0, total, VIEW), (false, true));
-        assert_eq!(edges(total - VIEW, 0.0, total, VIEW), (true, false));
+        assert_eq!(
+            edges(reveal(0.0, &widths, VIEW, 39), 0.0, total, VIEW),
+            (true, false)
+        );
         assert_eq!(edges(500.0, 0.0, total, VIEW), (true, true));
         let fitting = content_width(&[PILL; 10]);
         assert_eq!(
@@ -326,17 +372,18 @@ mod tests {
         assert_eq!(reveal(120.0, &widths, 0.0, 9), 0.0);
     }
 
-    /// A aba ativa já visível não move a faixa: a rolagem do usuário fica onde
-    /// ele deixou, e só a aba que sai da vista puxa a faixa.
+    /// A aba ativa já visível e fora do véu não move a faixa: a rolagem do
+    /// usuário fica onde ele deixou, e só a aba que sai da área limpa puxa.
     #[test]
     fn reveal_moves_the_least_needed() {
         let widths = vec![PILL; 80];
-        // 500..1916 mostra as abas 4..16; a 5 está dentro.
+        // 500..1916 mostra as abas 4..16; a 5 está dentro e longe do véu.
         assert_eq!(reveal(500.0, &widths, VIEW, 5), 500.0);
-        // A 3 ficou à esquerda: encosta a faixa no começo dela.
-        assert!((reveal(500.0, &widths, VIEW, 3) - (3.0 * (PILL + GAP))).abs() < 0.01);
-        // A 20 ficou à direita: encosta no fim dela.
+        // A 3 ficou à esquerda: para antes dela, com a folga do véu.
+        let left = 3.0 * (PILL + GAP);
+        assert!((reveal(500.0, &widths, VIEW, 3) - (left - VEIL)).abs() < 0.01);
+        // A 20 ficou à direita: para depois dela, com a folga do véu.
         let right = 20.0 * (PILL + GAP) + PILL;
-        assert!((reveal(500.0, &widths, VIEW, 20) - (right - VIEW)).abs() < 0.01);
+        assert!((reveal(500.0, &widths, VIEW, 20) - (right + VEIL - VIEW)).abs() < 0.01);
     }
 }
