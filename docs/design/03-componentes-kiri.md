@@ -163,7 +163,7 @@ tooltip::tip(
 | `button::icon` | 20 / `Metrics::control` / 36 | 4 / 8 / 8 | 16 / `Metrics::icon` | (alvo − ícone)/2 | — |
 | `segmented` (trilho) | item + 4 | 6 · 6 · ∞ | — | 2 | — |
 | `segmented` (item) | 20 / `Metrics::control` / 36 | 6 · 6 · ∞ | `Metrics::icon` (16 no mini) | 6 (Track), 10 (Sheet), centrado (Pill) | 13/16 (600 no selecionado) |
-| `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16 |
+| `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16; placeholder `muted`, não `faint` (1,84:1 no claro) |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
 | `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/15,6: prefixo 600, tag 500 — a pílula fixa `.size(12)` e o peso, sem `line_height`, então a entrelinha é a padrão do iced (1,3 × 12); `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |

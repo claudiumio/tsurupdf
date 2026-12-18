@@ -225,7 +225,7 @@ fn input_style(tokens: Tokens, status: Status, spec: Spec) -> Style {
             radius: spec.radius.into(),
         },
         icon: tokens.muted,
-        placeholder: tokens.faint,
+        placeholder: tokens.muted,
         value: if disabled { tokens.faint } else { tokens.ink },
         selection: Color {
             a: 0.4,
@@ -276,6 +276,31 @@ mod tests {
         let disabled = input_style(tokens, Status::Disabled, spec());
         assert_eq!(disabled.value, tokens.faint);
         assert_eq!(disabled.border.width, 0.0);
+    }
+
+    /// O placeholder é o único rótulo do campo vazio: `muted`, não `faint`.
+    /// `faint` media 1,84:1 no claro (sobre `elevated`) e 1,67:1 no escuro
+    /// (sobre `surface`); `muted` fica em 5,74:1 e 4,52:1, acima do piso AA.
+    /// A pílula antiga (`kiri::bar_input_style`) e o componente têm que
+    /// concordar — é o que impede a regra de sobreviver só onde ninguém pinta.
+    #[test]
+    fn placeholder_is_muted_and_reads_at_aa() {
+        use crate::kiri::{luminance, ratio};
+        for theme in [crate::kiri::Theme::Light, crate::kiri::Theme::Dark] {
+            let t = Tokens::for_theme(theme, crate::i18n::Lang::Pt);
+            let style = input_style(t, Status::Active, spec());
+            assert_eq!(style.placeholder, t.muted, "{theme:?}");
+            assert_ne!(style.placeholder, t.faint, "{theme:?}");
+            let pill = kiri::bar_input_style(t)(
+                &iced::Theme::Dark,
+                iced::widget::text_input::Status::Active,
+            );
+            assert_eq!(style.placeholder, pill.placeholder, "{theme:?}");
+        }
+        let light = Tokens::for_theme(crate::kiri::Theme::Light, crate::i18n::Lang::Pt);
+        assert!(ratio(luminance(light.muted), luminance(light.elevated)) >= 4.5);
+        let dark = Tokens::for_theme(crate::kiri::Theme::Dark, crate::i18n::Lang::Pt);
+        assert!(ratio(luminance(dark.muted), luminance(dark.surface)) >= 4.5);
     }
 
     #[test]

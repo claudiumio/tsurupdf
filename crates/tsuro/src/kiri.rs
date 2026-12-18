@@ -523,7 +523,7 @@ pub fn elevation(preset: Elevation) -> ElevationSpec {
 }
 
 /// Ícone Ori (origami tsuru) — cor fixa no SVG, sem `.style()`.
-/// Uso: `ori!("folder-open")` → 16×16. Pílula de busca usa `ori_small!`.
+/// Uso: `ori!("folder-open")` → 16×16, o tamanho do kit.
 /// V2 (28 ícones): folder, file-text, x, copy, highlighter, underline,
 /// strike, note, fit-page, folder-open, search, chevron-left, chevron-right,
 /// minus, plus, fit-width, pages, shield, home, more, print, rotate, undo,
@@ -532,13 +532,6 @@ pub fn elevation(preset: Elevation) -> ElevationSpec {
 macro_rules! ori {
     ($file:literal, $color:expr) => {
         $crate::kiri::ori_icon($file, 16.0, $color)
-    };
-}
-
-#[allow(unused_macros)]
-macro_rules! ori_small {
-    ($file:literal, $color:expr) => {
-        $crate::kiri::ori_icon($file, 15.0, $color)
     };
 }
 
@@ -702,8 +695,6 @@ pub const CHROME_GAP: f32 = 6.0;
 
 #[allow(unused_imports)]
 pub(crate) use ori;
-#[allow(unused_imports)]
-pub(crate) use ori_small;
 
 /// Ícone Ori, tingido pela cor recebida: o SVG é neutro (`currentColor`) e o
 /// iced troca os pixels pela cor, então o mesmo arquivo serve claro e escuro.
@@ -1692,27 +1683,16 @@ mod tests {
     }
 
     /// O placeholder da busca é texto que o usuário lê para saber o que o
-    /// campo faz: `muted`, não `faint` (1,84:1 no claro). No escuro o campo
-    /// tem superfície própria (`surface` #353535): `muted` mede 4,52:1 ali e
-    /// 6,15:1 sobre o `chrome`, os dois acima do piso de 4,5:1.
+    /// campo faz: `muted`, não `faint`. O guarda do componente mora em
+    /// `ui::field`, que confere que esta pílula concorda com ele.
     #[test]
     fn bar_input_placeholder_is_muted_not_faint() {
         for theme in [Theme::Light, Theme::Dark] {
             let t = Tokens::for_theme(theme, Lang::Pt);
-            let style = bar_input_style(t)(&iced::Theme::Dark, text_input::Status::Active);
-            assert_eq!(style.placeholder, t.muted, "{theme:?}");
-            assert_ne!(style.placeholder, t.faint, "{theme:?}");
+            let pill = bar_input_style(t)(&iced::Theme::Dark, text_input::Status::Active);
+            assert_eq!(pill.placeholder, t.muted, "{theme:?}");
+            assert_ne!(pill.placeholder, t.faint, "{theme:?}");
         }
-        let light = Tokens::for_theme(Theme::Light, Lang::Pt);
-        assert!(
-            ratio(luminance(light.muted), luminance(light.elevated)) >= 4.5,
-            "placeholder no claro tem que passar AA sobre o campo"
-        );
-        let dark = Tokens::for_theme(Theme::Dark, Lang::Pt);
-        assert!(
-            ratio(luminance(dark.muted), luminance(dark.surface)) >= 4.5,
-            "placeholder no escuro tem que passar AA sobre a superfície do campo"
-        );
     }
 
     #[test]
