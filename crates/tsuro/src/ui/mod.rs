@@ -21,6 +21,7 @@
 //! construtores de elemento: `view()` para o app e `preview(estado)` para o
 //! catálogo desenhar a grade de estados sem depender do ponteiro.
 
+pub mod badge;
 pub mod button;
 pub mod field;
 pub mod menu;

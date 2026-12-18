@@ -20,7 +20,7 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Barra de ferramentas (três zonas) | `view.rs:642 topbar` | §5 Barra | fila (lote 2) |
 | Separador vertical da barra | `kiri.rs:692 vsep` | §5 Barra | fila (lote 2) |
 | Pílula do documento (título + caminho) | `view.rs:660`–`690` (dentro de `topbar`), `kiri.rs:1203 bar_doc_style` | §5 Barra | fila (lote 2) |
-| Badge de versão nova | `view.rs:439 update_badge`, `kiri.rs:1231 bar_mark_style` | §5 Barra | fila (lote 2) |
+| Badge de versão nova | `ui/badge.rs` (`spec`, `width`, `pill`), migrado de `view.rs update_badge` + `kiri.rs bar_mark_style` (removido) | §5 Barra | **lote 2** |
 | Faixa de abas | `view.rs:4449 tab_strip`, `kiri.rs:617 TAB_PILL_HEIGHT`, `kiri.rs:620 TAB_STRIP_AIR` | §5 Abas | fila (lote 2) |
 | Aba (pílula ativa/inativa) | `kiri.rs:788 tab_pill_style`, `view.rs:4470`–`4490` | §5 Abas | fila (lote 2) |
 | Barra de progresso | `view.rs:3824 progress`, `kiri.rs:632 PROGRESS_HEIGHT` | §5 Progresso | fila (lote 4) |
