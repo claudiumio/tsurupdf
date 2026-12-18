@@ -611,39 +611,54 @@ fn offer_prefix(t: Tokens, tag: &str) -> &'static str {
     }
 }
 
-/// Rótulo do aviso de versão na barra e o clique dele: abre Configurações
-/// (onde está Atualizar agora) e, com a versão já instalada, reinicia. A
-/// largura reservada na barra sai daqui, então rótulo e orçamento não divergem.
-fn update_badge_label(t: Tokens, update: &UpdateState) -> Option<(String, Message)> {
+/// Conteúdo do aviso: o rótulo (prefixo da oferta ou o convite ao reinício), a
+/// tag quando há uma e o clique. O aviso desenhado e a largura reservada na
+/// barra saem os dois daqui, então rótulo e orçamento não divergem.
+fn update_badge_parts(
+    t: Tokens,
+    update: &UpdateState,
+) -> Option<(&'static str, Option<&str>, Message)> {
     match update {
         UpdateState::Available(tag) => Some((
-            format!("{} {tag}", offer_prefix(t, tag)),
+            offer_prefix(t, tag),
+            Some(tag.as_str()),
             Message::ToggleSettings,
         )),
         UpdateState::Installed(_) => Some((
-            t.lang
-                .pick("Reiniciar para atualizar", "Restart to update")
-                .to_string(),
+            t.lang.pick("Reiniciar para atualizar", "Restart to update"),
+            None,
             Message::RestartToUpdate,
         )),
         _ => None,
     }
 }
 
-/// Aviso de versão nova na barra, fora do menu: abre Configurações (onde
-/// está Atualizar agora) e, com a versão já instalada, reinicia.
+/// Largura que a barra reserva para o aviso: sai da mesma tabela de avanços que
+/// desenha a pílula (`ui::badge::width`), no peso do rótulo e da tag.
+fn update_badge_width(t: Tokens, update: &UpdateState) -> f32 {
+    match update_badge_parts(t, update) {
+        Some((label, tag, _)) => crate::ui::badge::width(label, tag),
+        None => 0.0,
+    }
+}
+
+/// Aviso de versão nova na barra, fora do menu: abre Configurações (onde está
+/// Atualizar agora) e, com a versão já instalada, reinicia. Um chip silencioso
+/// quando é só uma oferta e o acento cheio quando o app espera um reinício.
 fn update_badge(t: Tokens, update: &UpdateState) -> Option<Element<'static, Message>> {
-    let (label, message) = update_badge_label(t, update)?;
-    Some(
-        container(
-            button(text(label).size(12).color(t.accent))
-                .padding(Padding::from([2, 10]))
-                .style(kiri::menu_item_style(t))
-                .on_press(message),
-        )
-        .style(kiri::bar_mark_style(t))
-        .into(),
-    )
+    let (label, tag, message) = update_badge_parts(t, update)?;
+    let badge = crate::ui::badge::pill(t);
+    let badge = match tag {
+        Some(tag) => badge
+            .icon("download")
+            .label(label.to_string())
+            .tag(tag.to_string()),
+        None => badge
+            .role(crate::ui::Role::Primary)
+            .icon("refresh")
+            .label(label.to_string()),
+    };
+    Some(badge.on_press(message).view())
 }
 
 fn settings_button(t: Tokens, open: bool) -> Element<'static, Message> {
@@ -2008,10 +2023,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
         let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
         let search_w = 20.0 + 150.0 + 16.0 + 20.0;
-        let badge_w = match update_badge_label(t, &session.settings().update) {
-            Some((label, _)) => crate::fit::width_px(&label, 12.0) + 20.0 + 4.0,
-            None => 0.0,
-        };
+        let badge_w = update_badge_width(t, &session.settings().update);
         let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
         let budget = tab_pill_budget(ready, metrics);
         // O vão entre o início e o fim é a sobra real do eixo da janela: centro
@@ -2127,7 +2139,7 @@ fn overflow_menu(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
         // nunca deixa item fora da tela.
         .max_height(max_h)
         .padding(6)
-        .style(kiri::menu_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Menu))
         .into()
 }
 
@@ -2439,7 +2451,7 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     container(col)
         .width(Length::Fixed(layout.card_w))
         .padding(PRINT_CARD_PAD)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3320,7 +3332,7 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     container(body.push(buttons))
         .width(Length::Fixed(440.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3424,7 +3436,7 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     container(body.push(buttons))
         .width(Length::Fixed(440.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3515,7 +3527,7 @@ fn about_card(t: Tokens) -> Element<'static, Message> {
     container(body)
         .width(Length::Fixed(320.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -4606,7 +4618,7 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
     )
     .width(Length::Fixed(440.0))
     .padding(16)
-    .style(kiri::sheet_style(t))
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
     .into()
 }
 
@@ -4716,7 +4728,7 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     container(card.push(query).push(list).spacing(8))
         .width(Length::Fixed(560.0))
         .padding(12)
-        .style(kiri::popover_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Popover))
         .into()
 }
 
@@ -4750,7 +4762,7 @@ fn save_warning_card(t: Tokens) -> Element<'static, Message> {
     )
     .width(Length::Fixed(440.0))
     .padding(16)
-    .style(kiri::sheet_style(t))
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
     .into()
 }
 
@@ -7191,12 +7203,12 @@ mod tests {
         offer_is_step_back, outline_title, page_filter, page_filter_for, pager_field_width,
         pager_geometry_for, pager_pill_height, pager_text_box, pager_v_pad, print_layout,
         settings_anchor, settings_column_width, settings_group_height, settings_groups,
-        swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge, update_badge_label,
-        SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD,
-        ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W,
-        LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W,
-        PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN,
-        PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
+        swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge, update_badge_parts,
+        update_badge_width, SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP,
+        ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W,
+        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD,
+        PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP,
+        PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
         SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP,
         SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
         SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
@@ -7700,6 +7712,30 @@ mod tests {
         }
     }
 
+    /// O orçamento da barra e o desenho da pílula saem do mesmo lugar: o que
+    /// `topbar` reserva é a largura que `ui::badge::width` mede, não uma conta
+    /// paralela que envelhece sozinha.
+    #[test]
+    fn the_bar_reserves_the_width_the_badge_draws() {
+        let t = settings_tokens();
+        let tag = "v0.9.2-nightly.20261217.43";
+        let available = UpdateState::Available(tag.into());
+        let reserved = update_badge_width(t, &available);
+        assert!(reserved > 0.0);
+        assert!(
+            (reserved - crate::ui::badge::width("Nova versão", Some(tag))).abs() < 0.01,
+            "{reserved}"
+        );
+        let installed = UpdateState::Installed("v1.2.3".into());
+        assert!(
+            (update_badge_width(t, &installed)
+                - crate::ui::badge::width("Reiniciar para atualizar", None))
+            .abs()
+                < 0.01
+        );
+        assert_eq!(update_badge_width(t, &UpdateState::Current), 0.0);
+    }
+
     #[test]
     fn update_badge_follows_the_channel_check_result() {
         let t = settings_tokens();
@@ -7717,13 +7753,15 @@ mod tests {
     #[test]
     fn update_offer_says_where_a_step_back_goes() {
         let t = settings_tokens();
-        let (rail_pt, _) = update_badge_label(t, &UpdateState::Available("v0.1.0".into())).unwrap();
-        assert_eq!(rail_pt, "Voltar para v0.1.0");
-        let (ahead, _) = update_badge_label(t, &UpdateState::Available("v99.0.0".into())).unwrap();
-        assert_eq!(ahead, "Nova versão v99.0.0");
+        let back_state = UpdateState::Available("v0.1.0".into());
+        let (rail_pt, rail_tag, _) = update_badge_parts(t, &back_state).unwrap();
+        assert_eq!((rail_pt, rail_tag), ("Voltar para", Some("v0.1.0")));
+        let ahead_state = UpdateState::Available("v99.0.0".into());
+        let (ahead, ahead_tag, _) = update_badge_parts(t, &ahead_state).unwrap();
+        assert_eq!((ahead, ahead_tag), ("Nova versão", Some("v99.0.0")));
         let en = Tokens::for_theme(Theme::Dark, Lang::En);
-        let (back, _) = update_badge_label(en, &UpdateState::Available("v0.1.0".into())).unwrap();
-        assert_eq!(back, "Switch to v0.1.0");
+        let (back, back_tag, _) = update_badge_parts(en, &back_state).unwrap();
+        assert_eq!((back, back_tag), ("Switch to", Some("v0.1.0")));
         let settings = SettingsPanel {
             update: UpdateState::Available("v0.1.0".into()),
             ..SettingsPanel::default()
@@ -8017,8 +8055,13 @@ mod tests {
     fn a_nightly_channel_offers_the_next_nightly_not_a_step_back() {
         let t = settings_tokens();
         let tag = "v0.9.9-nightly.20261214.1";
-        let (label, _) = update_badge_label(t, &UpdateState::Available(tag.into())).unwrap();
-        assert_eq!(label, format!("Nova versão {tag}"));
+        let offer = UpdateState::Available(tag.into());
+        let (label, shown, _) = update_badge_parts(t, &offer).unwrap();
+        assert_eq!(
+            (label, shown),
+            ("Nova versão", Some(tag)),
+            "a tag inteira vai junto"
+        );
         assert!(!offer_is_step_back(tag));
         let settings = SettingsPanel {
             channel: Channel::Nightly,

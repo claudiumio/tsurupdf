@@ -1,6 +1,8 @@
-//! Orçamento do nome na pílula da aba por largura medida: a Inter Regular
-//! entra como tabela de avanços, então o corte cabe no px, não na contagem de
-//! caracteres. Um nome de glifas largas não comprime mais o campo de busca.
+//! Orçamento de texto por largura medida: a Inter entra como tabela de avanços,
+//! então o corte cabe no px, não na contagem de caracteres. Um nome de glifas
+//! largas não comprime mais o campo de busca, e a barra reserva a largura exata
+//! de um rótulo em qualquer peso do chrome (Regular 400, Medium 500, SemiBold
+//! 600). As tabelas saem de `scripts/fit-advances.py`.
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -29,6 +31,45 @@ const ADV_LATIN1: [u16; 96] = [
 /// Pontuação tipográfica de nome de arquivo, fora dos dois blocos acima.
 const ADV_TYPO: [(u32, u16); 3] = [(0x2013, 1024), (0x2014, 2048), (0x2026, 1770)];
 
+/// Os mesmos blocos para a Inter Medium (peso 500) e SemiBold (600), medidos
+/// nos TTFs de `assets/fonts`. A pílula de update usa 600 no prefixo e 500 na
+/// tag, e a largura reservada na barra tem de bater com o que o iced desenha.
+const ADV_MEDIUM: [u16; 95] = [
+    546, 623, 1013, 1308, 1323, 2034, 1338, 641, 755, 755, 1066, 1367, 621, 947, 621, 757, 1322,
+    850, 1262, 1284, 1344, 1235, 1290, 1170, 1289, 1290, 621, 646, 1367, 1367, 1367, 1080, 2012,
+    1452, 1345, 1502, 1478, 1235, 1207, 1531, 1525, 558, 1178, 1408, 1158, 1869, 1549, 1570, 1314,
+    1574, 1327, 1323, 1337, 1516, 1452, 2054, 1435, 1426, 1312, 755, 757, 755, 976, 948, 690, 1163,
+    1266, 1182, 1266, 1203, 777, 1269, 1232, 516, 516, 1145, 516, 1819, 1232, 1237, 1266, 1266,
+    792, 1103, 697, 1232, 1177, 1698, 1141, 1178, 1145, 902, 708, 902, 1367,
+];
+const ADV_MEDIUM_LATIN1: [u16; 96] = [
+    546, 623, 1182, 1270, 1509, 1140, 600, 1164, 1232, 1872, 936, 1246, 1367, 0, 1361, 952, 936,
+    1367, 917, 931, 690, 1229, 1231, 621, 615, 643, 993, 1246, 1673, 1758, 1832, 1080, 1452, 1452,
+    1452, 1452, 1452, 1452, 2055, 1502, 1235, 1235, 1235, 1235, 558, 558, 558, 558, 1522, 1549,
+    1570, 1570, 1570, 1570, 1570, 1367, 1570, 1516, 1516, 1516, 1516, 1426, 1325, 1290, 1163, 1163,
+    1163, 1163, 1163, 1163, 1874, 1182, 1203, 1203, 1203, 1203, 516, 516, 516, 516, 1204, 1232,
+    1237, 1237, 1237, 1237, 1237, 1367, 1237, 1232, 1232, 1232, 1232, 1178, 1266, 1178,
+];
+const ADV_MEDIUM_TYPO: [(u32, u16); 3] = [(0x2013, 1024), (0x2014, 2048), (0x2026, 1864)];
+
+const ADV_SEMIBOLD: [u16; 95] = [
+    516, 658, 1071, 1318, 1332, 2057, 1357, 667, 764, 764, 1105, 1378, 653, 953, 653, 776, 1351,
+    866, 1276, 1303, 1364, 1254, 1310, 1180, 1311, 1310, 653, 674, 1378, 1378, 1378, 1113, 2046,
+    1490, 1350, 1509, 1479, 1240, 1204, 1534, 1527, 567, 1187, 1440, 1158, 1889, 1555, 1574, 1321,
+    1583, 1336, 1332, 1352, 1507, 1490, 2089, 1474, 1461, 1336, 764, 776, 764, 986, 961, 719, 1176,
+    1278, 1193, 1278, 1211, 796, 1281, 1254, 536, 536, 1166, 536, 1844, 1253, 1247, 1278, 1278,
+    813, 1125, 723, 1254, 1202, 1719, 1165, 1205, 1159, 931, 735, 931, 1378,
+];
+const ADV_SEMIBOLD_LATIN1: [u16; 96] = [
+    516, 658, 1193, 1289, 1534, 1154, 647, 1164, 1253, 1872, 943, 1299, 1378, 0, 1359, 925, 938,
+    1378, 929, 949, 719, 1258, 1229, 653, 680, 663, 998, 1299, 1702, 1781, 1858, 1113, 1490, 1490,
+    1490, 1490, 1490, 1490, 2075, 1509, 1240, 1240, 1240, 1240, 567, 567, 567, 567, 1539, 1555,
+    1574, 1574, 1574, 1574, 1574, 1378, 1574, 1507, 1507, 1507, 1507, 1461, 1347, 1318, 1176, 1176,
+    1176, 1176, 1176, 1176, 1869, 1193, 1211, 1211, 1211, 1211, 536, 536, 536, 536, 1216, 1253,
+    1247, 1247, 1247, 1247, 1247, 1378, 1247, 1254, 1254, 1254, 1254, 1205, 1278, 1205,
+];
+const ADV_SEMIBOLD_TYPO: [(u32, u16); 3] = [(0x2013, 1024), (0x2014, 2048), (0x2026, 1958)];
+
 /// unitsPerEm da Inter Regular.
 const UPEM: f32 = 2048.0;
 
@@ -39,25 +80,66 @@ const FALLBACK: u16 = 2048;
 /// A elipse do corte.
 const ELLIPSIS: char = '…';
 
-/// Avanço de `c` em unidades de fonte.
-fn advance(c: char) -> f32 {
+/// Peso da Inter que a tabela mede. Só os pesos do chrome: o corpo do
+/// documento usa glifos do PDF, não da interfase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Weight {
+    Regular,
+    Medium,
+    SemiBold,
+}
+
+impl Weight {
+    fn tables(
+        self,
+    ) -> (
+        &'static [u16; 95],
+        &'static [u16; 96],
+        &'static [(u32, u16); 3],
+    ) {
+        match self {
+            Weight::Regular => (&ADV, &ADV_LATIN1, &ADV_TYPO),
+            Weight::Medium => (&ADV_MEDIUM, &ADV_MEDIUM_LATIN1, &ADV_MEDIUM_TYPO),
+            Weight::SemiBold => (&ADV_SEMIBOLD, &ADV_SEMIBOLD_LATIN1, &ADV_SEMIBOLD_TYPO),
+        }
+    }
+}
+
+/// Avanço de `c` em unidades de fonte, no peso dado.
+fn advance_at(c: char, weight: Weight) -> f32 {
+    let (ascii, latin1, typo) = weight.tables();
     let cp = c as u32;
     let units = if (32..=126).contains(&cp) {
-        ADV[(cp - 32) as usize]
+        ascii[(cp - 32) as usize]
     } else if (0xA0..=0xFF).contains(&cp) {
-        ADV_LATIN1[(cp - 0xA0) as usize]
+        latin1[(cp - 0xA0) as usize]
     } else {
-        ADV_TYPO
-            .iter()
+        typo.iter()
             .find(|(code, _)| *code == cp)
             .map_or(FALLBACK, |(_, units)| *units)
     };
     units as f32
 }
 
+/// Avanço de `c` em unidades de fonte, na Regular.
+#[cfg(test)]
+fn advance(c: char) -> f32 {
+    advance_at(c, Weight::Regular)
+}
+
 /// Largura de `text` em px no tamanho `size`, já composto em NFC.
+pub(crate) fn width_px_at(text: &str, size: f32, weight: Weight) -> f32 {
+    text.chars()
+        .nfc()
+        .map(|c| advance_at(c, weight))
+        .sum::<f32>()
+        / UPEM
+        * size
+}
+
+/// Largura em px na Regular — o peso do nome de arquivo na pílula da aba.
 pub(crate) fn width_px(text: &str, size: f32) -> f32 {
-    text.chars().nfc().map(advance).sum::<f32>() / UPEM * size
+    width_px_at(text, size, Weight::Regular)
 }
 
 /// Nome inteiro se couber em `budget` px; senão elipse no meio, metade cabeça
@@ -102,7 +184,7 @@ pub(crate) fn fit(name: &str, budget: f32, size: f32) -> String {
 mod tests {
     use unicode_normalization::UnicodeNormalization;
 
-    use crate::fit::{advance, fit, width_px};
+    use crate::fit::{advance, advance_at, fit, width_px, width_px_at, Weight};
     use crate::kiri::TAB_NAME_MAX;
 
     /// Nomes reais e os piores casos: acento longo, CJK e emoji.
@@ -121,6 +203,49 @@ mod tests {
         assert!((short - 83.3).abs() <= 0.5, "{short}");
         let long = width_px("Relatorio_de_Atividades_2024_final_v3.pdf", 13.0);
         assert!((long - 262.3).abs() <= 0.5, "{long}");
+    }
+
+    /// Nenhum glifo da tabela pode devolver zero fora o hífen invisível: um
+    /// avanço faltando encolhe a largura reservada sem erro nenhum. Roda nos
+    /// três pesos, porque o chrome já mede em 600 e 500.
+    #[test]
+    fn every_glyph_of_every_weight_has_an_advance() {
+        for weight in [Weight::Regular, Weight::Medium, Weight::SemiBold] {
+            for cp in (32..=126u32).chain(0xA0..=0xFF) {
+                let c = char::from_u32(cp).unwrap();
+                if cp == 0xAD {
+                    continue; // soft hyphen: sem glifa, invisível numa linha
+                }
+                assert!(
+                    advance_at(c, weight) > 0.0,
+                    "U+{cp:04X} ({c:?}) sem avanço em {weight:?}"
+                );
+            }
+            for c in ['–', '—', '…'] {
+                assert!(
+                    advance_at(c, weight) > 0.0,
+                    "{c:?} sem avanço em {weight:?}"
+                );
+            }
+        }
+    }
+
+    /// Os pesos do chrome são mais largos que a Regular: a reserva da barra não
+    /// pode usar a tabela de 400 e sair curta.
+    #[test]
+    fn heavier_weights_are_wider_than_the_regular() {
+        let regular = advance_at('N', Weight::Regular);
+        let medium = advance_at('N', Weight::Medium);
+        let semibold = advance_at('N', Weight::SemiBold);
+        assert!(
+            regular < medium && medium < semibold,
+            "{regular} {medium} {semibold}"
+        );
+        let label = "Nova versão";
+        assert!(
+            width_px_at(label, 12.0, Weight::SemiBold) > width_px_at(label, 12.0, Weight::Regular),
+            "o prefixo em 600 mede mais que em 400"
+        );
     }
 
     #[test]
