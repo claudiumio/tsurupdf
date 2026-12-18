@@ -166,7 +166,7 @@ tooltip::tip(
 | `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16 |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
-| `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/16: prefixo 600, tag 500; `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |
+| `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/15,6: prefixo 600, tag 500 — a pílula fixa `.size(12)` e o peso, sem `line_height`, então a entrelinha é a padrão do iced (1,3 × 12); `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |
 
 Tabela de pintura (resumo): fantasma repousa transparente, `hover` no ponteiro, `line` pressionado, `accent_bg` + `accent` selecionado, `faint` desabilitado; primário é `accent` com `bg` de conteúdo; perigoso é `danger` com `page`; foco é anel de 2 px `accent` (o iced desenha a borda dentro do alvo).
 
