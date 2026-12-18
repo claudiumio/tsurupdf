@@ -45,7 +45,7 @@ A new issue gets the `needs-triage` label from `.github/workflows/issues.yml`. A
    cargo test -p tsuro-sign   # only if you touched signatures
    ```
 
-   `.github/workflows/pr.yml` runs the same commands on macos-15 and windows-latest, with the Pdfium library downloaded and planted next to the test binary, tests with `--test-threads=1`.
+   `.github/workflows/pr.yml` runs the same commands on macos-15, ubuntu-24.04 and windows-latest, with the Pdfium library downloaded and planted next to the test binary, tests with `--test-threads=1`. On Ubuntu the job also installs `libcups2-dev libx11-dev libxkbcommon-dev libwayland-dev`, the system libraries iced and the printer crate need.
    `.github/workflows/review.yml` runs `cargo fmt -p tsuro -p tsuro-sign -- --check` and `cargo clippy -p tsuro -p tsuro-sign --all-targets` on macos-15.
 4. New viewer code → `crates/tsuro/...`; signature code → `crates/tsuro-sign/...`.
 

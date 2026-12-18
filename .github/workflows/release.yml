@@ -16,8 +16,9 @@ on:
         required: false
         default: ""
 
+# Só o publish escreve (tag e release); os builds rodam com leitura.
 permissions:
-  contents: write
+  contents: read
 
 # Uma release por vez: o gate decide, mas só o publish cria a tag.
 concurrency:
@@ -58,6 +59,13 @@ jobs:
           if [ "$NAMED" = true ]; then
             test "$TAG" = "v$VERSION"
           fi
+          # A tag vira nome de arquivo e output do job: só passa no formato fixo.
+          # `=~` e não `grep`: o `$` do bash casa no fim da string, então um
+          # valor com quebra de linha não forja uma linha extra em GITHUB_OUTPUT.
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::tag inválida: $TAG"
+            exit 1
+          fi
 
           BUILD=true
           if [ "$EVENT" = "workflow_dispatch" ] && [ -z "$INPUT_TAG" ]; then
@@ -69,6 +77,12 @@ jobs:
             echo "::notice::$TAG já está publicada; nada a fazer."
           else
             PUBLISH=true
+            # A nota é escrita no repositório e o publish morre sem ela depois de
+            # três builds de OS: confere no gate, onde a falha custa 30 s.
+            if [ ! -f "docs/releases/$TAG.md" ]; then
+              echo "::error::falta docs/releases/$TAG.md — a nota da release é escrita no repositório."
+              exit 1
+            fi
           fi
 
           {
@@ -250,8 +264,12 @@ jobs:
 
   publish:
     needs: [gate, macos, windows, linux]
-    if: needs.gate.outputs.publish == 'true'
+    # Só a main e tags publicam: um dispatch numa branch arbitrária executaria
+    # `scripts/publish-release.sh` do ref disparado com token de escrita.
+    if: needs.gate.outputs.publish == 'true' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       SIGNED: ${{ needs.windows.outputs.signed }}
     steps:

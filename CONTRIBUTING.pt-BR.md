@@ -45,7 +45,7 @@ Uma issue nova recebe a label `needs-triage` de `.github/workflows/issues.yml`. 
    cargo test -p tsuro-sign   # só se mexeu em assinaturas
    ```
 
-   `.github/workflows/pr.yml` roda os mesmos comandos em macos-15 e windows-latest, com a biblioteca Pdfium baixada e plantada ao lado do binário de teste, testes com `--test-threads=1`.
+   `.github/workflows/pr.yml` roda os mesmos comandos em macos-15, ubuntu-24.04 e windows-latest, com a biblioteca Pdfium baixada e plantada ao lado do binário de teste, testes com `--test-threads=1`. No Ubuntu o job também instala `libcups2-dev libx11-dev libxkbcommon-dev libwayland-dev`, as libs de sistema que o iced e o crate de impressão precisam.
    `.github/workflows/review.yml` roda `cargo fmt -p tsuro -p tsuro-sign -- --check` e `cargo clippy -p tsuro -p tsuro-sign --all-targets` em macos-15.
 4. Código novo do visor → `crates/tsuro/...`; de assinaturas → `crates/tsuro-sign/...`.
 

@@ -166,8 +166,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      # Mesmo contrato do release.yml: só assina quando os quatro valores existem.
-      SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+      # Mesmo contrato do release.yml: só assina quando os quatro valores existem,
+      # e nunca em PR, onde a branch controla este arquivo e o segredo.
+      SIGNPATH: ${{ github.event_name != 'pull_request' && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -311,13 +312,48 @@ jobs:
             dist/*.rpm
           if-no-files-found: error
 
+  # Em dry-run (PR e dispatch com dry_run) o publish inteiro roda contra os
+  # artefatos baixados e imprime a nota, sem tag nem release: é a prova possível
+  # antes da main. Job próprio e `contents: read` porque o script vem da branch
+  # que disparou o run (no PR, a branch do PR): quem escreve no repositório não
+  # pode executar código que o PR controla.
+  publish-dry-run:
+    name: Publicar (dry run)
+    needs: [plan, macos, windows, linux]
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.dry_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Ordem dos nightlies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: bun scripts/nightly-release.ts assert-order --tag "$TAG"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - name: Publicar release nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          NAME: ${{ needs.plan.outputs.name }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
+        run: bash scripts/publish-nightly.sh --dry-run artifacts
+
+  # A escrita de verdade: agenda, push na main ou dispatch sem dry_run.
   publish:
     name: Publicar
     needs: [plan, macos, windows, linux]
-    # Em dry-run o job roda o publish inteiro contra os artefatos baixados e
-    # imprime a nota, mas não cria tag nem release: é a prova possível antes da
-    # main. A escrita de verdade só acontece na agenda/dispatch sem dry_run.
-    if: needs.plan.outputs.run == 'true'
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.dry_run == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -346,9 +382,4 @@ jobs:
           NAME: ${{ needs.plan.outputs.name }}
           VERSION: ${{ needs.plan.outputs.version }}
           PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
-        run: |
-          if [ "${{ needs.plan.outputs.dry_run }}" = "true" ]; then
-            bash scripts/publish-nightly.sh --dry-run artifacts
-          else
-            bash scripts/publish-nightly.sh artifacts
-          fi
+        run: bash scripts/publish-nightly.sh artifacts
