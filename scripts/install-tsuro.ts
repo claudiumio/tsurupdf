@@ -25,6 +25,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   API_BASE,
+  checkReport,
   checksumMatches,
   hostFrom,
   isNewer,
@@ -97,7 +98,7 @@ function help(): string {
   return [
     "Uso: bun run install:tsuro -- [--check | --install] [--version vX.Y.Z | --nightly]",
     "  (padrão)   baixa o artefato estável, confere o SHA-256, não instala",
-    "  --check    só diz se a release é mais nova que a instalação",
+    "  --check    diz a versão instalada e se a release é mais nova (sai 0 quando há instalação)",
     "  --install  copia para /Applications (Mac), corre o NSIS /S (Windows) ou extrai o tarball (Linux)",
     "  --version  pin a uma tag em vez de /releases/latest",
     "  --nightly  canal instável: a maior versão publicada com -nightly.",
@@ -569,24 +570,18 @@ async function main() {
   // `--check` responde primeiro o que está instalado: uma release sem
   // artefato para este sistema (caso do Linux antes da 1.0) não pode
   // esconder a instalação que existe na máquina.
-  let installed: string | null = null;
+  let local: Installed | null = null;
   if (parsed.check) {
     if (!host.ok) {
       console.error(hostError(host).message);
       process.exit(1);
     }
-    const local = await installedVersion(host.os);
-    if (local.state === "unknown") {
-      console.error(`Não foi possível ler a versão instalada: ${local.reason}`);
-      process.exit(1);
+    local = await installedVersion(host.os);
+    if (local.state === "package" || local.state === "unknown") {
+      const report = checkReport(local, null, host.triple);
+      for (const line of report.lines) console.log(line);
+      process.exit(report.exitCode);
     }
-    if (local.state === "package") {
-      console.log(`Instalado pelo pacote do sistema: ${local.path}`);
-      console.log("Atualize pelo gerenciador de pacotes (apt/dnf/pacman), não por este instalador.");
-      return;
-    }
-    installed = local.state === "installed" ? local.version : null;
-    console.log(`Instalado: ${installed ?? "nenhum"}`);
   }
   let release: GhRelease | null;
   try {
@@ -607,17 +602,16 @@ async function main() {
     return;
   }
   const planned = planFromRelease(release, host);
+  if (parsed.check && local) {
+    const report = checkReport(local, planned, host.triple);
+    for (const line of report.lines) console.log(line);
+    process.exit(report.exitCode);
+  }
   if ("error" in planned) {
     console.error(planned.error.message);
     process.exit(1);
   }
   const { plan } = planned;
-
-  if (parsed.check) {
-    console.log(`Release: ${plan.tag}`);
-    console.log(`Há versão nova: ${isNewer(plan.tag, installed) ? "sim" : "não"}`);
-    return;
-  }
 
   // Artefato sem SHA-256 não instala por padrão: Linux e Windows são o que
   // este instalador baixa da rede, e um arquivo não conferido é o risco que a
