@@ -70,7 +70,7 @@ impl State {
         match self {
             State::Rest | State::Pressed => Status::Active,
             State::Hover => Status::Hovered,
-            State::Focus => Status::Focused,
+            State::Focus => Status::Focused { is_hovered: false },
             State::Disabled => Status::Disabled,
         }
     }

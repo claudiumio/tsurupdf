@@ -8,7 +8,8 @@
 //! desenhar o anel por fora do alvo de um campo. `preview` força o estado no
 //! catálogo.
 
-use iced::widget::text_input::{Id, Status, Style};
+use iced::widget::text_input::{Status, Style};
+use iced::widget::Id;
 use iced::widget::{container, text_input, Row};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
@@ -179,7 +180,7 @@ fn frame_style(tokens: Tokens, spec: Spec) -> container::Style {
 }
 
 fn input_style(tokens: Tokens, status: Status, spec: Spec) -> Style {
-    let focused = matches!(status, Status::Focused);
+    let focused = matches!(status, Status::Focused { .. });
     let disabled = matches!(status, Status::Disabled);
     Style {
         background: Background::Color(Color::TRANSPARENT),
@@ -232,7 +233,7 @@ mod tests {
         let rest = input_style(tokens, Status::Active, spec);
         assert_eq!(rest.border.width, 0.0);
         assert_eq!(rest.border.radius, spec.radius.into());
-        let focus = input_style(tokens, Status::Focused, spec);
+        let focus = input_style(tokens, Status::Focused { is_hovered: false }, spec);
         assert_eq!(focus.border.width, spec.focus_ring);
         assert_eq!(focus.border.color, tokens.accent);
         assert_eq!(focus.value, tokens.ink);
@@ -258,7 +259,7 @@ mod tests {
         let frame = frame_style(tokens, spec);
         assert_eq!(frame.border.radius, 3.0.into());
         assert_eq!(frame.border.width, 2.0);
-        let focus = input_style(tokens, Status::Focused, spec);
+        let focus = input_style(tokens, Status::Focused { is_hovered: false }, spec);
         assert_eq!(focus.border.radius, 3.0.into());
         assert_eq!(focus.border.width, 4.0);
     }

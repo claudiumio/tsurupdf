@@ -7,7 +7,7 @@ use iced::clipboard;
 use iced::event::{self, Event};
 use iced::keyboard::{self, key::Named, Key};
 use iced::mouse;
-use iced::widget::{image, scrollable, text_editor};
+use iced::widget::{image, operation, text_editor};
 use iced::window;
 use iced::Task;
 use tsuro_sign::{analyze_pdf, PdfAnalysis};
@@ -4327,7 +4327,7 @@ impl Session {
             // evento corrente, que só existe dentro do próprio `update`.
             Message::DragWindow => Task::none(),
             Message::QuitApp => {
-                window::get_latest().and_then(|id| Task::done(Message::CloseWindow(id)))
+                window::latest().and_then(|id| Task::done(Message::CloseWindow(id)))
             }
             Message::SelectTab(index) => self.select_tab(index),
             Message::CycleTab(step) => self.cycle_tab(step),
@@ -4394,7 +4394,7 @@ impl Session {
                 // O modal de impressão captura a interação: o atalho não pode
                 // focar o campo de busca atrás dele (#CLA-70).
                 if matches!(self, Session::Ready(_)) && !self.modal_open() {
-                    iced::widget::text_input::focus(crate::view::search_input_id())
+                    iced::widget::operation::focus(crate::view::search_input_id())
                 } else {
                     Task::none()
                 }
@@ -4977,9 +4977,9 @@ impl Session {
                 };
                 let mut tasks = vec![self.schedule_work()];
                 if let Some(y) = restore {
-                    tasks.push(scrollable::scroll_to(
+                    tasks.push(operation::scroll_to(
                         crate::view::pages_scroll_id(),
-                        scrollable::AbsoluteOffset { x: 0.0, y },
+                        operation::AbsoluteOffset { x: 0.0, y },
                     ));
                 }
                 Task::batch(tasks)
@@ -5036,9 +5036,9 @@ impl Session {
                 // da frente antes de rolar, senão o destino não estaria na tela.
                 settings.query.clear();
                 let y = crate::view::settings_anchor(settings, mode, t, section);
-                scrollable::scroll_to(
+                operation::scroll_to(
                     crate::view::settings_scroll_id(),
-                    scrollable::AbsoluteOffset { x: 0.0, y },
+                    operation::AbsoluteOffset { x: 0.0, y },
                 )
             }
             Message::SettingsQuery(query) => {
@@ -5162,7 +5162,7 @@ impl Session {
                 Task::none()
             }
             Message::RestartToUpdate => {
-                window::get_latest().and_then(|id| Task::done(Message::CloseWindow(id)))
+                window::latest().and_then(|id| Task::done(Message::CloseWindow(id)))
             }
             Message::OpenReleasePage(tag) => {
                 open_url(&update::release_page(&tag));
@@ -6702,7 +6702,7 @@ impl Session {
     fn open_palette(&mut self) -> Task<Message> {
         if self.shown_palette().is_some() {
             // Já aberta: só refoca (Ctrl+K repetido não apaga a query).
-            return iced::widget::text_input::focus(crate::view::palette_input_id());
+            return iced::widget::operation::focus(crate::view::palette_input_id());
         }
         let Some(context) = self.palette_context_for("") else {
             return Task::none();
@@ -6713,7 +6713,7 @@ impl Session {
         if let Some(slot) = self.palette_slot() {
             *slot = Some(PaletteState::fresh(context));
         }
-        iced::widget::text_input::focus(crate::view::palette_input_id())
+        iced::widget::operation::focus(crate::view::palette_input_id())
     }
 
     fn palette_query(&mut self, query: String) -> Task<Message> {
@@ -6772,9 +6772,9 @@ impl Session {
             return Task::none();
         };
         let y = palette_scroll_offset(palette.items(), selected);
-        scrollable::scroll_to(
+        operation::scroll_to(
             crate::view::palette_scroll_id(),
-            scrollable::AbsoluteOffset { x: 0.0, y },
+            operation::AbsoluteOffset { x: 0.0, y },
         )
     }
 
@@ -6786,9 +6786,7 @@ impl Session {
         let _ = self.palette_close();
         match id {
             PaletteAction::OpenFile => self.update(Message::PickFile),
-            PaletteAction::GoToPage => {
-                iced::widget::text_input::focus(crate::view::page_input_id())
-            }
+            PaletteAction::GoToPage => iced::widget::operation::focus(crate::view::page_input_id()),
             PaletteAction::ZoomIn => self.update(Message::ZoomIn),
             PaletteAction::ZoomOut => self.update(Message::ZoomOut),
             PaletteAction::RotateView => self.update(Message::RotateView),
@@ -6808,7 +6806,7 @@ impl Session {
             return Task::none();
         };
         palette.set_scope(scope);
-        iced::widget::text_input::focus(crate::view::palette_input_id())
+        iced::widget::operation::focus(crate::view::palette_input_id())
     }
 
     fn palette_confirm(&mut self) -> Task<Message> {
@@ -6966,9 +6964,9 @@ impl Session {
             Some(PanelTab::Outline) if ready.outline.is_some() => match cmd {
                 PanelKey::Prev | PanelKey::Next => {
                     match ready.outline_step(matches!(cmd, PanelKey::Next)) {
-                        Some(row) => scrollable::scroll_to(
+                        Some(row) => operation::scroll_to(
                             crate::view::pages_scroll_id(),
-                            scrollable::AbsoluteOffset {
+                            operation::AbsoluteOffset {
                                 x: 0.0,
                                 y: outline_row_offset(row),
                             },
@@ -6984,9 +6982,9 @@ impl Session {
             Some(PanelTab::Annotations) => match cmd {
                 PanelKey::Prev | PanelKey::Next => {
                     match ready.annot_step(matches!(cmd, PanelKey::Next)) {
-                        Some(row) => scrollable::scroll_to(
+                        Some(row) => operation::scroll_to(
                             crate::view::annotations_scroll_id(),
-                            scrollable::AbsoluteOffset {
+                            operation::AbsoluteOffset {
                                 x: 0.0,
                                 y: row as f32 * ANNOT_ROW,
                             },
@@ -7143,9 +7141,9 @@ impl Session {
         };
         Task::batch([
             self.schedule_work(),
-            scrollable::scroll_to(
+            operation::scroll_to(
                 crate::view::doc_scroll_id(),
-                scrollable::AbsoluteOffset { x, y },
+                operation::AbsoluteOffset { x, y },
             ),
         ])
     }
@@ -7687,9 +7685,9 @@ fn nav_follow(ready: &Ready) -> Task<Message> {
     if ready.view_mode != ViewMode::Continuous || ready.pages.total == 0 {
         return Task::none();
     }
-    scrollable::scroll_to(
+    operation::scroll_to(
         crate::view::doc_scroll_id(),
-        scrollable::AbsoluteOffset {
+        operation::AbsoluteOffset {
             x: 0.0,
             y: ready.page_offset(ready.visible),
         },
@@ -7701,11 +7699,11 @@ fn nav_follow(ready: &Ready) -> Task<Message> {
 /// offset guardado está nas coordenadas do modo da entrada — o mesmo que
 /// `restore_entry` restaura junto com a rolagem. Sem isto, uma origem em
 /// página única nunca chegava ao scrollable e `doc_scroll_y` divergia dele.
-fn history_scroll_target(ready: &Ready) -> Option<scrollable::AbsoluteOffset> {
+fn history_scroll_target(ready: &Ready) -> Option<operation::AbsoluteOffset> {
     if ready.pages.total == 0 {
         return None;
     }
-    Some(scrollable::AbsoluteOffset {
+    Some(operation::AbsoluteOffset {
         x: ready.doc_scroll_x,
         y: ready.doc_scroll_y,
     })
@@ -7718,7 +7716,7 @@ fn history_follow(ready: &Ready) -> Task<Message> {
     let Some(offset) = history_scroll_target(ready) else {
         return Task::none();
     };
-    scrollable::scroll_to(crate::view::doc_scroll_id(), offset)
+    operation::scroll_to(crate::view::doc_scroll_id(), offset)
 }
 
 pub(crate) fn keyboard_message(
@@ -8515,14 +8513,14 @@ impl Ready {
 
 /// Pergunta o DPR da janela ao backend (precisa do `id` do evento).
 fn query_window_scale(id: window::Id) -> Task<Message> {
-    window::get_scale_factor(id).map(Message::WindowScale)
+    window::scale_factor(id).map(Message::WindowScale)
 }
 
 /// Tamanho da janela para `WindowMetrics`: o mesmo evento do resize, pedido na
 /// mão quando o documento fica pronto depois dele.
 fn query_window_metrics() -> Task<Message> {
-    window::get_latest().and_then(|id| {
-        window::get_size(id).map(move |size| Message::WindowMetrics {
+    window::latest().and_then(|id| {
+        window::size(id).map(move |size| Message::WindowMetrics {
             width: size.width,
             height: size.height,
             id,

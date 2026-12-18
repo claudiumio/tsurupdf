@@ -47,21 +47,22 @@ impl Catalog {
 
 fn main() -> iced::Result {
     iced::application(
-        "Kiri — catálogo de componentes",
+        || {
+            (
+                Catalog::default(),
+                tsuro::font::load_faces().map(|()| Msg::Nope),
+            )
+        },
         Catalog::update,
         Catalog::view,
     )
+    .title("Kiri — catálogo de componentes")
     .default_font(tsuro::font::INTER)
     .window(window::Settings {
         size: iced::Size::new(1220.0, 900.0),
         ..window::Settings::default()
     })
-    .run_with(|| {
-        (
-            Catalog::default(),
-            tsuro::font::load_faces().map(|()| Msg::Nope),
-        )
-    })
+    .run()
 }
 
 fn page<'a>(
@@ -101,7 +102,7 @@ fn header(t: Tokens, theme: &str) -> Element<'_, Msg> {
             .size(17)
             .font(kiri::text_style(TextKind::Title2, false).font())
             .color(t.muted),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         text("CLA-67 · catálogo de componentes")
             .size(11)
             .color(t.faint),
@@ -297,7 +298,7 @@ fn segmented_section(t: Tokens) -> Element<'static, Msg> {
         column![
             track,
             theme,
-            row![sheet, Space::with_width(Length::Fixed(12.0)), pill].align_y(Alignment::Center),
+            row![sheet, Space::new().width(Length::Fixed(12.0)), pill].align_y(Alignment::Center),
             states
         ]
         .spacing(8)

@@ -487,6 +487,7 @@ fn paint(
         }
     };
     button::Style {
+        snap: true,
         background: Some(Background::Color(background)),
         text_color: content_color(tokens, variant, selected, disabled, tone),
         border,
@@ -498,14 +499,18 @@ fn separator<'a, M: Clone + 'static>(
     tokens: Tokens,
     (width, height): (f32, f32),
 ) -> Element<'a, M> {
-    container(Space::new(Length::Fixed(width), Length::Fixed(height)))
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(tokens.line)),
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        Space::new()
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height)),
+    )
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(height))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(tokens.line)),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 #[cfg(test)]

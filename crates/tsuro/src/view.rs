@@ -1,7 +1,7 @@
 use iced::advanced::widget::operation::{Focusable, Operation};
 use iced::advanced::widget::{operate, Id as WidgetId};
 use iced::font;
-use iced::widget::canvas::event::{Event as CanvasEvent, Status as CanvasStatus};
+use iced::widget::canvas::{Action as CanvasAction, Event as CanvasEvent};
 use iced::widget::canvas::{Frame, Geometry, LineDash, Path, Program, Stroke, Style};
 use iced::widget::{
     button, column, container, image, mouse_area, pick_list, row, scrollable, stack, text,
@@ -210,33 +210,33 @@ const POSTIT_W: f32 = 320.0;
 const POSTIT_H: f32 = 210.0;
 const POSTIT_EDITOR_H: f32 = 112.0;
 
-pub fn pages_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-pages")
+pub fn pages_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-pages")
 }
 
-pub fn annotations_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-annotations")
+pub fn annotations_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-annotations")
 }
 
-pub fn doc_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-doc")
+pub fn doc_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-doc")
 }
 
 /// Campo de busca da toolbar (Ctrl+F foca aqui).
-pub fn search_input_id() -> text_input::Id {
-    text_input::Id::new("tsuro-search")
+pub fn search_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-search")
 }
 
-pub fn page_input_id() -> text_input::Id {
-    text_input::Id::new("tsuro-page")
+pub fn page_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-page")
 }
 
-pub fn palette_input_id() -> text_input::Id {
-    text_input::Id::new("tsuro-palette")
+pub fn palette_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-palette")
 }
 
-pub fn palette_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("tsuro-palette-list")
+pub fn palette_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-palette-list")
 }
 
 /// Altura máxima da lista da paleta (~10 linhas); além disso, scroll.
@@ -272,7 +272,7 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         }
     }
     // Respiro entre o chrome e o painel: a página não encosta no progresso.
-    col = col.push(Space::with_height(Length::Fixed(kiri::CHROME_GAP)));
+    col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
     col = col.push(body);
     // Barra de estado sob o painel: página, folha, assinatura e seleção.
     if let Session::Ready(tabs) = session {
@@ -299,7 +299,12 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         ..container::Style::default()
     })
     .into();
-    let empty = || -> Element<'_, Message> { Space::new(Length::Shrink, Length::Shrink).into() };
+    let empty = || -> Element<'_, Message> {
+        Space::new()
+            .width(Length::Shrink)
+            .height(Length::Shrink)
+            .into()
+    };
     // A vista de Configurações cobre o painel e deixa a barra no lugar: ela
     // começa onde o painel começa, então o chrome acima dela não remonta.
     let settings_top = match session {
@@ -398,10 +403,13 @@ fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         && ready.annotations.is_empty()
         && !matches!(ready.tool, Tool::Mark { .. })
     {
-        return Space::new(Length::Shrink, Length::Shrink).into();
+        return Space::new()
+            .width(Length::Shrink)
+            .height(Length::Shrink)
+            .into();
     }
     let pill = row![
-        container(Space::with_width(Length::Fixed(7.0)))
+        container(Space::new().width(Length::Fixed(7.0)))
             .width(Length::Fixed(7.0))
             .height(Length::Fixed(7.0))
             .style(move |_| container::Style {
@@ -657,14 +665,14 @@ fn settings_button(t: Tokens, open: bool) -> Element<'static, Message> {
 /// de título nativa.
 fn drag_band() -> Element<'static, Message> {
     if !kiri::Metrics::current().unified_title() {
-        return Space::with_width(Length::Fill).into();
+        return Space::new().width(Length::Fill).into();
     }
     // Altura cheia da faixa: as fileiras vazias acima e abaixo dos controles
     // também arrastam. `Fixed` porque num `row` a altura `Fill` sai da `cross`
     // acumulada até aquele ponto, e a faixa vem depois de tudo; o `Fixed` é
     // então limitado pelo padding do pai, que é a altura da linha de controles.
     mouse_area(
-        container(Space::new(Length::Fill, Length::Fill))
+        container(Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fixed(bar_height())),
     )
@@ -721,7 +729,7 @@ fn toolbar_frame(t: Tokens, content: Element<'_, Message>) -> Element<'_, Messag
         // da barra pertence aos controles.
         let band = |w: Length, h: Length| -> Element<'_, Message> {
             mouse_area(
-                container(Space::new(Length::Fill, Length::Fill))
+                container(Space::new().width(Length::Fill).height(Length::Fill))
                     .width(w)
                     .height(h),
             )
@@ -811,7 +819,7 @@ fn search_count_text(search: &Search, scanning: bool, lang: Lang) -> Option<Stri
 /// com hits). Vazio encolhe para não empurrar a página.
 fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
     if ready.search.query().is_empty() {
-        return Space::with_width(Length::Shrink).into();
+        return Space::new().width(Length::Shrink).into();
     }
     let mut nav = row![].spacing(2).align_y(Alignment::Center);
     if let Some(count) = search_count_text(&ready.search, ready.search_scanning(), t.lang) {
@@ -968,7 +976,7 @@ fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         );
     }
     container(
-        line.push(Space::with_width(Length::Fixed(geo.outer_gap)))
+        line.push(Space::new().width(Length::Fixed(geo.outer_gap)))
             .push(
                 segmented(
                     t,
@@ -1230,10 +1238,11 @@ fn annot_swatch(
     let ink = t.ink;
     let hairline = Color::from_rgba(0.0, 0.0, 0.0, 0.25);
     let chip: Element<'static, Message> = match fill {
-        Some(fill) => container(Space::new(
-            Length::Fixed(spec.chip),
-            Length::Fixed(spec.chip),
-        ))
+        Some(fill) => container(
+            Space::new()
+                .width(Length::Fixed(spec.chip))
+                .height(Length::Fixed(spec.chip)),
+        )
         .width(Length::Fixed(spec.chip))
         .height(Length::Fixed(spec.chip))
         .style(move |_| container::Style {
@@ -1387,7 +1396,7 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         stack![
             shield,
             container(
-                container(Space::with_width(Length::Fixed(7.0)))
+                container(Space::new().width(Length::Fixed(7.0)))
                     .width(Length::Fixed(7.0))
                     .height(Length::Fixed(7.0))
                     .style(move |_| container::Style {
@@ -1655,7 +1664,7 @@ fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         COMMAND_CENTER_GAP,
     );
     let body: Element<'_, Message> = stack![
-        container(row![Space::with_width(Length::Fixed(shift)), center])
+        container(row![Space::new().width(Length::Fixed(shift)), center])
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(Alignment::Center),
@@ -1782,7 +1791,7 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     };
     let content = row![
         left,
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         row![
             badge,
             styled(selection, kiri::TextKind::Footnote, false, t.muted)
@@ -1880,7 +1889,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         let mut doc_row = row![].spacing(DOC_ROW_GAP).align_y(Alignment::Center);
         if ready.marks_dirty() {
             doc_row = doc_row.push(
-                container(Space::with_width(Length::Fixed(TAB_DOT)))
+                container(Space::new().width(Length::Fixed(TAB_DOT)))
                     .width(Length::Fixed(TAB_DOT))
                     .height(Length::Fixed(TAB_DOT))
                     .style(kiri::bar_dot_style(t)),
@@ -2042,7 +2051,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
                 .height(Length::Fill)
                 .align_y(Alignment::Center),
             container(row![
-                Space::with_width(Length::Fixed(lead_w + TAB_CENTER_GAP + shift)),
+                Space::new().width(Length::Fixed(lead_w + TAB_CENTER_GAP + shift)),
                 doc_pill
             ])
             .width(Length::Fill)
@@ -2074,7 +2083,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
 
 /// Camada do menu ⋯: fundo fecha ao clicar, menu no canto.
 fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -2332,7 +2341,7 @@ fn print_layout(viewport: Viewport, aspect: f32) -> PrintLayout {
 /// Modal de impressão: fundo fecha ao clicar, cartão captura sem efeito —
 /// nada atravessa para o documento atrás.
 fn print_layer<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Element<'a, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -2385,7 +2394,7 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
             ),
         ]
         .spacing(2),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         button(kiri::ori_icon(
             "x",
             kiri::Metrics::current().icon(),
@@ -2556,7 +2565,7 @@ fn print_preview<'a>(
 fn field_label(label: &'static str, t: Tokens) -> Element<'static, Message> {
     row![
         styled(label, kiri::TextKind::Section, false, t.muted),
-        container(Space::with_height(Length::Fixed(1.0)))
+        container(Space::new().height(Length::Fixed(1.0)))
             .width(Length::Fill)
             .height(Length::Fixed(1.0))
             .style(move |_| container::Style {
@@ -2659,7 +2668,10 @@ fn print_controls<'a>(
                 t.muted,
             )
         } else {
-            Space::new(Length::Shrink, Length::Shrink).into()
+            Space::new()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into()
         };
     let printer_block = column![
         field_label(t.lang.pick("Impressora", "Printer"), t),
@@ -2776,7 +2788,7 @@ fn print_controls<'a>(
             false,
             t.muted
         ),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         stepper,
     ]
     .align_y(Alignment::Center);
@@ -2962,7 +2974,7 @@ fn print_footer(
             .on_press_maybe((!busy).then_some(message))
     };
     let actions = row![
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         // «Abrir PDF» espera a mesma origem da prévia: com as marcações ainda
         // em preparo, o PDF aberto sairia de outro documento.
         button(text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
@@ -2979,7 +2991,7 @@ fn print_footer(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let separator = container(Space::with_width(Length::Fill))
+    let separator = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -3009,10 +3021,10 @@ fn print_footer(
 /// (`PrintNop` é no-op) e o editor dentro dele recebe os eventos primeiro.
 fn note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let Some(draft) = ready.note_draft.as_ref() else {
-        return Space::with_width(Length::Fill).into();
+        return Space::new().width(Length::Fill).into();
     };
     let [x, y] = ready.postit_pos([POSTIT_W, POSTIT_H]);
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3038,7 +3050,7 @@ fn note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// o segmento usa o estilo da barra em qualquer tema.
 fn selection_bar_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let Some([x, y]) = ready.selection_bar_pos() else {
-        return Space::with_width(Length::Fill).into();
+        return Space::new().width(Length::Fill).into();
     };
     let seg = |icon: &'static str, label: &'static str, kind| {
         SegmentItem::icon(icon)
@@ -3107,7 +3119,7 @@ fn note_card(draft: &NoteDraft, t: Tokens) -> Element<'_, Message> {
             })
             .size(10)
             .color(STICKY_INK),
-            container(Space::with_height(Length::Fixed(1.0)))
+            container(Space::new().height(Length::Fixed(1.0)))
                 .width(Length::Fill)
                 .style(|_| container::Style {
                     background: Some(Background::Color(STICKY_LINE)),
@@ -3121,7 +3133,7 @@ fn note_card(draft: &NoteDraft, t: Tokens) -> Element<'_, Message> {
                 .height(Length::Fixed(POSTIT_EDITOR_H))
                 .style(sticky_editor_style),
             footer
-                .push(Space::with_width(Length::Fill))
+                .push(Space::new().width(Length::Fill))
                 .push(
                     button(text(t.lang.pick("Cancelar", "Cancel")).size(13))
                         .padding(Padding::from([8, 12]))
@@ -3169,6 +3181,7 @@ fn sticky_button_style(color: Color) -> impl Fn(&iced::Theme, button::Status) ->
     move |_theme, status| {
         let interactive = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if interactive {
                 Color::from_rgba(0.0, 0.0, 0.0, 0.10)
             } else {
@@ -3190,7 +3203,6 @@ fn sticky_editor_style(_theme: &iced::Theme, _status: text_editor::Status) -> te
     text_editor::Style {
         background: Background::Color(STICKY),
         border: Border::default(),
-        icon: STICKY_INK,
         placeholder: Color::from_rgba(STICKY_INK.r, STICKY_INK.g, STICKY_INK.b, 0.55),
         value: STICKY_INK,
         selection: Color::from_rgba(0.42, 0.30, 0.02, 0.25),
@@ -3200,7 +3212,7 @@ fn sticky_editor_style(_theme: &iced::Theme, _status: text_editor::Status) -> te
 /// Cartão de recuperação (#128, `funcoes/01-marcacoes.md`): aviso modal como o
 /// de assinatura. O fundo equivale a "Decidir depois": não apaga nada.
 fn recovery_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3254,7 +3266,12 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .to_string(),
             false,
         ),
-        _ => return Space::new(Length::Shrink, Length::Shrink).into(),
+        _ => {
+            return Space::new()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into()
+        }
     };
     // Diário de outro caminho com o mesmo conteúdo: mostra de onde veio.
     let origin = match &ready.recovery {
@@ -3283,7 +3300,7 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
             .size(13),
         );
     }
-    let mut buttons = row![Space::with_width(Length::Fill)]
+    let mut buttons = row![Space::new().width(Length::Fill)]
         .spacing(8)
         .align_y(Alignment::Center);
     if ready.discard_ask {
@@ -3332,7 +3349,7 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
 /// Retomada por conteúdo (#140): cópias conhecidas do mesmo PDF têm posição.
 /// Modal como o de recuperação — o documento já abriu, a escolha vem antes.
 fn position_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3350,12 +3367,15 @@ fn position_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
 fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     let lang = t.lang;
     let Some(offer) = ready.position_offer.as_ref() else {
-        return Space::new(Length::Shrink, Length::Shrink).into();
+        return Space::new()
+            .width(Length::Shrink)
+            .height(Length::Shrink)
+            .into();
     };
     let mut body =
         column![text(lang.pick("Retomar a leitura?", "Resume reading?")).size(16)].spacing(12);
     let start_over = lang.pick("Começar do início", "Start from the beginning");
-    let mut buttons = row![Space::with_width(Length::Fill)]
+    let mut buttons = row![Space::new().width(Length::Fill)]
         .spacing(8)
         .align_y(Alignment::Center);
     if let [(path, pos)] = offer.candidates.as_slice() {
@@ -3449,7 +3469,7 @@ fn recovery_failed_row(t: Tokens) -> Element<'static, Message> {
 /// mesmo padrão do popover de nota — fundo escurece e cancela no clique,
 /// cartão engole o clique (`PrintNop` é no-op).
 fn save_warning_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3467,7 +3487,7 @@ fn save_warning_layer(t: Tokens) -> Element<'static, Message> {
 /// Sobre (Ajuda → Sobre o TsuruPDF): nome, versão e missão — mesmo padrão
 /// do aviso de assinado (fundo fecha, cartão engole o clique).
 fn about_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3636,8 +3656,8 @@ const SETTINGS_SCROLL_THUMB: f32 = 6.0;
 
 /// Id da coluna rolável: o trilho pede a rolagem até a seção e a mensagem de
 /// volta precisa de um id estável.
-pub(crate) fn settings_scroll_id() -> scrollable::Id {
-    scrollable::Id::new("settings-column")
+pub(crate) fn settings_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("settings-column")
 }
 
 /// Nome da seção no trilho e no cabeçalho do grupo.
@@ -3779,7 +3799,7 @@ fn settings_layer<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(kiri::settings_view_style(t));
-    column![Space::with_height(Length::Fixed(top)), surface]
+    column![Space::new().height(Length::Fixed(top)), surface]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -3787,7 +3807,7 @@ fn settings_layer<'a>(
 
 /// Fio de 1 px entre duas faixas da vista.
 fn settings_hairline(t: Tokens) -> Element<'static, Message> {
-    container(Space::with_width(Length::Fill))
+    container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -3839,7 +3859,7 @@ fn settings_header<'a>(settings: &'a SettingsPanel, t: Tokens) -> Element<'a, Me
             true,
             t.ink
         ),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         field,
         button(kiri::ori_icon(
             "x",
@@ -4000,7 +4020,7 @@ fn settings_group(
 /// Fio entre duas linhas do grupo: 1 px de `hairline_soft`, recuado para
 /// começar onde o rótulo começa.
 fn settings_rule(t: Tokens) -> Element<'static, Message> {
-    let line = container(Space::with_width(Length::Fill))
+    let line = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -4167,19 +4187,22 @@ fn settings_segments(
 /// Interruptor da linha: pista de 32×18, sem evento próprio — quem responde ao
 /// clique é a linha inteira.
 fn settings_switch(t: Tokens, on: bool) -> Element<'static, Message> {
-    let knob = container(Space::new(Length::Fixed(14.0), Length::Fixed(14.0))).style(move |_| {
-        container::Style {
-            background: Some(Background::Color(t.bg)),
-            border: Border {
-                radius: 99.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        }
+    let knob = container(
+        Space::new()
+            .width(Length::Fixed(14.0))
+            .height(Length::Fixed(14.0)),
+    )
+    .style(move |_| container::Style {
+        background: Some(Background::Color(t.bg)),
+        border: Border {
+            radius: 99.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
     });
     container(
         row![
-            Space::with_width(Length::Fixed(if on { 12.0 } else { 2.0 })),
+            Space::new().width(Length::Fixed(if on { 12.0 } else { 2.0 })),
             knob
         ]
         .align_y(Alignment::Center),
@@ -4224,7 +4247,7 @@ fn settings_empty(t: Tokens) -> Element<'static, Message> {
 /// ausência dele.
 fn settings_footer(t: Tokens) -> Element<'static, Message> {
     let bar = row![
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         settings_pill(
             text(t.lang.pick("Concluído", "Done")).size(13),
             kiri::control_height(kiri::ControlHeight::Alert),
@@ -4560,7 +4583,7 @@ fn settings_groups(
 
 /// Fechar aba, Home ou a janela com marcações não salvas.
 fn close_prompt_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -4585,7 +4608,7 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
             ))
             .size(13),
             row![
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 button(text(t.lang.pick("Cancelar", "Cancel")).size(13))
                     .padding(Padding::from([8, 12]))
                     .style(kiri::hud_ghost_style(t))
@@ -4612,7 +4635,7 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
 
 /// Só o estado da paleta — o overlay não pede Tabs/Ready.
 fn palette_layer(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
-    let dim = container(Space::with_width(Length::Fill))
+    let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -4686,7 +4709,7 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
                     row![
                         kiri::ori_icon(item.icon(), 16.0, t.accent),
                         titlecol,
-                        Space::with_width(Length::Fill),
+                        Space::new().width(Length::Fill),
                         text((i + 1).to_string()).size(11).color(t.muted),
                     ]
                     .spacing(8)
@@ -4732,7 +4755,7 @@ fn save_warning_card(t: Tokens) -> Element<'static, Message> {
             ))
             .size(13),
             row![
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 button(text(t.lang.pick("Voltar", "Back")).size(13))
                     .padding(Padding::from([8, 12]))
                     .style(kiri::hud_ghost_style(t))
@@ -4761,7 +4784,7 @@ fn progress(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     let done = (ready.visible.index() + 1).min(n);
     // Escala fixa em 1000 partes — sem overflow de `FillPortion` em docs grandes.
     let filled = ((done * 1000) / n).clamp(1, 1000) as u16;
-    let mut bar = row![container(Space::with_width(Length::Fill))
+    let mut bar = row![container(Space::new().width(Length::Fill))
         .width(Length::FillPortion(filled))
         .height(Length::Fixed(kiri::PROGRESS_HEIGHT))
         .style(move |_| container::Style {
@@ -4770,10 +4793,11 @@ fn progress(ready: &Ready, t: Tokens) -> Element<'static, Message> {
         }),]
     .spacing(0);
     if filled < 1000 {
-        bar = bar.push(Space::new(
-            Length::FillPortion(1000 - filled),
-            Length::Shrink,
-        ));
+        bar = bar.push(
+            Space::new()
+                .width(Length::FillPortion(1000 - filled))
+                .height(Length::Shrink),
+        );
     }
     let base = container(bar)
         .width(Length::Fill)
@@ -4909,12 +4933,14 @@ fn ink_backdrop(t: Tokens) -> Element<'static, Message> {
     .height(Length::Fill)
     .content_fit(iced::ContentFit::Cover);
 
-    let veil = container(Space::new(Length::Fill, Length::Fill)).style(move |_| container::Style {
-        background: Some(Background::Color(Color {
-            a: 0.88,
-            ..t.sumi_2
-        })),
-        ..container::Style::default()
+    let veil = container(Space::new().width(Length::Fill).height(Length::Fill)).style(move |_| {
+        container::Style {
+            background: Some(Background::Color(Color {
+                a: 0.88,
+                ..t.sumi_2
+            })),
+            ..container::Style::default()
+        }
     });
 
     stack![art, veil].into()
@@ -4946,7 +4972,7 @@ fn home_footer(t: Tokens) -> Element<'static, Message> {
         .into()
     };
 
-    let rule = container(Space::new(Length::Fill, Length::Fixed(1.0)))
+    let rule = container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(move |_| container::Style {
@@ -4961,7 +4987,7 @@ fn home_footer(t: Tokens) -> Element<'static, Message> {
                 cap(caps[0], t.lang.pick("Abrir", "Open")),
                 cap(caps[1], t.lang.pick("Buscar", "Find")),
                 cap(caps[2], t.lang.pick("Ajustes", "Settings")),
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 cap("?", t.lang.pick("Atalhos", "Shortcuts")),
             ]
             .spacing(18)
@@ -5125,7 +5151,7 @@ fn open_bar(tabs_open: bool, t: Tokens) -> Element<'static, Message> {
                     .color(t.muted),
                 ]
                 .spacing(4),
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 button(text(t.lang.pick("Abrir PDF", "Open PDF")).size(13))
                     .padding(Padding::from([6, 14]))
                     .style(kiri::hud_primary_style(t))
@@ -5169,7 +5195,7 @@ fn home_section(
         );
     }
     head.push(
-        container(Space::with_height(Length::Fixed(1.0)))
+        container(Space::new().height(Length::Fixed(1.0)))
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(t.line)),
@@ -5194,10 +5220,11 @@ fn file_card<'a>(path: &std::path::Path, thumb: Option<&Thumb>, t: Tokens) -> El
             .height(Length::Fixed(HOME_PREVIEW_H))
             .content_fit(iced::ContentFit::Cover)
             .into(),
-        _ => container(Space::new(
-            Length::Fixed(HOME_PREVIEW_W),
-            Length::Fixed(HOME_PREVIEW_H),
-        ))
+        _ => container(
+            Space::new()
+                .width(Length::Fixed(HOME_PREVIEW_W))
+                .height(Length::Fixed(HOME_PREVIEW_H)),
+        )
         .style(kiri::home_page_style(t))
         .into(),
     };
@@ -5433,9 +5460,9 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
     // duas sobras vão a zero e a faixa volta a começar na borda.
     container(
         row![
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             strip,
-            Space::with_width(Length::Fill)
+            Space::new().width(Length::Fill)
         ]
         .align_y(Alignment::Center),
     )
@@ -5482,7 +5509,7 @@ fn pages_panel(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     };
     let body: Element<'_, Message> = stack![
         col.width(Length::Fill).height(Length::Fill),
-        column![Space::with_height(Length::Fill), rail_fade(t),],
+        column![Space::new().height(Length::Fill), rail_fade(t),],
     ]
     .into();
     container(body)
@@ -5520,14 +5547,18 @@ fn panel_tabs(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     };
     // Separador de 1×14 entre segmentos (spec §5).
     let sep = || -> Element<'static, Message> {
-        container(Space::new(Length::Fixed(1.0), Length::Fixed(14.0)))
-            .width(Length::Fixed(1.0))
-            .height(Length::Fixed(14.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(t.line)),
-                ..container::Style::default()
-            })
-            .into()
+        container(
+            Space::new()
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(14.0)),
+        )
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(14.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(t.line)),
+            ..container::Style::default()
+        })
+        .into()
     };
     let mut tabs = row![seg(
         t.lang.pick("Páginas", "Pages"),
@@ -5570,7 +5601,7 @@ fn outline_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 .on_press(Message::OutlineFold(path.clone()))
                 .into()
         } else {
-            Space::with_width(Length::Fixed(24.0)).into()
+            Space::new().width(Length::Fixed(24.0)).into()
         };
         let label = format!("{} · {}", outline_title(title), page.index() + 1);
         let body = kiri::text_style(kiri::TextKind::Body, false);
@@ -5587,7 +5618,7 @@ fn outline_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         .on_press(Message::OutlineJump(page));
         col = col.push(
             row![
-                Space::with_width(Length::Fixed(depth as f32 * 12.0)),
+                Space::new().width(Length::Fixed(depth as f32 * 12.0)),
                 fold,
                 entry,
             ]
@@ -5789,7 +5820,7 @@ fn rail_fade(t: Tokens) -> Element<'static, Message> {
     let mut col = column![].spacing(0);
     for (h, a) in STEPS {
         col = col.push(
-            container(Space::new(Length::Fill, Length::Fixed(h)))
+            container(Space::new().width(Length::Fill).height(Length::Fixed(h)))
                 .width(Length::Fill)
                 .height(Length::Fixed(h))
                 .style(move |_| container::Style {
@@ -5808,7 +5839,7 @@ fn thumbs_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let end = window.last().map(|page| page.index() + 1).unwrap_or(0);
     let mut col = column![].spacing(8);
     if start > 0 {
-        col = col.push(Space::with_height(Length::Fixed(start as f32 * THUMB_ROW)));
+        col = col.push(Space::new().height(Length::Fixed(start as f32 * THUMB_ROW)));
     }
     for i in start..end {
         let page = PageNo::from_index(i);
@@ -5820,10 +5851,11 @@ fn thumbs_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 .height(Length::Fixed(RAIL_THUMB_H))
                 .content_fit(iced::ContentFit::Contain)
                 .into(),
-            None => container(Space::new(
-                Length::Fixed(RAIL_THUMB_W),
-                Length::Fixed(RAIL_THUMB_H),
-            ))
+            None => container(
+                Space::new()
+                    .width(Length::Fixed(RAIL_THUMB_W))
+                    .height(Length::Fixed(RAIL_THUMB_H)),
+            )
             .style(kiri::panel_thumb_frame_style(t))
             .into(),
         };
@@ -5854,9 +5886,7 @@ fn thumbs_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     }
     let remaining = ready.page_count().saturating_sub(end);
     if remaining > 0 {
-        col = col.push(Space::with_height(Length::Fixed(
-            remaining as f32 * THUMB_ROW,
-        )));
+        col = col.push(Space::new().height(Length::Fixed(remaining as f32 * THUMB_ROW)));
     }
     scrollable(col)
         .id(pages_scroll_id())
@@ -5955,14 +5985,14 @@ fn continuous_pane(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     if start > 0 {
         // O offset já é o topo da célula: o respiro dela não é spacing.
         let h = ready.page_offset(PageNo::from_index(start)).max(0.0);
-        col = col.push(Space::with_height(Length::Fixed(h)));
+        col = col.push(Space::new().height(Length::Fixed(h)));
     }
     for i in start..end {
         col = col.push(doc_cell(ready, PageNo::from_index(i), t));
     }
     if end < total {
         let h = (ready.doc_total_height() - ready.page_offset(PageNo::from_index(end))).max(0.0);
-        col = col.push(Space::with_height(Length::Fixed(h)));
+        col = col.push(Space::new().height(Length::Fixed(h)));
     }
     scrollable(col)
         .id(doc_scroll_id())
@@ -6069,10 +6099,10 @@ impl Program<Message> for MarkLayer {
     fn update(
         &self,
         state: &mut Self::State,
-        event: CanvasEvent,
+        event: &CanvasEvent,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> (CanvasStatus, Option<Message>) {
+    ) -> Option<CanvasAction<Message>> {
         let page_pt = |p: Point| {
             page_pt_at(
                 [p.x, p.y],
@@ -6087,23 +6117,24 @@ impl Program<Message> for MarkLayer {
                 match cursor.position_in(bounds) {
                     Some(at) => {
                         state.pressing = true;
-                        (
-                            CanvasStatus::Captured,
-                            Some(Message::PointerDown {
+                        // Captura para o arrasto não borbulhar.
+                        Some(
+                            CanvasAction::publish(Message::PointerDown {
                                 page: self.page,
                                 page_pt: page_pt(at),
                                 // Canto da folha na janela: a sessão não vê o
                                 // layout, e o post-it nasce ancorado nele.
                                 sheet: [bounds.x, bounds.y],
-                            }),
+                            })
+                            .and_capture(),
                         )
                     }
-                    None => (CanvasStatus::Ignored, None),
+                    None => None,
                 }
             }
             CanvasEvent::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if !state.pressing {
-                    return (CanvasStatus::Ignored, None);
+                    return None;
                 }
                 // Fora da folha, fixa na borda (o arrasto continua valendo).
                 let at = cursor.position_in(bounds).unwrap_or_else(|| {
@@ -6113,33 +6144,27 @@ impl Program<Message> for MarkLayer {
                         (p.y - bounds.y).clamp(0.0, bounds.height),
                     )
                 });
-                (
-                    CanvasStatus::Ignored,
-                    Some(Message::PointerMove {
-                        page: self.page,
-                        page_pt: page_pt(at),
-                    }),
-                )
+                Some(CanvasAction::publish(Message::PointerMove {
+                    page: self.page,
+                    page_pt: page_pt(at),
+                }))
             }
             CanvasEvent::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if !state.pressing {
-                    return (CanvasStatus::Ignored, None);
+                    return None;
                 }
                 state.pressing = false;
                 match cursor.position_in(bounds) {
-                    Some(at) => (
-                        CanvasStatus::Ignored,
-                        Some(Message::PointerUp {
-                            page: self.page,
-                            page_pt: page_pt(at),
-                        }),
-                    ),
+                    Some(at) => Some(CanvasAction::publish(Message::PointerUp {
+                        page: self.page,
+                        page_pt: page_pt(at),
+                    })),
                     // Solta fora da folha: cancela (sem Up, a âncora do press
                     // e o arrasto de nota ficariam presos).
-                    None => (CanvasStatus::Ignored, Some(Message::DragCancelled)),
+                    None => Some(CanvasAction::publish(Message::DragCancelled)),
                 }
             }
-            _ => (CanvasStatus::Ignored, None),
+            _ => None,
         }
     }
 
@@ -6281,21 +6306,21 @@ pub fn focus_postit() -> Task<Message> {
     struct FocusEditor;
 
     impl Operation<Message> for FocusEditor {
-        fn focusable(&mut self, state: &mut dyn Focusable, id: Option<&WidgetId>) {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
+        }
+
+        fn focusable(
+            &mut self,
+            id: Option<&WidgetId>,
+            _bounds: Rectangle,
+            state: &mut dyn Focusable,
+        ) {
             if id.is_none() {
                 state.focus();
             } else {
                 state.unfocus();
             }
-        }
-
-        fn container(
-            &mut self,
-            _id: Option<&WidgetId>,
-            _bounds: Rectangle,
-            operate_on_children: &mut dyn FnMut(&mut dyn Operation<Message>),
-        ) {
-            operate_on_children(self);
         }
     }
 
@@ -6310,17 +6335,17 @@ pub fn clear_focus() -> Task<Message> {
     struct ClearFocus;
 
     impl Operation<Message> for ClearFocus {
-        fn focusable(&mut self, state: &mut dyn Focusable, _id: Option<&WidgetId>) {
-            state.unfocus();
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
         }
 
-        fn container(
+        fn focusable(
             &mut self,
             _id: Option<&WidgetId>,
             _bounds: Rectangle,
-            operate_on_children: &mut dyn FnMut(&mut dyn Operation<Message>),
+            state: &mut dyn Focusable,
         ) {
-            operate_on_children(self);
+            state.unfocus();
         }
     }
 
@@ -6581,7 +6606,7 @@ fn section_title(label: &'static str, t: Tokens) -> Element<'static, Message> {
 
 /// Dot 8px de status (cartões de assinatura).
 fn status_dot(color: Color) -> Element<'static, Message> {
-    container(Space::with_width(Length::Fixed(8.0)))
+    container(Space::new().width(Length::Fixed(8.0)))
         .width(Length::Fixed(8.0))
         .height(Length::Fixed(8.0))
         .style(move |_| container::Style {
@@ -6951,14 +6976,14 @@ fn loading_bar(phase: u16, track: f32, t: Tokens) -> Element<'static, Message> {
 /// A mesma barra com o segmento já posicionado — o rodapé de impressão passa
 /// o X do passo com `ease-in-out` (`sweep_x_eased`), a abertura usa o linear.
 fn loading_bar_x(x: f32, track: f32, t: Tokens) -> Element<'static, Message> {
-    let segment = container(Space::with_width(Length::Fill))
+    let segment = container(Space::new().width(Length::Fill))
         .width(Length::Fixed(LOADING_SEG_W))
         .height(Length::Fixed(2.0))
         .style(move |_| container::Style {
             background: Some(Background::Color(t.accent)),
             ..container::Style::default()
         });
-    container(row![Space::with_width(Length::Fixed(x)), segment])
+    container(row![Space::new().width(Length::Fixed(x)), segment])
         .width(Length::Fixed(track))
         .height(Length::Fixed(2.0))
         .style(move |_| container::Style {
@@ -7068,18 +7093,22 @@ fn opening(source: &OpenSource, phase: u16, t: Tokens) -> Element<'_, Message> {
 
 /// Barra do esqueleto: bloco arredondado onde o texto da página vai entrar.
 fn skeleton_line(width: f32, color: Color) -> Element<'static, Message> {
-    container(Space::new(Length::Fixed(width), Length::Fixed(9.0)))
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(9.0))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color)),
-            border: Border {
-                radius: 4.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        Space::new()
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(9.0)),
+    )
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(9.0))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// Falha ao abrir (issue #41): o erro toma o lugar da barra — nunca spinner
