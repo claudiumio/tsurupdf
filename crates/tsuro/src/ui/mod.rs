@@ -27,6 +27,7 @@ pub mod button;
 pub mod card;
 pub mod field;
 pub mod menu;
+pub mod pager;
 pub mod segmented;
 pub mod tab;
 pub mod tooltip;

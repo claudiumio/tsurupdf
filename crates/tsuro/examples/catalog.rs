@@ -80,6 +80,7 @@ fn page<'a>(
         card_section(t),
         segmented_section(t),
         fields_section(t, query, on_input),
+        pager_section(t, "3", on_input),
         menu_section(t),
         badge_section(t),
         tab_section(t),
@@ -460,6 +461,53 @@ fn fields_section<'a>(t: Tokens, query: &'a str, on_input: fn(String) -> Msg) ->
             row![
                 fit_cell(t, "foco", focus),
                 fit_cell(t, "desabilitado", disabled)
+            ]
+            .spacing(12),
+        ]
+        .spacing(10)
+        .into(),
+    )
+}
+
+fn pager_section<'a>(t: Tokens, value: &'a str, on_input: fn(String) -> Msg) -> Element<'a, Msg> {
+    let pager = |value: &'a str, total: u32, label: Option<&'a str>, chars: usize| {
+        tsuro::ui::pager::pager(t, value, "Página", total)
+            .on_input(on_input)
+            .on_submit(Msg::Nope)
+            .label(label)
+            .label_chars(chars)
+            .field_tip("Ir para a página")
+            .prev(Some(Msg::Nope), "Página anterior")
+            .next(Some(Msg::Nope), "Próxima página")
+            .view()
+    };
+    let plain = pager(value, 8, None, 0);
+    let labeled = pager("xii", 16, Some("xii"), 3);
+    // Nas bordas do documento a seta correspondente nasce desabilitada: é o
+    // único estado do pager que não se lê com o ponteiro.
+    let first = tsuro::ui::pager::pager(t, "1", "Página", 16)
+        .on_input(on_input)
+        .label(Some("capa"))
+        .label_chars(4)
+        .prev(None, "Página anterior")
+        .next(Some(Msg::Nope), "Próxima página")
+        .view();
+    let last = tsuro::ui::pager::pager(t, "16", "Página", 16)
+        .on_input(on_input)
+        .label(Some("xii"))
+        .label_chars(4)
+        .prev(Some(Msg::Nope), "Página anterior")
+        .next(None, "Próxima página")
+        .view();
+    section(
+        t,
+        "Pager · trilho do segmento, campo por dígito",
+        column![
+            fit_cell(t, "sem rótulo · 1 dígito", plain),
+            fit_cell(t, "com rótulo · `/PageLabels`", labeled),
+            row![
+                fit_cell(t, "primeira página · seta esquerda off", first),
+                fit_cell(t, "última página · seta direita off", last)
             ]
             .spacing(12),
         ]
