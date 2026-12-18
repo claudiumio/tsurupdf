@@ -21,9 +21,35 @@ updpkgsums          # so isto: reescreve so o array sha256sums
 makepkg -si
 ```
 
-Depois que a release estável publicar o tarball Linux, o bump é:
-`pkgver` novo, `updpkgsums` contra a release publicada,
-`makepkg --printsrcinfo > .SRCINFO`. Feito por quem publica a tag.
+## Corte da 1.0 (o que quem publica faz)
+
+A primeira release Linux é a 1.0 e é ela que dá ao `source` do
+`PKGBUILD` um alvo real. Na ordem, depois do tag `v1.0.0`:
+
+```sh
+pkgver=1.0.0                                    # 1. PKGBUILD, versão sem o 'v'
+updpkgsums                                      # 2. sha256 real do tarball da release
+makepkg --printsrcinfo > .SRCINFO               # 3. o mesmo .SRCINFO que vai ao AUR
+makepkg -si                                     # 4. prova numa Arch limpa
+git add PKGBUILD .SRCINFO                       # 5. commit neste repo
+```
+
+O push no AUR (`tsurupdf-bin`) é da conta/SSH do Claudio: o `.SRCINFO`
+gerado aqui é o arquivo que sobe, e o `pkgver` dele tem de casar com o
+`PKGBUILD`. Antes do publish, `omarchy pkg aur add tsurupdf-bin` não
+existe — a RPC do AUR devolve `resultcount: 0`.
+
+O `.SRCINFO` **não** é commitado antes do corte porque o sha do
+tarball ainda não existe; um `.SRCINFO` com sha marcador seria pior
+que a ausência dele.
+
+## arm64 (aarch64): não publicado
+
+`arch=('x86_64')` é intencional. O bundle só monta x86_64, o
+instalador recusa `linux/arm64` dizendo isso, e o `.deb`/`.rpm` também
+saem só x86_64. Publicar arm64 pede triple parametrizado nos três
+bundles e hardware (ou runner `ubuntu-24.04-arm`) para provar que
+abre — nada disso entra antes da 1.0.
 
 ## Omarchy (depois do publish no AUR)
 
