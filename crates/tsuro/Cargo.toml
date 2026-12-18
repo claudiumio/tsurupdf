@@ -21,6 +21,10 @@ pdf-writer = "0.15"
 miniz_oxide = "0.8"
 printers = "2"
 
+[build-dependencies]
+# Decodifica o PNG do ícone da janela no build; já entra na árvore via iced.
+png = "0.18"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSEvent", "NSView", "NSWindow"] }
