@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  checkReport,
   checksumMatches,
   compareSemver,
   glibcAtLeast,
@@ -290,5 +291,61 @@ describe("runtime Linux e artefato sem digest", () => {
     const message = hostError(arm).message;
     expect(message).toContain("aarch64");
     expect(message).not.toContain("Use o clone");
+  });
+});
+
+describe("--check: instalação local primeiro", () => {
+  const plan = (tag = "v1.0.0"): InstallPlan => ({
+    tag,
+    triple: TRIPLE_LINUX,
+    os: "linux",
+    assetName: "TsuruPDF-1.0.0-x86_64-unknown-linux-gnu.tar.xz",
+    url: "https://example.invalid/t",
+    digest: "a".repeat(64),
+    steps: [],
+  });
+  const noArtifact = {
+    error: {
+      code: "missing-asset" as const,
+      message: "A release v0.9.1 não tem artefato para x86_64-unknown-linux-gnu.\nainda não há",
+    },
+  };
+
+  test("instalado + release sem artefato: mostra a versão e sai 0", () => {
+    const report = checkReport({ state: "installed", version: "0.9.2-nightly.1" }, noArtifact, TRIPLE_LINUX);
+    expect(report.lines[0]).toBe("Instalado: 0.9.2-nightly.1");
+    expect(report.lines[1]).toContain("não se aplica");
+    expect(report.exitCode).toBe(0);
+  });
+
+  test("sem instalação e sem artefato: sai 1", () => {
+    const report = checkReport({ state: "absent" }, noArtifact, TRIPLE_LINUX);
+    expect(report.lines[0]).toBe("Instalado: nenhum");
+    expect(report.exitCode).toBe(1);
+  });
+
+  test("com artefato: release e comparação de versão, sai 0", () => {
+    const installed = checkReport({ state: "installed", version: "0.9.0" }, { plan: plan() }, TRIPLE_LINUX);
+    expect(installed.lines).toEqual(["Instalado: 0.9.0", "Release: v1.0.0", "Há versão nova: sim"]);
+    expect(installed.exitCode).toBe(0);
+    const upToDate = checkReport({ state: "installed", version: "1.0.0" }, { plan: plan() }, TRIPLE_LINUX);
+    expect(upToDate.lines.at(-1)).toBe("Há versão nova: não");
+  });
+
+  test("pacote do sistema: manda atualizar pelo gerenciador e sai 0", () => {
+    const report = checkReport(
+      { state: "package", path: "/usr/share/applications/tsurupdf.desktop" },
+      noArtifact,
+      TRIPLE_LINUX,
+    );
+    expect(report.lines[0]).toContain("/usr/share/applications/tsurupdf.desktop");
+    expect(report.lines.join("\n")).toContain("gerenciador de pacotes");
+    expect(report.exitCode).toBe(0);
+  });
+
+  test("entrada ilegível sai 1 sem inventar versão", () => {
+    const report = checkReport({ state: "unknown", reason: "sem X-TsuruPDF-Version" }, null, TRIPLE_LINUX);
+    expect(report.lines[0]).toContain("sem X-TsuruPDF-Version");
+    expect(report.exitCode).toBe(1);
   });
 });
