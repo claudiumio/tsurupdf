@@ -12,8 +12,8 @@
 //! pílula, em `ui::tab`; quem guarda a rolagem é o app.
 
 use iced::widget::scrollable::{Direction, Scrollbar, Viewport};
-use iced::widget::{container, row, scrollable, Id, Row, Space};
-use iced::{Alignment, Background, Element, Length, Padding, Theme};
+use iced::widget::{container, row, scrollable, stack, Id, Row, Space};
+use iced::{Alignment, Background, Color, Element, Length, Padding, Theme};
 
 use crate::ui::tab::{self, Placement};
 
@@ -50,6 +50,17 @@ pub fn content_width(widths: &[f32]) -> f32 {
     };
     let gap = spec(Metrics::current()).gap;
     widths.iter().sum::<f32>() + gap * rest.len() as f32
+}
+
+/// Pontas com aba fora da vista: a esquerda quando já se rolou para dentro, a
+/// direita enquanto o fim do conteúdo não chegou. É o que o véu das pontas usa —
+/// sem ele a faixa cortada fica idêntica a uma que cabe.
+pub fn edges(offset: f32, lead: f32, total: f32, view: f32) -> (bool, bool) {
+    if total <= view {
+        return (false, false);
+    }
+    let max = (lead + total - view).max(0.0);
+    (offset > 0.5, offset < max - 0.5)
 }
 
 /// Deslocamento que deixa a pílula `active` inteira numa vista de `view` px,
@@ -121,11 +132,13 @@ impl<'a, M: 'a> Strip<'a, M> {
     }
 
     /// Faixa para `available` px de largura interna (a janela já sem as margens
-    /// da raiz e o respiro das pontas). Cabendo tudo, centra como sempre; não
-    /// cabendo, rola — roda do mouse com Shift e gesto de duas dedos andam.
-    pub fn view(self, available: f32) -> Element<'a, M> {
+    /// da raiz e o respiro das pontas), na rolagem `offset`. Cabendo tudo, centra
+    /// como sempre; não cabendo, rola — roda do mouse com Shift e gesto de duas
+    /// dedos andam, e o véu das pontas diz que há aba fora.
+    pub fn view(self, available: f32, offset: f32) -> Element<'a, M> {
         let spec = spec(Metrics::current());
-        let lead = ((available - content_width(&self.widths)) / 2.0).max(0.0);
+        let total = content_width(&self.widths);
+        let lead = ((available - total) / 2.0).max(0.0);
         let mut line: Row<'a, M> = Row::new().spacing(spec.gap).align_y(Alignment::Center);
         for pill in self.pills {
             line = line.push(pill);
@@ -143,7 +156,14 @@ impl<'a, M: 'a> Strip<'a, M> {
             scroller = scroller
                 .on_scroll(move |viewport: Viewport| on_scroll(viewport.absolute_offset().x));
         }
-        container(scroller)
+        let (left, right) = edges(offset, lead, total, available);
+        let band: Element<'a, M> = if left || right {
+            let scroller: Element<'a, M> = scroller.into();
+            stack![scroller, veil(self.tokens, left, right)].into()
+        } else {
+            scroller.into()
+        };
+        container(band)
             .width(Length::Fill)
             .height(Length::Fixed(spec.height))
             .padding(Padding::from([spec.air, spec.side_pad]))
@@ -151,6 +171,35 @@ impl<'a, M: 'a> Strip<'a, M> {
             .style(style(self.tokens))
             .into()
     }
+}
+
+/// Véu das pontas: degraus de `chrome` que apagam a pílula cortada, no mesmo
+/// idioma do `rail_fade` das miniaturas. Não ocupa layout — cobre o `scrollable`.
+fn veil<'a, M: 'a>(tokens: Tokens, left: bool, right: bool) -> Element<'a, M> {
+    const STEPS: [(f32, f32); 4] = [(4.0, 0.95), (4.0, 0.72), (4.0, 0.42), (4.0, 0.16)];
+    let step = move |(w, a): (f32, f32)| -> Element<'a, M> {
+        container(Space::new().width(Length::Fixed(w)).height(Length::Fill))
+            .width(Length::Fixed(w))
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color { a, ..tokens.chrome })),
+                ..container::Style::default()
+            })
+            .into()
+    };
+    let mut row: Row<'a, M> = Row::new().spacing(0).height(Length::Fill);
+    if left {
+        for st in STEPS {
+            row = row.push(step(st));
+        }
+    }
+    row = row.push(Space::new().width(Length::Fill).height(Length::Fill));
+    if right {
+        for st in STEPS.into_iter().rev() {
+            row = row.push(step(st));
+        }
+    }
+    row.into()
 }
 
 #[cfg(test)]
@@ -248,6 +297,22 @@ mod tests {
         assert!((offset - (total - VIEW)).abs() < 0.01, "{offset}");
         let (_, right) = span(&widths, offset, 79);
         assert!((right - VIEW).abs() < 0.01, "{right}");
+    }
+
+    /// O véu marca só a ponta que esconde pílula: nenhuma com tudo à vista,
+    /// a direita no começo do conteúdo, a esquerda no fim, as duas no meio.
+    #[test]
+    fn the_veil_marks_only_the_ends_that_hide_a_pill() {
+        let widths = vec![PILL; 40];
+        let total = content_width(&widths);
+        assert_eq!(edges(0.0, 0.0, total, VIEW), (false, true));
+        assert_eq!(edges(total - VIEW, 0.0, total, VIEW), (true, false));
+        assert_eq!(edges(500.0, 0.0, total, VIEW), (true, true));
+        let fitting = content_width(&[PILL; 10]);
+        assert_eq!(
+            edges(0.0, (VIEW - fitting) / 2.0, fitting, VIEW),
+            (false, false)
+        );
     }
 
     /// Cabendo tudo a faixa não rola: o offset volta a zero mesmo pedindo a

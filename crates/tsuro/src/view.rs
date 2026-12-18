@@ -5345,7 +5345,10 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
             tab_width(&label, surface),
         );
     }
-    line.view(strip_available(tabs.active().viewport().width))
+    line.view(
+        strip_available(tabs.active().viewport().width),
+        tabs.strip_offset(),
+    )
 }
 
 /// Papel da pílula: a aba ativa (e só ela) leva a superfície e o peso 600.
@@ -5366,20 +5369,22 @@ const CLOSE_PAD: Padding = Padding {
 };
 
 /// Largura em que a pílula da faixa é desenhada: rótulo cortado e medido no
-/// peso do papel, o × e o padding de 1 da pílula. É o número que a faixa soma
-/// para centrar e para saber onde cada aba começa — medir diferente do que se
-/// desenha desalinha clique e rolagem (TSUR-138/T1).
+/// peso do papel, o × e o inset da pílula, lido do mesmo `spec` que a desenha.
+/// É o número que a faixa soma para centrar e para saber onde cada aba começa —
+/// medir diferente do que se desenha desalinha clique e rolagem (TSUR-138/T1).
 fn tab_width(name: &str, surface: crate::ui::tab::Surface) -> f32 {
     let glyph = kiri::text_style(kiri::TextKind::Body, false).size;
     let label = crate::ui::tab::label_width(&crate::ui::tab::fit_label(name, surface), surface);
     let close = crate::fit::width_px_at("×", glyph, crate::fit::Weight::Regular);
+    let inset = crate::ui::tab::spec(crate::ui::tab::Placement::Strip).pad;
     label
         + crate::ui::tab::LABEL_PAD.left
         + crate::ui::tab::LABEL_PAD.right
         + close
         + CLOSE_PAD.left
         + CLOSE_PAD.right
-        + 2.0
+        + inset.left
+        + inset.right
 }
 
 /// Larguras das pílulas da faixa na ordem das abas: a mesma conta do desenho,

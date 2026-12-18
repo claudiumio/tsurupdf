@@ -2144,6 +2144,12 @@ impl Tabs {
         self.active
     }
 
+    /// Rolagem horizontal da faixa em px: a vista desenha o véu das pontas por
+    /// ela, e `strip_follow` parte dela para andar o mínimo.
+    pub(crate) fn strip_offset(&self) -> f32 {
+        self.strip_offset
+    }
+
     /// Abas na ordem da faixa (a ativa inclusa).
     pub fn docs(&self) -> &[Ready] {
         &self.docs
@@ -11247,6 +11253,14 @@ mod tests {
     fn active_ready(session: &Session) -> &Ready {
         match session {
             Session::Ready(tabs) => tabs.active(),
+            other => panic!("esperava Ready, veio {other:?}"),
+        }
+    }
+
+    /// As abas abertas (a faixa e a rolagem dela).
+    fn tabs_ref(session: &Session) -> &Tabs {
+        match session {
+            Session::Ready(tabs) => tabs,
             other => panic!("esperava Ready, veio {other:?}"),
         }
     }
@@ -23680,6 +23694,90 @@ mod tests {
             },
         );
         gen
+    }
+
+    /// T1 (#319): a faixa de abas tem de seguir a aba ativa ao trocar, fechar e
+    /// redimensionar. Se `strip_follow` sair de um dos `Task::batch` que
+    /// atendem esses gestos, o offset fica onde estava e este teste cai — o
+    /// caminho de clique/fechar é justamente o que o defeito descrevia.
+    #[test]
+    fn the_strip_follows_the_active_tab_on_switch_close_and_resize() {
+        let Some(base) = sample_ready() else {
+            return;
+        };
+        // Nomes distintos dão larguras distintas: a faixa é medida pílula a
+        // pílula, não por um número único.
+        let named = |n: usize| {
+            let mut ready = base.clone();
+            ready.source = OpenSource::Path(std::path::PathBuf::from(format!("doc-{n:02}.pdf")));
+            ready
+        };
+        let mut tabs = Tabs::single(named(1));
+        for n in 2..=20 {
+            tabs.push(named(n));
+        }
+        let mut session = Session::Ready(tabs);
+        apply(
+            &mut session,
+            Message::WindowMetrics {
+                width: 1440.0,
+                height: 900.0,
+                id: window::Id::unique(),
+            },
+        );
+
+        // Onde a pílula `active` começa e acaba, na vista de `view` px.
+        let span = |session: &Session, view: f32, offset: f32| {
+            let tabs = tabs_ref(session);
+            let widths = crate::view::tab_widths(tabs);
+            let total = crate::ui::tab_strip::content_width(&widths);
+            let lead = ((view - total) / 2.0).max(0.0);
+            let gap = crate::ui::tab_strip::spec(crate::kiri::Metrics::current()).gap;
+            let index = tabs.active_index();
+            let left = lead + widths[..index].iter().sum::<f32>() + gap * index as f32 - offset;
+            (left, left + widths[index])
+        };
+        let view = crate::view::strip_available(1440.0);
+        let inside = |session: &Session, view: f32| {
+            let offset = tabs_ref(session).strip_offset();
+            let (left, right) = span(session, view, offset);
+            assert!(
+                left >= -0.01 && right <= view + 0.01,
+                "aba ativa em {left}..{right} fora da vista {view} (offset {offset})"
+            );
+        };
+
+        // Trocar para a última aba de 20: a faixa anda e a ativa fica inteira.
+        apply(&mut session, Message::SelectTab(19));
+        let offset = tabs_ref(&session).strip_offset();
+        let expected = {
+            let widths = crate::view::tab_widths(tabs_ref(&session));
+            crate::ui::tab_strip::reveal(0.0, &widths, view, 19)
+        };
+        assert!(expected > 0.0, "20 abas teriam de passar da vista");
+        assert!(
+            (offset - expected).abs() < 0.01,
+            "offset {offset} != {expected}"
+        );
+        inside(&session, view);
+
+        // Fechar a aba anterior (a que estava à esquerda): a ativa é a mesma e
+        // continua inteira.
+        apply(&mut session, Message::CloseTab(18));
+        assert_eq!(tabs_ref(&session).len(), 19);
+        inside(&session, view);
+
+        // A janela encolhe: menos faixa cabe, e a ativa tem de voltar à vista.
+        apply(
+            &mut session,
+            Message::WindowMetrics {
+                width: 900.0,
+                height: 900.0,
+                id: window::Id::unique(),
+            },
+        );
+        let narrow = crate::view::strip_available(900.0);
+        inside(&session, narrow);
     }
 
     #[test]
