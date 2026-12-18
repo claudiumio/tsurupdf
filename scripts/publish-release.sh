@@ -91,6 +91,9 @@ Instalação:
 - Windows x64: \`TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe\` — instala em %LOCALAPPDATA%\\Programs\\TsuruPDF, sem admin.
   ${WIN_NOTE}
 - Linux x86_64: \`TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz\` — extraia e rode \`TsuruPDF\` da pasta (a libpdfium vai junto); sem sudo via \`bun run install:tsuro -- --install\`.
+  Precisa de glibc 2.35 ou mais novo (Debian 12, Ubuntu 22.04 em diante); musl e NixOS são recusados pelo instalador.
+  Pacotes \`.deb\`/\`.rpm\` (Debian/Ubuntu, Fedora/openSUSE, Arch/Omarchy) e o que foi verificado em contêiner: \`packaging/README.md\`.
+  SteamOS/Steam Deck e sistemas imutáveis: passo manual no README (extrair em \`~/.local/share\` e escrever o \`.desktop\`), sem Bun.
 
 SHA-256 em \`SHA256SUMS\`. Instalador terminal: \`bun run install:tsuro -- --install\`.
 Code signing policy: https://github.com/${GITHUB_REPOSITORY}/blob/$TAG/docs/code-signing.md
