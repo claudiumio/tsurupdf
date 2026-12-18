@@ -34,6 +34,7 @@ import {
   LINUX_GLIBC_LOADER,
   linuxRuntimeError,
   MAC_APP_DEST,
+  hostError,
   noNightlyError,
   parseSha256File,
   pickNightlyRelease,
@@ -565,6 +566,28 @@ async function main() {
     process.exit(parsed.error.startsWith("Uso:") ? 0 : 1);
   }
   const host = hostFrom(process.platform, process.arch);
+  // `--check` responde primeiro o que está instalado: uma release sem
+  // artefato para este sistema (caso do Linux antes da 1.0) não pode
+  // esconder a instalação que existe na máquina.
+  let installed: string | null = null;
+  if (parsed.check) {
+    if (!host.ok) {
+      console.error(hostError(host).message);
+      process.exit(1);
+    }
+    const local = await installedVersion(host.os);
+    if (local.state === "unknown") {
+      console.error(`Não foi possível ler a versão instalada: ${local.reason}`);
+      process.exit(1);
+    }
+    if (local.state === "package") {
+      console.log(`Instalado pelo pacote do sistema: ${local.path}`);
+      console.log("Atualize pelo gerenciador de pacotes (apt/dnf/pacman), não por este instalador.");
+      return;
+    }
+    installed = local.state === "installed" ? local.version : null;
+    console.log(`Instalado: ${installed ?? "nenhum"}`);
+  }
   let release: GhRelease | null;
   try {
     if (parsed.nightly) {
@@ -591,20 +614,6 @@ async function main() {
   const { plan } = planned;
 
   if (parsed.check) {
-    const local = await installedVersion(plan.os);
-    if (local.state === "unknown") {
-      console.error(`Não foi possível ler a versão instalada: ${local.reason}`);
-      console.error(`Release: ${plan.tag}`);
-      process.exit(1);
-    }
-    if (local.state === "package") {
-      console.log(`Instalado pelo pacote do sistema: ${local.path}`);
-      console.log(`Release: ${plan.tag}`);
-      console.log("Atualize pelo gerenciador de pacotes (apt/dnf/pacman), não por este instalador.");
-      return;
-    }
-    const installed = local.state === "installed" ? local.version : null;
-    console.log(`Instalado: ${installed ?? "nenhum"}`);
     console.log(`Release: ${plan.tag}`);
     console.log(`Há versão nova: ${isNewer(plan.tag, installed) ? "sim" : "não"}`);
     return;
