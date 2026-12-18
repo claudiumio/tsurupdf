@@ -297,6 +297,10 @@ mod tests {
             field_width(16, 16, &spec),
             field_width(16, LABEL_CHARS, &spec)
         );
+        assert!(
+            (field_width(16, 200, &spec) - field_width(16, LABEL_CHARS, &spec)).abs() < 0.01,
+            "um prefixo de 200 chars não muda a faixa"
+        );
         assert!((field_width(16, 3, &spec) - (plain + DIGIT_W)).abs() < 0.01);
         assert_eq!(
             field_width(900, 1, &spec),
@@ -305,7 +309,8 @@ mod tests {
     }
 
     /// O texto do `/N` e o do campo centralizam na mesma caixa: o respiro
-    /// vertical é o que sobra da entrelinha na altura da pílula.
+    /// vertical é o que sobra da entrelinha na altura da pílula, e uma caixa
+    /// de texto mais alta que a pílula não empurra o conteúdo para fora.
     #[test]
     fn the_pair_centers_in_the_same_box() {
         for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
@@ -317,6 +322,15 @@ mod tests {
                 "{platform:?}"
             );
         }
+        let tall = Spec {
+            height: 10.0,
+            ..spec(Metrics::for_platform(Platform::Linux))
+        };
+        assert_eq!(
+            v_pad(&tall),
+            0.0,
+            "caixa mais alta que a pílula não paddeia"
+        );
     }
 
     #[test]
