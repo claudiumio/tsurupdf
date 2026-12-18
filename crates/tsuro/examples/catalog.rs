@@ -573,13 +573,15 @@ fn tab_section(t: Tokens) -> Element<'static, Msg> {
             .spacing(6)
             .align_y(Alignment::Center),
     )
-    .active(true)
-    .inset_left(9.0)
+    .placement(tsuro::ui::tab::Placement::Bar)
+    .preview(tsuro::ui::tab::Surface::Active)
     .view();
     let active = tsuro::ui::tab::tab(t, row![name(t.ink), close(t.muted)].spacing(6))
-        .active(true)
+        .preview(tsuro::ui::tab::Surface::Active)
         .view();
-    let rest = tsuro::ui::tab::tab(t, row![name(t.muted), close(t.faint)].spacing(6)).view();
+    let rest = tsuro::ui::tab::tab(t, row![name(t.muted), close(t.faint)].spacing(6))
+        .preview(tsuro::ui::tab::Surface::Rest)
+        .view();
     section(
         t,
         "Aba · 26, raio 9",

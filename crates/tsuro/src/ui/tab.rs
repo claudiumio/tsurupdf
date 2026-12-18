@@ -4,10 +4,9 @@
 //!
 //! A mesma pílula aparece em dois lugares: sozinha na barra (a aba do
 //! documento aberto, com o nome e o ×, para o PDF se ler como aba antes de a
-//! faixa existir) e repetida na faixa de abas. O padding de 1 é o do kit — o
-//! hover do botão de fechar não encosta na borda; o inset da esquerda muda
-//! entre os dois (9 na barra, onde o nome nasce do canto arredondado, e 1 na
-//! faixa), então ele entra pelo chamador.
+//! faixa existir) e repetida na faixa de abas. O que muda é só o inset da
+//! esquerda — 9 na barra, onde o nome nasce do canto arredondado, e 1 na
+//! faixa —, então ele é papel ([`Placement`]) e não número do chamador.
 
 use iced::widget::container;
 use iced::{Background, Border, Color, Element, Length, Padding, Theme};
@@ -21,18 +20,35 @@ pub enum Surface {
     Rest,
 }
 
+/// Onde a pílula mora. O inset da barra é `1 + 8`: os 8 são o padding do
+/// botão do nome na faixa (`Padding::from([4, 8])` em `view.rs`), então os dois
+/// sítios alinham o nome pelo mesmo ponto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Bar,
+    Strip,
+}
+
 /// Medidas da pílula. A altura é a de `chrome_rows` — a faixa de abas e a
 /// pílula da barra medem a mesma coisa, senão o chrome dança entre os dois.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spec {
     pub height: f32,
-    pub pad: f32,
+    pub pad: Padding,
 }
 
-pub fn spec() -> Spec {
+pub fn spec(placement: Placement) -> Spec {
     Spec {
         height: kiri::TAB_PILL_HEIGHT,
-        pad: 1.0,
+        pad: Padding {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: match placement {
+                Placement::Bar => 9.0,
+                Placement::Strip => 1.0,
+            },
+        },
     }
 }
 
@@ -57,13 +73,13 @@ pub fn style(tokens: Tokens, surface: Surface) -> impl Fn(&Theme) -> container::
     }
 }
 
-/// Pílula em construção. Sem `active` ela nasce inativa; sem `inset_left` o
-/// padding é o do kit (1 nos quatro lados).
+/// Pílula em construção. Sem `active` ela nasce inativa e, sem `placement`, é
+/// a da faixa.
 pub struct Tab<'a, M> {
     tokens: Tokens,
     content: Element<'a, M>,
     surface: Surface,
-    pad: Padding,
+    placement: Placement,
 }
 
 pub fn tab<'a, M>(tokens: Tokens, content: impl Into<Element<'a, M>>) -> Tab<'a, M> {
@@ -71,7 +87,7 @@ pub fn tab<'a, M>(tokens: Tokens, content: impl Into<Element<'a, M>>) -> Tab<'a,
         tokens,
         content: content.into(),
         surface: Surface::Rest,
-        pad: Padding::from(spec().pad),
+        placement: Placement::Strip,
     }
 }
 
@@ -85,17 +101,23 @@ impl<'a, M: 'a> Tab<'a, M> {
         self
     }
 
-    /// Inset da esquerda do conteúdo, com o resto do padding do kit. A barra
-    /// pede 9 (o nome nasce a 1 + 8 do canto, como na faixa); a faixa fica no 1.
-    pub fn inset_left(mut self, inset: f32) -> Self {
-        self.pad.left = inset;
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
         self
     }
 
+    /// Superfície forçada, para o catálogo e a regressão visual. A aba não tem
+    /// pintura de ponteiro: o estado dela é a superfície, não o `State` do
+    /// botão, então o preview recebe o mesmo tipo que o `style`.
+    pub fn preview(self, surface: Surface) -> Self {
+        self.active(surface == Surface::Active)
+    }
+
     pub fn view(self) -> Element<'a, M> {
+        let spec = spec(self.placement);
         container(self.content)
-            .padding(self.pad)
-            .height(Length::Fixed(spec().height))
+            .padding(spec.pad)
+            .height(Length::Fixed(spec.height))
             .style(style(self.tokens, self.surface))
             .into()
     }
@@ -109,10 +131,30 @@ mod tests {
 
     #[test]
     fn the_pill_is_the_tab_of_the_spec() {
-        let spec = spec();
-        assert_eq!(spec.height, 26.0, "spec §5: aba de 26 de altura");
-        assert_eq!(spec.pad, 1.0, "o hover do × não encosta na borda");
+        for placement in [Placement::Bar, Placement::Strip] {
+            assert_eq!(
+                spec(placement).height,
+                26.0,
+                "spec §5: aba de 26 de altura ({placement:?})"
+            );
+        }
         assert_eq!(radius(Radius::Tab), 9.0, "spec §5: raio da aba");
+    }
+
+    /// O inset é a única diferença entre os dois lugares: 1 nos quatro lados na
+    /// faixa, 9 à esquerda na barra (o 1 do kit mais os 8 do botão do nome).
+    #[test]
+    fn placement_sets_only_the_left_inset() {
+        assert_eq!(spec(Placement::Strip).pad, Padding::from(1.0));
+        assert_eq!(
+            spec(Placement::Bar).pad,
+            Padding {
+                top: 1.0,
+                right: 1.0,
+                bottom: 1.0,
+                left: 9.0
+            }
+        );
     }
 
     #[test]
@@ -139,19 +181,18 @@ mod tests {
         }
     }
 
+    /// `preview` é o caminho do catálogo: ele força a superfície e o papel sem
+    /// o chamador repetir literais de layout.
     #[test]
-    fn inset_left_moves_only_the_left_edge() {
+    fn preview_forces_the_surface_and_keeps_the_placement() {
         let t = Tokens::for_theme(KiriTheme::Light, Lang::Pt);
-        let pill = tab::<()>(t, iced::widget::Space::new()).inset_left(9.0);
+        let pill = || tab::<()>(t, iced::widget::Space::new()).placement(Placement::Bar);
+        assert_eq!(pill().preview(Surface::Active).surface, Surface::Active);
+        assert_eq!(pill().preview(Surface::Rest).surface, Surface::Rest);
+        assert_eq!(pill().preview(Surface::Active).placement, Placement::Bar);
         assert_eq!(
-            pill.pad,
-            Padding {
-                top: 1.0,
-                right: 1.0,
-                bottom: 1.0,
-                left: 9.0
-            }
+            tab::<()>(t, iced::widget::Space::new()).placement,
+            Placement::Strip
         );
-        assert_eq!(pill.active(true).surface, Surface::Active);
     }
 }

@@ -1947,8 +1947,8 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // [4, 6] para medir os 24 da caixa (26 − 2 de moldura): com [2, 5] o
         // conteúdo media 20 e a linha ficava 2 px acima do centro da pílula.
         let doc_pill = crate::ui::tab::tab(t, doc_row)
+            .placement(crate::ui::tab::Placement::Bar)
             .active(true)
-            .inset_left(9.0)
             .view();
         // Busca (zona final, spec §5): campo próprio, 24 de altura, raio
         // pílula. A navegação (contador + ‹ ›) fica dentro do campo.
