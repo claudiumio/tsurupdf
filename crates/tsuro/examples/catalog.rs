@@ -11,7 +11,7 @@ use tsuro::ui::tooltip::Position;
 use tsuro::i18n::Lang;
 use tsuro::kiri::{self, TextKind, Theme as KiriTheme, Tokens};
 use tsuro::ui::card::Surface;
-use tsuro::ui::{action, button, card, field, menu, segmented, tooltip, Role, Size, State};
+use tsuro::ui::{action, badge, button, card, field, menu, segmented, tooltip, Role, Size, State};
 
 #[derive(Debug, Clone)]
 enum Msg {
@@ -81,6 +81,7 @@ fn page<'a>(
         segmented_section(t),
         fields_section(t, query, on_input),
         menu_section(t),
+        badge_section(t),
         tooltip_section(t),
     ]
     .spacing(14)
@@ -484,6 +485,45 @@ fn menu_section(t: Tokens) -> Element<'static, Msg> {
         .spacing(6)
         .into(),
     )
+}
+
+fn badge_section(t: Tokens) -> Element<'static, Msg> {
+    let quiet = |state| {
+        badge::pill(t)
+            .icon("download")
+            .label("Nova versão")
+            .tag("v0.9.2-nightly.20261217.43")
+            .on_press(Msg::Nope)
+            .preview(state)
+    };
+    let filled = |state| {
+        badge::pill(t)
+            .role(Role::Primary)
+            .icon("refresh")
+            .label("Reiniciar para atualizar")
+            .on_press(Msg::Nope)
+            .preview(state)
+    };
+    let states = row![
+        column![
+            text("oferta").size(10).color(t.faint),
+            quiet(State::Rest),
+            quiet(State::Hover),
+            quiet(State::Pressed),
+            quiet(State::Focus),
+        ]
+        .spacing(6),
+        column![
+            text("reinício").size(10).color(t.faint),
+            filled(State::Rest),
+            filled(State::Hover),
+            filled(State::Pressed),
+            filled(State::Focus),
+        ]
+        .spacing(6),
+    ]
+    .spacing(10);
+    section(t, "Pílula de update · controle + 4, raio 99", states.into())
 }
 
 fn tooltip_section(t: Tokens) -> Element<'static, Msg> {

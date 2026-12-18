@@ -1318,24 +1318,6 @@ pub fn bar_dot_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Styl
     }
 }
 
-/// Barra de anotar (Destacar · Sublinhar · Riscar · Nota): fundo `elevated`,
-/// borda `accent` a 30%, raio 99.
-pub fn bar_mark_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(tokens.elevated)),
-        border: Border {
-            color: Color {
-                a: 0.3,
-                ..tokens.accent
-            },
-            width: 1.0,
-            radius: 99.0.into(),
-        },
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
-    }
-}
-
 /// Campo de busca/página dentro da pílula: transparente, sem borda própria
 /// (a moldura é do `pill_style`), placeholder `muted`. Focado, o campo ganha
 /// o anel de acento do kit (spec §5). A borda existe sempre com largura 1 e
