@@ -18,7 +18,7 @@ use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
 
 use crate::fit::{width_px_at, Weight};
 use crate::kiri::{self, Metrics, Radius, Tokens};
-use crate::ui::State;
+use crate::ui::{mix, State};
 
 /// Medidas da pílula. `height` já inclui o respiro de 2 do trilho, para a
 /// altura bater com a do segmentado (`Variant::Mark`) na mesma faixa.
@@ -182,16 +182,6 @@ impl<'a, M: Clone + 'static> Badge<'a, M> {
             .padding(Padding::from([0.0, spec.pad]))
             .style(style)
             .on_press_maybe(handler)
-    }
-}
-
-/// Mistura linear entre duas cores, `k` de 0 (a) a 1 (b).
-fn mix(a: Color, b: Color, k: f32) -> Color {
-    Color {
-        r: a.r + (b.r - a.r) * k,
-        g: a.g + (b.g - a.g) * k,
-        b: a.b + (b.b - a.b) * k,
-        a: a.a,
     }
 }
 

@@ -10,7 +10,7 @@ use tsuro::ui::tooltip::Position;
 
 use tsuro::i18n::Lang;
 use tsuro::kiri::{self, TextKind, Theme as KiriTheme, Tokens};
-use tsuro::ui::{badge, button, field, menu, segmented, tooltip, Role, Size, State};
+use tsuro::ui::{action, badge, button, field, menu, segmented, tooltip, Role, Size, State};
 
 #[derive(Debug, Clone)]
 enum Msg {
@@ -75,6 +75,7 @@ fn page<'a>(
     let body = column![
         header(t, name),
         buttons_section(t),
+        actions_section(t),
         segmented_section(t),
         fields_section(t, query, on_input),
         menu_section(t),
@@ -207,6 +208,68 @@ fn buttons_section(t: Tokens) -> Element<'static, Msg> {
         t,
         "Botões · barra 28, ícone 24, papéis",
         column![bar, icon, roles].spacing(10).into(),
+    )
+}
+
+fn actions_section(t: Tokens) -> Element<'static, Msg> {
+    let primary = |state| {
+        action::primary(t, text("Imprimir").size(13))
+            .on_press(Msg::Nope)
+            .preview(state)
+    };
+    let ghost = |state| {
+        action::ghost(t, text("Cancelar").size(13))
+            .on_press(Msg::Nope)
+            .preview(state)
+    };
+    let headline = |label| text(label).size(10).color(t.faint);
+    let busy = action::primary(t, text("Enviando").size(13))
+        .busy(true)
+        .preview(State::Disabled);
+    let regular = action::primary(t, text("Abrir PDF").size(13))
+        .size(Size::Regular)
+        .on_press(Msg::Nope)
+        .preview(State::Rest);
+    let mini = action::ghost(t, text("Recarregar").size(13))
+        .size(Size::Mini)
+        .on_press(Msg::Nope)
+        .preview(State::Rest);
+    section(
+        t,
+        "Ação com rótulo · 32/28/24, primário pílula",
+        row![
+            column![
+                headline("primário"),
+                primary(State::Rest),
+                primary(State::Hover),
+                primary(State::Focus),
+                primary(State::Disabled),
+            ]
+            .spacing(6),
+            column![
+                headline("fantasma"),
+                ghost(State::Rest),
+                ghost(State::Hover),
+                ghost(State::Focus),
+                ghost(State::Disabled),
+            ]
+            .spacing(6),
+            column![headline("em curso · 28 · 24"), busy, regular, mini,].spacing(6),
+            column![
+                headline("rótulo que quebra"),
+                action::ghost(
+                    t,
+                    text("/Users/ana/Documents/relatorio-anual-2026.pdf — página 12").size(12)
+                )
+                .width(Length::Fixed(240.0))
+                .wrap(true)
+                .on_press(Msg::Nope)
+                .preview(State::Rest),
+            ]
+            .spacing(6),
+        ]
+        .spacing(10)
+        .into(),
     )
 }
 
