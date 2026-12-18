@@ -944,44 +944,6 @@ fn opaque_rgb((r, g, b): (f32, f32, f32)) -> (u8, u8, u8) {
     (byte(r), byte(g), byte(b))
 }
 
-/// Superfície elevada (spec §4/§5): fundo `elevated`, hairline `line` e a
-/// sombra do preset. O raio é o que distingue menu, popover e folha.
-fn raised(
-    tokens: Tokens,
-    role: Radius,
-    preset: Elevation,
-) -> impl Fn(&iced::Theme) -> container::Style {
-    let spec = elevation(preset);
-    move |_| container::Style {
-        background: Some(Background::Color(tokens.elevated)),
-        border: Border {
-            color: tokens.line_elevated,
-            width: spec.ring.map_or(0.0, |(width, _)| width.max(1.0)),
-            radius: radius(role).into(),
-        },
-        shadow: spec.shadows[0].unwrap_or_default(),
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
-    }
-}
-
-/// Cartão do menu ⋯ (spec §5): raio 12, item de 24.
-pub fn menu_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    raised(tokens, Radius::Menu, Elevation::Menu)
-}
-
-/// Folha de diálogo (spec §5): raio 26. Configurações, impressão, avisos e
-/// recuperação falam nesta altura; só o menu usa o raio menor.
-pub fn sheet_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    raised(tokens, Radius::Sheet, Elevation::Popover)
-}
-
-/// Popover (spec §5): raio 20, um por vez. É o vocabulário da paleta, que
-/// flutua sobre o documento e fecha no clique fora.
-pub fn popover_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    raised(tokens, Radius::Popover, Elevation::Popover)
-}
-
 /// Véu dos modais (spec §4): preto 25%, o mesmo em todos os sete lugares.
 /// O render faz o blend em espaço linear, então 0.25 de alfa escurece só
 /// ~12%; 0.475 entrega os 25% que o spec mede na tela.
@@ -990,7 +952,7 @@ pub fn scrim() -> Color {
 }
 
 /// Dica (tooltip) de ícone/botão: fundo `elevated`, borda `line`, raio 6,
-/// sombra leve — mesmo vocabulário do `menu_style`, para o rótulo não boiar
+/// sombra leve — mesmo vocabulário do `ui::card::Surface::Menu`, para o rótulo não boiar
 /// solto sobre o conteúdo em nenhum tema. `text_color` sempre `ink` (não o
 /// padrão do iced), senão o contraste falha no tema claro.
 pub fn tooltip_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
@@ -1978,20 +1940,6 @@ mod tests {
             );
             assert_eq!(focus.border.color, t.accent);
             assert_eq!(focus.border.width, 2.0);
-        }
-    }
-
-    /// O cartão do ⋯ e o fio entre grupos saem do mesmo vocabulário do resto
-    /// do chrome: raio 12, superfície `elevated` e a borda composta sobre ela
-    /// (`line_elevated`), não sobre `window_bg`.
-    #[test]
-    fn menu_card_and_separator_read_the_tokens() {
-        for theme in [Theme::Light, Theme::Dark] {
-            let t = Tokens::for_theme(theme, Lang::Pt);
-            let card = menu_style(t)(&iced::Theme::Light);
-            assert_eq!(card.border.radius, radius(Radius::Menu).into());
-            assert_eq!(card.background, Some(Background::Color(t.elevated)));
-            assert_eq!(card.border.color, t.line_elevated);
         }
     }
 

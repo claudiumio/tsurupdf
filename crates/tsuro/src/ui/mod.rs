@@ -24,6 +24,7 @@
 pub mod action;
 pub mod badge;
 pub mod button;
+pub mod card;
 pub mod field;
 pub mod menu;
 pub mod segmented;
