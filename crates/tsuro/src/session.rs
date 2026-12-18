@@ -14258,7 +14258,7 @@ mod tests {
         let installed = root.join("com-entrada");
         std::fs::create_dir_all(&empty).unwrap();
         std::fs::create_dir_all(&installed).unwrap();
-        assert_eq!(find_desktop_entry(&[empty.clone()]), None);
+        assert_eq!(find_desktop_entry(std::slice::from_ref(&empty)), None);
         assert!(
             !with_reader_dirs(vec![empty.clone()], set_default_reader),
             "sem `.desktop` instalado nada é registrado"
