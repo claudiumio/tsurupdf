@@ -184,7 +184,7 @@ pub(crate) fn fit(name: &str, budget: f32, size: f32) -> String {
 mod tests {
     use unicode_normalization::UnicodeNormalization;
 
-    use crate::fit::{advance, fit, width_px};
+    use crate::fit::{advance, advance_at, fit, width_px, width_px_at, Weight};
     use crate::kiri::TAB_NAME_MAX;
 
     /// Nomes reais e os piores casos: acento longo, CJK e emoji.
@@ -203,6 +203,49 @@ mod tests {
         assert!((short - 83.3).abs() <= 0.5, "{short}");
         let long = width_px("Relatorio_de_Atividades_2024_final_v3.pdf", 13.0);
         assert!((long - 262.3).abs() <= 0.5, "{long}");
+    }
+
+    /// Nenhum glifo da tabela pode devolver zero fora o hífen invisível: um
+    /// avanço faltando encolhe a largura reservada sem erro nenhum. Roda nos
+    /// três pesos, porque o chrome já mede em 600 e 500.
+    #[test]
+    fn every_glyph_of_every_weight_has_an_advance() {
+        for weight in [Weight::Regular, Weight::Medium, Weight::SemiBold] {
+            for cp in (32..=126u32).chain(0xA0..=0xFF) {
+                let c = char::from_u32(cp).unwrap();
+                if cp == 0xAD {
+                    continue; // soft hyphen: sem glifa, invisível numa linha
+                }
+                assert!(
+                    advance_at(c, weight) > 0.0,
+                    "U+{cp:04X} ({c:?}) sem avanço em {weight:?}"
+                );
+            }
+            for c in ['–', '—', '…'] {
+                assert!(
+                    advance_at(c, weight) > 0.0,
+                    "{c:?} sem avanço em {weight:?}"
+                );
+            }
+        }
+    }
+
+    /// Os pesos do chrome são mais largos que a Regular: a reserva da barra não
+    /// pode usar a tabela de 400 e sair curta.
+    #[test]
+    fn heavier_weights_are_wider_than_the_regular() {
+        let regular = advance_at('N', Weight::Regular);
+        let medium = advance_at('N', Weight::Medium);
+        let semibold = advance_at('N', Weight::SemiBold);
+        assert!(
+            regular < medium && medium < semibold,
+            "{regular} {medium} {semibold}"
+        );
+        let label = "Nova versão";
+        assert!(
+            width_px_at(label, 12.0, Weight::SemiBold) > width_px_at(label, 12.0, Weight::Regular),
+            "o prefixo em 600 mede mais que em 400"
+        );
     }
 
     #[test]

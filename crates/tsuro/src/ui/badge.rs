@@ -365,12 +365,22 @@ mod tests {
 
     #[test]
     fn width_reserves_what_the_pill_draws() {
-        // Medido no render com Inter real: 272,2 px desenhados para este rótulo.
+        // Desenhado no render com Inter real (DOM do board): 272,2 px para este
+        // rótulo e 171,4 px para o do reinício. A reserva tem de cobrir o
+        // desenho — curta corta o texto, e é o orçamento da pílula do documento
+        // que paga a diferença.
+        let painted = 272.2;
         let w = width("Nova versão", Some("v0.9.2-nightly.20261217.43"));
-        assert!((272.2..=282.0).contains(&w), "{w}");
-        // Sem tag, o chip do reinício: 171,4 px desenhados.
+        assert!(
+            (painted..=painted + 10.0).contains(&w),
+            "{w} contra {painted} pintados"
+        );
+        let painted_restart = 171.4;
         let restart = width("Reiniciar para atualizar", None);
-        assert!((166.0..=178.0).contains(&restart), "{restart}");
+        assert!(
+            (painted_restart..=painted_restart + 8.0).contains(&restart),
+            "{restart} contra {painted_restart} pintados"
+        );
         assert!(
             width("Nova versão", Some("v1")) < width("Nova versão", Some("v1.0.0")),
             "a reserva cresce com a tag"
