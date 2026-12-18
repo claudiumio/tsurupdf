@@ -1776,21 +1776,40 @@ mod tests {
     /// reter um glifo por caractere de tudo (CLA-126).
     #[test]
     fn dense_page_text_stops_at_the_char_cap() {
-        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(400, 600)) else {
+        let chars = 240_000;
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(400, chars / 400)) else {
             return;
         };
         let (_, layer) = engine.page_data(PageNo::first()).expect("texto");
-        assert_eq!(layer.plain.chars().count(), MAX_PAGE_TEXT_CHARS);
-        assert_eq!(layer.glyphs.len(), MAX_PAGE_TEXT_CHARS);
+        let kept = layer.plain.chars().count();
+        assert_eq!(kept, MAX_PAGE_TEXT_CHARS);
+        assert!(
+            kept < chars,
+            "a página tinha {chars} caracteres e algo sobrou"
+        );
+        assert_eq!(layer.glyphs.len(), kept);
         let total: usize = layer.glyphs.iter().map(Glyph::byte_len).sum();
         assert_eq!(total, layer.plain.len(), "os glifos cobrem o plain cortado");
     }
 
-    /// Acima do teto de objetos a página fica sem texto: o `text page` do
-    /// Pdfium custaria gigabytes (CLA-126).
+    /// O guarda de objetos vale para os dois lados: abaixo dele a página
+    /// mantém o texto, acima fica sem texto nenhum — o `text page` do Pdfium
+    /// custaria gigabytes (CLA-126).
     #[test]
-    fn dense_page_above_the_object_cap_has_no_text() {
-        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(MAX_TEXT_OBJECTS + 100, 1)) else {
+    fn dense_page_text_follows_the_object_cap() {
+        let under = MAX_TEXT_OBJECTS - 100;
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(under, 1)) else {
+            return;
+        };
+        let (_, layer) = engine.page_data(PageNo::first()).expect("page data");
+        assert!(
+            !layer.plain.is_empty(),
+            "abaixo do teto o texto vem inteiro"
+        );
+        assert!(!layer.glyphs.is_empty());
+
+        let over = MAX_TEXT_OBJECTS + 100;
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(over, 1)) else {
             return;
         };
         let (media, layer) = engine.page_data(PageNo::first()).expect("page data");
