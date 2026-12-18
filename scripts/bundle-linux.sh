@@ -48,29 +48,36 @@ mkdir -p "$STAGE"
 cp "$TARGET_DIR/release/TsuruPDF" "$STAGE/TsuruPDF"
 cp "$ROOT/libpdfium.so" "$STAGE/libpdfium.so"
 cp "$ROOT/LICENSE" "$STAGE/LICENSE"
-# Ícone temático: o instalador copia para hicolor por usuário. Sem Pillow
-# no runner, copia o mestre 1024 — o instalador o instala como está.
-if python3 -c "import PIL.Image" 2>/dev/null; then
-  python3 - "$ROOT/public/tsuru-app-icon-1024.png" "$STAGE/tsurupdf.png" <<'PY_EOF'
+# Ícone temático: hicolor/512x512 é o caminho que o PKGBUILD, o .deb/.rpm e o
+# instalador usam, então o PNG do tarball TEM de sair 512x512. Sem Pillow o
+# bundle falha em vez de copiar o mestre 1024 para um diretório que declara
+# 512 (o diretório mentiria sobre o tamanho).
+python3 -c "import PIL.Image" 2>/dev/null \
+  || { echo "python3-pil ausente: sem ele o icone de 512 nao e gerado" >&2; exit 1; }
+python3 - "$ROOT/public/tsuru-app-icon-1024.png" "$STAGE/tsurupdf.png" <<'PY_EOF'
 import sys
 from PIL import Image
 Image.open(sys.argv[1]).resize((512, 512)).save(sys.argv[2])
 PY_EOF
-else
-  cp "$ROOT/public/tsuru-app-icon-1024.png" "$STAGE/tsurupdf.png"
-fi
+SIZE="$(python3 -c "from PIL import Image; print('%dx%d' % Image.open(sys.argv[1]).size)" "$STAGE/tsurupdf.png")"
+[ "$SIZE" = "512x512" ] || { echo "icone saiu $SIZE, esperado 512x512" >&2; exit 1; }
 cat >"$STAGE/tsurupdf.desktop" <<DESKTOP_EOF
 [Desktop Entry]
 Type=Application
 Version=1.0
 Name=TsuruPDF
 GenericName=PDF Viewer
-Comment=Leitor de PDF rápido (ler, anotar, marcar, imprimir)
+GenericName[pt_BR]=Leitor de PDF
+Comment=Fast PDF reader (read, annotate, mark, print)
+Comment[pt_BR]=Leitor de PDF rápido (ler, anotar, marcar, imprimir)
 Exec=TsuruPDF %F
 Icon=tsurupdf
 Terminal=false
-Categories=Office;Viewer;Graphics;
+Categories=Office;Graphics;
+Keywords=pdf;reader;viewer;document;leitor;documento;
+Keywords[pt_BR]=pdf;leitor;visualizador;documento;
 MimeType=application/pdf;
+StartupNotify=true
 StartupWMClass=tsurupdf
 DESKTOP_EOF
 

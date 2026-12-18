@@ -12,7 +12,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { installLinux, linuxVersionFromAsset } from "../install-tsuro.ts";
+import {
+  hostGlibcVersion,
+  installLinux,
+  installedOnLinux,
+  linuxVersionFromAsset,
+  packageManagedLinux,
+  tarFailureMessage,
+} from "../install-tsuro.ts";
 
 const hasTar = Bun.spawnSync(["tar", "--version"]).exitCode === 0;
 
@@ -469,5 +476,72 @@ describe("installLinux (upgrade)", () => {
       ),
     ).toBe("0.9.1-nightly.20261213.7");
     expect(linuxVersionFromAsset("TsuruPDF-0.9.0-aarch64-apple-darwin.dmg")).toBeNull();
+    // A versão vira pasta dentro do destino: nada de caminho no nome do asset.
+    expect(linuxVersionFromAsset("TsuruPDF-../../tmp-x86_64-unknown-linux-gnu.tar.xz")).toBeNull();
+    expect(linuxVersionFromAsset("TsuruPDF-/etc-x86_64-unknown-linux-gnu.tar.xz")).toBeNull();
+    expect(linuxVersionFromAsset("TsuruPDF-v0.9.1-x86_64-unknown-linux-gnu.tar.xz")).toBeNull();
+    expect(linuxVersionFromAsset("TsuruPDF-0.9-x86_64-unknown-linux-gnu.tar.xz")).toBeNull();
+  });
+});
+
+describe("pacote do sistema vs cópia por usuário", () => {
+  test("acha o .desktop do sistema e o binário no PATH", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-linux-pkg-"));
+    try {
+      const systemDesktop = join(root, "tsurupdf.desktop");
+      writeFileSync(systemDesktop, "[Desktop Entry]\nName=TsuruPDF\n");
+      expect(await packageManagedLinux(systemDesktop, [])).toBe(systemDesktop);
+
+      const binDir = join(root, "bin");
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, "tsurupdf"), "#!/bin/sh\n");
+      expect(await packageManagedLinux(join(root, "nada.desktop"), [join(root, "vazio"), binDir])).toBe(
+        join(binDir, "tsurupdf"),
+      );
+      expect(await packageManagedLinux(join(root, "nada.desktop"), [join(root, "vazio")])).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("--check sem .desktop do usuário reporta o pacote, não 'nenhum'", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-linux-check-"));
+    const prev = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = join(root, "data");
+    try {
+      const systemDesktop = join(root, "tsurupdf.desktop");
+      writeFileSync(systemDesktop, "[Desktop Entry]\nName=TsuruPDF\n");
+      expect(await installedOnLinux(systemDesktop, [])).toEqual({
+        state: "package",
+        path: systemDesktop,
+      });
+      expect(await installedOnLinux(join(root, "nada.desktop"), [])).toEqual({ state: "absent" });
+    } finally {
+      if (prev === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = prev;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sonda de glibc do host", () => {
+  test.skipIf(process.platform !== "linux")(
+    "lê um glibc de verdade desta máquina e o loader existe",
+    () => {
+      const glibc = hostGlibcVersion();
+      expect(glibc).toMatch(/^\d+\.\d+$/);
+      expect(existsSync("/lib64/ld-linux-x86-64.so.2")).toBe(true);
+    },
+  );
+});
+
+describe("tar sem xz-utils", () => {
+  test("a mensagem pede xz-utils em vez de só mostrar o código do tar", () => {
+    expect(
+      tarFailureMessage(2, "tar (child): xz: Cannot exec: No such file or directory\n"),
+    ).toContain("xz-utils");
+    expect(tarFailureMessage(2, "gzip: stdin: not in gzip format\n")).toBe(
+      "tar -xJf saiu com 2: gzip: stdin: not in gzip format",
+    );
   });
 });

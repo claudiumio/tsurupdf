@@ -5,19 +5,27 @@ import { fileURLToPath } from "node:url";
 import {
   checksumMatches,
   compareSemver,
+  glibcAtLeast,
+  hostError,
   hostFrom,
   isNewer,
   isTranslocated,
+  LINUX_GLIBC_FLOOR,
+  linuxRuntimeError,
   listsSubkey,
+  noReleaseError,
   parseDigest,
   parseSha256File,
   planFromRelease,
   selectAsset,
   sha256Hex,
+  unverifiedAssetError,
   versionFromInfoPlist,
   versionFromRegQuery,
+  TRIPLE_LINUX,
   WIN_UNINSTALL_KEY,
   type GhRelease,
+  type InstallPlan,
 } from "./plan.ts";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../fixtures/releases");
@@ -229,5 +237,58 @@ describe("Info.plist e translocação", () => {
   test("recusa caminho translocado", () => {
     expect(isTranslocated("/private/var/folders/xx/AppTranslocation/ABC/d/TsuruPDF.app")).toBe(true);
     expect(isTranslocated("/Volumes/TsuruPDF/TsuruPDF.app")).toBe(false);
+  });
+});
+
+describe("runtime Linux e artefato sem digest", () => {
+  const plan = (extra: Partial<InstallPlan> = {}): InstallPlan => ({
+    tag: "v1.0.0",
+    triple: TRIPLE_LINUX,
+    os: "linux",
+    assetName: "TsuruPDF-1.0.0-x86_64-unknown-linux-gnu.tar.xz",
+    url: "https://example.invalid/tarball",
+    steps: [],
+    ...extra,
+  });
+
+  test("compara glibc parte a parte", () => {
+    expect(LINUX_GLIBC_FLOOR).toBe("2.35");
+    expect(glibcAtLeast("2.39", "2.35")).toBe(true);
+    expect(glibcAtLeast("2.35", "2.35")).toBe(true);
+    expect(glibcAtLeast("2.4", "2.35")).toBe(false);
+    expect(glibcAtLeast("2.31", "2.35")).toBe(false);
+    expect(glibcAtLeast("nao-e-versao", "2.35")).toBe(false);
+  });
+
+  test("recusa musl, glibc antigo e host sem o loader", () => {
+    expect(linuxRuntimeError("2.39", true)).toBeNull();
+    expect(linuxRuntimeError(null, true)).toContain("glibc");
+    expect(linuxRuntimeError("2.31", true)).toContain("2.31");
+    expect(linuxRuntimeError("2.39", false)).toContain("ld-linux-x86-64.so.2");
+  });
+
+  test("sem digest só instala com --allow-unverified, e o Mac fica de fora", () => {
+    expect(unverifiedAssetError(plan(), false)).toContain("--allow-unverified");
+    expect(unverifiedAssetError(plan(), true)).toBeNull();
+    expect(unverifiedAssetError(plan({ digest: "a".repeat(64) }), false)).toBeNull();
+    expect(unverifiedAssetError(plan({ checksumUrl: "https://example.invalid/x.sha256" }), false)).toBeNull();
+    expect(
+      unverifiedAssetError(plan({ os: "macos", triple: "aarch64-apple-darwin" }), false),
+    ).toBeNull();
+  });
+
+  test("a receita de build no erro sem release depende do sistema", () => {
+    expect(noReleaseError("linux").message).toContain("bundle-linux.sh");
+    expect(noReleaseError("windows").message).toContain("bundle-windows.ps1");
+    expect(noReleaseError("macos").message).toContain("bundle-macos.sh");
+    expect(noReleaseError().message).toContain("bundle-macos.sh");
+  });
+
+  test("Linux arm não mande compilar local, que também é x86_64", () => {
+    const arm = hostFrom("linux", "arm64");
+    if (arm.ok) throw new Error("linux/arm64 deveria ser recusado");
+    const message = hostError(arm).message;
+    expect(message).toContain("aarch64");
+    expect(message).not.toContain("Use o clone");
   });
 });
