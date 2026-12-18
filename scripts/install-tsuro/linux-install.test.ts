@@ -11,7 +11,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   hostGlibcVersion,
   installLinux,
@@ -543,5 +544,102 @@ describe("tar sem xz-utils", () => {
     expect(tarFailureMessage(2, "gzip: stdin: not in gzip format\n")).toBe(
       "tar -xJf saiu com 2: gzip: stdin: not in gzip format",
     );
+  });
+});
+
+// Integração do CLI: prende a fiação do main(), não só a função pura. Um
+// servidor local faz o papel da API do GitHub (TSURU_API_BASE), então o
+// teste é hermético e roda offline como o resto da suíte.
+describe.skipIf(process.platform === "win32")("CLI --check (integração)", () => {
+  const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "install-tsuro.ts");
+  const asset = "TsuruPDF-1.0.0-x86_64-unknown-linux-gnu.tar.xz";
+  const release = {
+    tag_name: "v1.0.0",
+    assets: [
+      {
+        name: asset,
+        browser_download_url: "https://example.invalid/tarball",
+        digest: "sha256:" + "a".repeat(64),
+      },
+    ],
+  };
+
+  function startApi(body: unknown, status = 200) {
+    return Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json(body, { status }),
+    });
+  }
+
+  // Spawn assíncrono: o servidor da API vive neste processo, e um
+  // `Bun.spawnSync` bloquearia o event loop que precisa respondê-lo.
+  async function runCheck(dataHome: string, apiBase: string) {
+    const home = join(dataHome, "home");
+    mkdirSync(home, { recursive: true });
+    const proc = Bun.spawn([process.execPath, cli, "--check"], {
+      env: { ...process.env, HOME: home, XDG_DATA_HOME: join(dataHome, "share"), TSURU_API_BASE: apiBase },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    return {
+      code,
+      lines: stdout.split("\n").filter((l) => l.trim() !== ""),
+    };
+  }
+
+  function installEntry(dataHome: string, version: string) {
+    const apps = join(dataHome, "share", "applications");
+    mkdirSync(apps, { recursive: true });
+    writeFileSync(
+      join(apps, "tsurupdf.desktop"),
+      `[Desktop Entry]\nType=Application\nName=TsuruPDF\nExec=TsuruPDF %F\nX-TsuruPDF-Version=${version}\n`,
+    );
+  }
+
+  test("instalado: 'Instalado:' é a primeira linha, vem antes da release e sai 0", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-cli-"));
+    const api = startApi(release);
+    try {
+      installEntry(root, "0.9.2");
+      const out = await runCheck(root, api.url.origin);
+      expect(out.lines[0]).toBe("Instalado: 0.9.2");
+      expect(out.lines[1]).toBe("Release: v1.0.0");
+      expect(out.lines[2]).toBe("Há versão nova: sim");
+      expect(out.code).toBe(0);
+    } finally {
+      api.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("sem instalação e sem artefato do sistema: aviso, 'Instalado: nenhum' e sai 1", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-cli-"));
+    const api = startApi({ message: "Not Found" }, 404);
+    try {
+      const out = await runCheck(root, api.url.origin);
+      expect(out.lines[0]).toBe("Instalado: nenhum");
+      expect(out.lines[1]).toContain("não se aplica");
+      expect(out.code).toBe(1);
+    } finally {
+      api.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("instalado e sem artefato do sistema: mostra a versão e sai 0", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-cli-"));
+    const api = startApi({ message: "Not Found" }, 404);
+    try {
+      installEntry(root, "0.9.2");
+      const out = await runCheck(root, api.url.origin);
+      expect(out.lines[0]).toBe("Instalado: 0.9.2");
+      expect(out.lines[1]).toContain("não se aplica");
+      expect(out.code).toBe(0);
+    } finally {
+      api.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
