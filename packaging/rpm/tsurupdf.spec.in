@@ -18,24 +18,33 @@ Source0:        TsuruPDF-@VERSION@-x86_64.tar.xz
 # Preparatorio ate a 1.0: a fonte e o tarball do branch/CI (o bundle
 # copia o .tar.xz real para ca); na 1.0 o Source0 passa a URL da release.
 Provides:       tsurupdf = %{version}-%{release}
+# O rpmbuild auto-gera Requires a partir dos simbolos, inclusive versoes
+# WEAK de glibc (o binario pede GLIBC_2.39 so como weak). Filtra as
+# versionadas e declara explicitamente o piso FORTE medido no binario:
+# sem isso o pacote recusa glibc 2.36/2.38 onde o app roda.
+%global __requires_exclude ^libc[.]so[.]6[(]GLIBC_
+Requires:       libc.so.6(GLIBC_@GLIBC@)(64bit)
 Requires:       libcups.so.2()(64bit)
 Requires:       libgcc_s.so.1()(64bit)
 Requires:       libGL.so.1()(64bit)
 Requires:       libxkbcommon.so.0()(64bit)
+Requires:       libxkbcommon-x11.so.0()(64bit)
 Requires:       libwayland-client.so.0()(64bit)
 Requires:       libwayland-egl.so.1()(64bit)
 Requires:       libX11.so.6()(64bit)
 Requires:       libXcursor.so.1()(64bit)
 Requires:       libXi.so.6()(64bit)
 Recommends:     libEGL.so.1()(64bit)
-Recommends:     libcups.so.2()(64bit)
-Recommends:     /usr/sbin/cupsctl
+Suggests:       cups
 
 %description
 Um binario glibc-linked unico com libpdfium.so ao lado, sem rpath: o
 engine carrega a lib por caminho absoluto ao lado do executavel. Os
-Requires sao os NEEDED diretos do binario; as libs so-dlopen (GL/EGL,
-drivers mesa) vao em Recommends para o app abrir sem stack de GPU.
+Requires sao os NEEDED diretos do binario mais libxkbcommon-x11 (que so
+chega por dlopen e sem ela o app aborta no X11); o piso de glibc e a
+maior versao FORTE de simbolo exigida. GL/EGL e drivers mesa vao em
+Recommends, e o cups em Suggests: imprimir precisa de libcups, nao do
+daemon.
 
 %prep
 %setup -q -c -T
@@ -60,6 +69,9 @@ cp -a usr %{buildroot}/
 
 %files
 %defattr(-,root,root,-)
+# Os diretorios precisam de %dir: sem isso `dnf remove` deixa os dois vazios.
+%dir /usr/lib/tsurupdf
+%dir /usr/share/licenses/tsurupdf-bin
 /usr/bin/tsurupdf
 /usr/lib/tsurupdf/TsuruPDF
 /usr/lib/tsurupdf/libpdfium.so

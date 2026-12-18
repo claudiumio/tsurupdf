@@ -39,6 +39,9 @@ const EXPECTED_PAYLOAD = [
   "usr/share/licenses/tsurupdf-bin/LICENSE",
 ].sort();
 
+// Diretórios que o %files declara com %dir (L03: remoção sem sobras).
+const DIRS = ["usr/lib/tsurupdf", "usr/share/licenses/tsurupdf-bin"];
+
 // soname -> pacote Debian que o fornece (glibc/libgcc são base, mas ficam
 // explícitos: libc6 carrega o piso de glibc do binário).
 const DEB_PACKAGE_BY_SONAME: Record<string, string> = {
@@ -103,10 +106,13 @@ function buildPackages(
   root: string,
   tarball: string,
   version = VERSION,
+  only: "--deb-only" | "--rpm-only" | null = null,
 ): { deb: string; rpm: string; out: string } {
   const out = join(root, "out");
   mkdirSync(out, { recursive: true });
-  const run = Bun.spawnSync(["bash", SCRIPT, tarball, out], { cwd: REPO });
+  const args = ["bash", SCRIPT, tarball, out];
+  if (only) args.push(only);
+  const run = Bun.spawnSync(args, { cwd: REPO });
   if (run.exitCode !== 0) {
     throw new Error(`bundle-linux-packages.sh falhou: ${run.stderr.toString().trim()}`);
   }
@@ -117,13 +123,59 @@ function buildPackages(
   };
 }
 
-function withPackages<T>(fn: (p: { deb: string; rpm: string }) => T, tarballOpts: Parameters<typeof buildTarball>[1] = {}): T {
+function withPackages<T>(
+  fn: (p: { deb: string; rpm: string }) => T,
+  tarballOpts: Parameters<typeof buildTarball>[1] = {},
+  only: "--deb-only" | "--rpm-only" | null = null,
+): T {
   const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-"));
   try {
-    return fn(buildPackages(root, buildTarball(root, tarballOpts)));
+    return fn(buildPackages(root, buildTarball(root, tarballOpts), tarballOpts.version ?? VERSION, only));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+/** Maior versão de símbolo GLIBC exigida de forma FORTE (weak não conta). */
+function strongGlibcFloor(elves: string[]): string {
+  const versions = elves.flatMap((elf) =>
+    [...sh(["readelf", "--version-info", elf]).matchAll(/Name: GLIBC_([0-9.]+)\s+Flags: ([a-z]+)/g)]
+      .filter((m) => m[2] !== "weak")
+      .map((m) => m[1]),
+  );
+  return versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).at(-1)!;
+}
+
+/**
+ * Copia o empacotador e os templates para um root temporário e roda a cópia:
+ * é como se prova que um guarda morde sem editar o repositório (o script
+ * deriva o ROOT do próprio caminho).
+ */
+function runMutatedBundler(
+  root: string,
+  tarball: string,
+  mutate: (tree: { control: string; spec: string }) => void,
+  only: "--deb-only" | "--rpm-only" | null = null,
+): { code: number; output: string } {
+  const tree = join(root, "tree");
+  mkdirSync(join(tree, "scripts"), { recursive: true });
+  mkdirSync(join(tree, "packaging", "debian"), { recursive: true });
+  mkdirSync(join(tree, "packaging", "rpm"), { recursive: true });
+  copyFileSync(SCRIPT, join(tree, "scripts", "bundle-linux-packages.sh"));
+  const control = join(tree, "packaging", "debian", "control.in");
+  const spec = join(tree, "packaging", "rpm", "tsurupdf.spec.in");
+  copyFileSync(join(REPO, "packaging/debian/control.in"), control);
+  copyFileSync(join(REPO, "packaging/rpm/tsurupdf.spec.in"), spec);
+  mutate({ control, spec });
+  const out = join(root, "out-mutated");
+  mkdirSync(out, { recursive: true });
+  const args = ["bash", join(tree, "scripts", "bundle-linux-packages.sh"), tarball, out];
+  if (only) args.push(only);
+  const run = Bun.spawnSync(args, { cwd: tree });
+  return {
+    code: run.exitCode ?? -1,
+    output: `${run.stdout.toString()}${run.stderr.toString()}`,
+  };
 }
 
 function needed(elf: string): string[] {
@@ -205,18 +257,34 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
             expect(declared).toBe(true);
           }
         }
-        // O piso de glibc é parte do contrato (Debian 12 recusa limpo).
-        expect(depends.some((d) => d.startsWith("libc6 (>= 2.39)"))).toBe(true);
+        // O piso de glibc é derivado do símbolo FORTE, não do weak: declarar
+        // 2.39 recusava Debian 12/Ubuntu 22.04 onde o app roda (L02).
+        if (hasReadelf) {
+          const floor = strongGlibcFloor([bin, join(root, "usr/lib/tsurupdf/libpdfium.so")]);
+          expect(depends).toContain(`libc6 (>= ${floor})`);
+          expect(depends.some((d) => /^libc6 \(>= 2\.(3[6-9]|[4-9]\d)\)$/.test(d))).toBe(false);
+        }
+        // libxkbcommon-x11 só chega por dlopen: sem ela o app aborta no X11
+        // nas quatro famílias testadas (L01), então é Depends, não Recommends.
+        expect(depends).toContain("libxkbcommon-x11-0");
+        // O servidor CUPS não é dependência de ler: Suggests, não Recommends
+        // (286 pacotes num Debian limpo, L05).
+        expect(control.Recommends ?? "").not.toContain("cups");
+        expect(control.Suggests ?? "").toContain("cups");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
-    });
+    }, {}, "--deb-only");
   });
 
   test.skipIf(!hasRpmbuild || !hasRpm)("o .rpm instala exatamente o payload do Arch, com Requires cobrindo os NEEDED", () => {
     withPackages(({ rpm }) => {
-      const files = sh(["rpm", "-qlp", rpm]).trim().split("\n").map((p) => p.replace(/^\//, "")).sort();
+      const listed = sh(["rpm", "-qlp", rpm]).trim().split("\n").map((p) => p.replace(/^\//, ""));
+      const files = listed.filter((p) => !DIRS.includes(p)).sort();
       expect(files).toEqual(EXPECTED_PAYLOAD);
+      // %dir nos dois caminhos: sem isso `dnf remove` deixa diretórios vazios (L03).
+      for (const dir of DIRS) expect(listed).toContain(dir);
+
       const requires = sh(["rpm", "-qp", "--requires", rpm]);
       if (hasReadelf) {
         for (const soname of [...new Set([...needed(join(FIXTURES, "TsuruPDF")), ...needed(join(FIXTURES, "libpdfium.so"))])]) {
@@ -224,8 +292,67 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
           if (!req) throw new Error(`soname sem Requires mapeado: ${soname}`);
           expect(requires).toContain(req);
         }
+        // Piso forte explícito e o auto-require do weak filtrado (L02): o
+        // rpmbuild sozinho exigiria GLIBC_2.39 e barraria glibc 2.36/2.38.
+        const floor = strongGlibcFloor([join(FIXTURES, "TsuruPDF"), join(FIXTURES, "libpdfium.so")]);
+        expect(requires).toContain(`libc.so.6(GLIBC_${floor})(64bit)`);
+        expect(requires).not.toMatch(/libc\.so\.6\(GLIBC_2\.(3[6-9]|[4-9]\d)\)/);
       }
-    });
+      expect(requires).toContain("libxkbcommon-x11.so.0()(64bit)");
+    }, {}, "--rpm-only");
+  });
+
+  // L06: o guarda de drift antigo só olhava NEEDED, e por isso publicou um
+  // pacote sem libxkbcommon-x11 (dlopen) que instalava e panicava. Agora a
+  // lista curada morde.
+  test.skipIf(!hasDpkgDeb)("sem libxkbcommon-x11 no Depends o bundle falha", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-dlopen-"));
+    try {
+      const tarball = buildTarball(root);
+      const run = runMutatedBundler(root, tarball, ({ control }) => {
+        writeFileSync(
+          control,
+          readFileSync(control, "utf8").replace(", libxkbcommon-x11-0", ""),
+        );
+      }, "--deb-only");
+      expect(run.code).not.toBe(0);
+      expect(run.output).toContain("Depends nao declara libxkbcommon-x11-0");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasRpmbuild || !hasRpm)("sem o piso de glibc no spec o bundle falha", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-floor-"));
+    try {
+      const tarball = buildTarball(root);
+      const run = runMutatedBundler(root, tarball, ({ spec }) => {
+        writeFileSync(
+          spec,
+          readFileSync(spec, "utf8").replace(/^Requires:\s+libc\.so\.6\(GLIBC_@GLIBC@\)\(64bit\)\n/m, ""),
+        );
+      }, "--rpm-only");
+      expect(run.code).not.toBe(0);
+      expect(run.output).toContain("Requires nao declara libc.so.6()(64bit)");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // L11: Release só aceita [A-Za-z0-9._+~]; um nightly sem data/run viraria
+  // um Release inválido em silêncio.
+  test.skipIf(!hasDpkgDeb)("versão nightly sem data/run é recusada com mensagem", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-badnightly-"));
+    try {
+      const tarball = buildTarball(root, { version: "9.9.9-nightly" });
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--deb-only"], { cwd: REPO });
+      expect(run.exitCode).not.toBe(0);
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("sem data/run reconhecivel");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("o empacotador recusa um membro faltando do tarball", () => {
@@ -261,7 +388,7 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
   // Achado 2 da revisão TSUR-122: o nightly tem de ordenar ABAIXO do estável
   // que ele precede, senão quem instalou o canal instável nunca sobe para o
   // estável com `apt upgrade`/`dnf upgrade`.
-  test.skipIf(!hasDpkgDeb || !hasRpm)(
+  test.skipIf(!hasDpkgDeb || !hasRpmbuild || !hasRpm)(
     "versão nightly ordena abaixo do estável nos dois formatos",
     () => {
       const nightly = "9.9.9-nightly.20261213.22";
@@ -294,7 +421,7 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
       expect(control.Homepage).toBe("https://github.com/claudiumio/tsurupdf");
       expect(control.Description).toContain("TsuruPDF");
       expect(control.Description).not.toContain("Homepage");
-    });
+    }, {}, "--deb-only");
   });
 
   test("control.in e tsurupdf.spec.in declaram nome e sufixo -bin", () => {

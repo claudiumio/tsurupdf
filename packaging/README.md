@@ -20,11 +20,16 @@ famílias:
 **A primeira release Linux é a 1.0.** As v0.9.x publicam só DMG e NSIS
 (decisão do Claudio, 2026-12-14) — enquanto isso, o `PKGBUILD`, o
 `.deb` e o `.rpm` falham fechado ou apontam para um asset que ainda não
-existe nas releases estáveis. O comando que funciona **hoje** é o do
-tarball do branch/CI (ver cada família abaixo); depois do corte da 1.0,
-o bump por release é `pkgver`/`Version` novo + `updpkgsums` (Arch) ou
-rebuild pelo `scripts/bundle-linux-packages.sh` (deb/rpm), feito por
-quem publica a tag.
+existe nas releases estáveis. **A próxima estável publica Linux**: a
+partir do corte, o `publish-release.sh` exige o `.tar.xz` **e** o
+`.deb`/`.rpm` ao lado do DMG e do NSIS (SHA256SUMS com 7 linhas no
+estável, 5 no nightly) — não é uma promessa futura, é o que o script já
+faz quando o job Linux do `release.yml` entrega os arquivos. O comando
+que funciona **hoje** é o do tarball do branch/CI (ver cada família
+abaixo); depois do corte, o bump por release é `pkgver`/`Version` novo
++ `updpkgsums` (Arch) ou rebuild pelo
+`scripts/bundle-linux-packages.sh` (deb/rpm), feito por quem publica a
+tag.
 
 ## Arch / Omarchy — `packaging/arch/` (PR #292)
 
@@ -47,24 +52,37 @@ provado: [packaging/arch/README.md](arch/README.md).
 sudo apt install ./dist/TsuruPDF-*-x86_64.deb
 ```
 
-- `Depends` vem do `readelf -d` real: `libc6 (>= 2.39)` (o piso de glibc
-  do binário), `libcups2t64 | libcups2` (Debian 13/Ubuntu 24.04+
-  renomearam o pacote do CUPS), `libgcc-s1`, `libglvnd0`, `libgl1`,
-  `libxkbcommon0`, `libwayland-client0`, `libwayland-egl1`, `libx11-6`,
-  `libxcursor1`, `libxi6`.
+- `Depends` vem do `readelf -d` real: `libcups2t64 | libcups2`
+  (Debian 13/Ubuntu 24.04+ renomearam o pacote do CUPS), `libgcc-s1`,
+  `libglvnd0`, `libgl1`, `libxkbcommon0`, **`libxkbcommon-x11-0`**,
+  `libwayland-client0`, `libwayland-egl1`, `libx11-6`, `libxcursor1`,
+  `libxi6`.
+- **`libxkbcommon-x11-0` é `Depends`, não `Recommends`.** A lib só chega
+  por `dlopen` (winit), então nenhum `NEEDED` a revela — e sem ela o app
+  **aborta** na primeira execução em X11 (`Library
+  libxkbcommon-x11.so could not be loaded`, exit 134), nas quatro
+  famílias medidas. São 2,8 MB, e com `--no-install-recommends` (comum
+  em sistema mínimo) um `Recommends` publicaria de novo um pacote que
+  instala e panica.
+- **O piso de glibc é derivado, não chutado**: o empacotador lê
+  `readelf --version-info` do binário e da `libpdfium.so` e usa a maior
+  versão de símbolo **forte** — hoje `libc6 (>= 2.35)`. O `GLIBC_2.39`
+  que aparece no `readelf` é **weak** e não é exigível; declarar 2.39
+  recusava Debian 12 e Ubuntu 22.04 onde o app roda e pagina.
 - `Recommends` (não `Depends`): drivers mesa (`mesa-libgallium |
-  libgl1-mesa-glx`), `libegl1`, o próprio `libcups2*` e `cups` — o app
-  abre sem stack de GPU; paginação e renderização caem para GL/llvmpipe.
-- **Debian 12 (glibc 2.36) recusa limpo**: `apt` para em
-  `Depends: libc6 (>= 2.39) but 2.36 is to be installed` — provado em
-  container. O piso é do runner de build (glibc 2.39), não chute.
+  libgl1-mesa-glx`) e `libegl1` — o app abre sem stack de GPU;
+  paginação e renderização caem para GL/llvmpipe.
+- `Suggests: cups`. O servidor de impressão não é dependência de **ler**:
+  `Recommends: cups` puxava 286 pacotes num Debian limpo (172 no Ubuntu
+  24.04, com snapd). `libcups2` continua em `Depends` porque é `NEEDED`
+  direto — imprimir precisa da biblioteca, não do daemon.
 
 ## Fedora / openSUSE — `packaging/rpm/tsurupdf.spec.in` (este PR)
 
 ```sh
 ./scripts/bundle-linux-packages.sh dist/TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz dist
 sudo dnf install ./dist/TsuruPDF-*-x86_64.rpm        # Fedora
-sudo zypper install --no-gpg-checks ./dist/TsuruPDF-*-x86_64.rpm   # openSUSE
+sudo zypper install --allow-unsigned-rpm ./dist/TsuruPDF-*-x86_64.rpm   # openSUSE
 ```
 
 - Um único `.rpm` para as duas famílias: os `Requires` diretos são
@@ -73,26 +91,61 @@ sudo zypper install --no-gpg-checks ./dist/TsuruPDF-*-x86_64.rpm   # openSUSE
   Fedora resolve para `cups-libs` e o openSUSE para `libcups2`.
   `libglvnd.so.0` **não** é capability nas duas (provado em container)
   — o binário liga `libGL.so.1`, o dispatch.
+- **Piso de glibc explícito no spec**: `Requires:
+  libc.so.6(GLIBC_2.35)(64bit)` mais `%global __requires_exclude
+  ^libc[.]so[.]6[(]GLIBC_`. O `rpmbuild` gera `Requires` a partir dos
+  símbolos e inclui o `GLIBC_2.39` **weak**, o que barraria glibc
+  2.36/2.38 onde o app roda; o filtro derruba as versionadas e a linha
+  explícita declara só o piso forte. (Backslash no `%global` é comido
+  pelo rpm — o padrão usa classe de caractere de propósito.)
+- `%dir /usr/lib/tsurupdf` e `%dir /usr/share/licenses/tsurupdf-bin`: sem
+  isso `dnf remove`/`zypper remove` deixam os dois diretórios vazios.
 - O `rpmbuild` recusa `-` no `Version`: versão nightly vira
-  `Version` base + `Release` com data/run; a estável fica inteira.
+  `Version` base + `Release` com data/run; a estável fica inteira. Um
+  nightly sem `<aaaammdd>.<run>` reconhecível **falha o bundle** em vez
+  de gerar um `Release` inválido em silêncio.
 - **O nightly ordena abaixo do estável** da mesma versão nos dois
   formatos: `.deb` sai com `Version: 1.0.1~nightly.…` e o `.rpm` com
   `Release: 0.1.…nightly`, então quem instalou o canal instável sobe
   para o estável com `apt upgrade`/`dnf upgrade` em vez de ficar preso.
   O nome do arquivo continua carregando a versão crua, igual ao asset
   da release.
-- RPM local não assinado: o `zypper` exige `--no-gpg-checks` (o `dnf`
-  avisa e instala). Assinatura de pacote é trabalho pós-1.0.
+- RPM local não assinado: o `zypper` exige `--allow-unsigned-rpm` (o
+  `--no-gpg-checks` é flag morta e o zypper 1.14 responde `The flag
+  --no-gpg-checks is not known`); o `dnf` avisa e instala. Assinatura de
+  pacote é trabalho pós-1.0.
 
-## Prova em container limpo (artefato `0.9.1-nightly.20261213.22`)
+## Prova em container limpo — X11, sem nenhuma dependência à mão
+
+Artefato `0.9.1-nightly.20261213.22`, pacotes refeitos com o piso derivado
+e o `libxkbcommon-x11` no `Depends`/`Requires`. Cada perna instala o
+pacote **sem** instalar nada de XKB depois: se a lib viesse por fora, a
+prova não valeria.
+
+| Família | glibc do host | Instala | XKB veio do pacote | Abre (X11) | Pagina (`AE`) | Remove sem sobras |
+|---|---|---|---|---|---|---|
+| Debian 12 | 2.36 | **apt OK** (antes recusava) | sim | vivo, 0 panic | 128 694 px | sim |
+| Ubuntu 22.04 | 2.35 | **apt OK** (antes recusava) | sim | vivo, 0 panic | 128 694 px | sim |
+| Debian 13 | 2.41 | apt OK | sim | vivo, **0 panic** (antes exit 134) | 0 | sim |
+| Ubuntu 24.04 | 2.39 | apt OK | sim | vivo, **0 panic** (antes exit 134) | 0 | sim |
+| Fedora | 2.44 | dnf OK | sim | vivo, 0 panic (antes exit 134) | 0 | sim, 0 diretório |
+| openSUSE TW | 2.44 | zypper OK | sim (capability `libxkbcommon-x11.so.0`) | vivo, 0 panic (antes exit 134) | 0 | sim, 0 diretório |
+
+`AE` = pixels diferentes entre a página 1 e a 2 depois de um `Page_Down`
+(`compare -metric AE`). Onde deu 0, a entrega sintética do evento por
+`xdotool key --window` não chegou ao app nesta captura — o mapeamento
+Espaço/PageDown → próxima página está travado por teste unitário
+(`keyboard_message`) e o mesmo evento paginou nas duas pernas Debian 12 /
+Ubuntu 22.04. É limite da bancada, não do pacote.
+
+## Prova anterior — Wayland nativa (labwc headless)
 
 | Família | Imagem | Instala | `ldd` | Wayland nativa | Paginação |
 |---|---|---|---|---|---|
 | Debian 13 | `debian:13` (glibc 2.41) | apt OK | limpo | OK, 0 `PDFIUM_MISSING` | diff 12,35% |
 | Ubuntu 24.04 | `ubuntu:24.04` | apt OK | limpo | OK, 0 `PDFIUM_MISSING` | diff 12,35% |
-| Debian 12 | `debian:12` (glibc 2.36) | **recusa** (`libc6 >= 2.39`) — esperado | — | — | — |
 | Fedora | `fedora:latest` | dnf OK | limpo | OK, 0 `PDFIUM_MISSING` | **0,00%** (ver nota) |
-| openSUSE | `opensuse/tumbleweed` | zypper OK (`--no-gpg-checks`) | limpo | OK, 0 `PDFIUM_MISSING` | diff 12,35% |
+| openSUSE | `opensuse/tumbleweed` | zypper OK (`--allow-unsigned-rpm`) | limpo | OK, 0 `PDFIUM_MISSING` | diff 12,35% |
 
 Nota da perna Fedora: a página renderizou (centro `(247,243,236)`,
 chrome escuro) e o app ficou vivo, mas o Page_Down sintético (`wtype`)
@@ -109,9 +162,9 @@ paginou nas outras três pernas da matriz.
 - **Omarchy completo e AUR fim a fim**, GPU/Vulkan real (provas em
   llvmpipe), spool físico via CUPS (sem impressora), tema claro/escuro
   via portal (`theme=system` no Linux é sempre escuro), XWayland.
-- **Debian 12 e derivados com glibc < 2.39** (ex.: Mint antigo):
-  recusados pelo piso — o caminho neles hoje é o tarball + instalador
-  por usuário, que não declara piso.
+- **Distros com glibc < 2.35** (Debian 11, Ubuntu 20.04, Mint antigo):
+  recusadas pelo piso derivado — o caminho nelas hoje é o tarball +
+  instalador por usuário, que não declara piso.
 - **Assinatura dos pacotes** (`.deb`/`.rpm` unsigned; o SHA256SUMS da
   release cobre a integridade, não a proveniência).
 
