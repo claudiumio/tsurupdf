@@ -71,7 +71,7 @@ Icon=tsurupdf
 Terminal=false
 Categories=Office;Viewer;Graphics;
 MimeType=application/pdf;
-StartupWMClass=TsuruPDF
+StartupWMClass=tsurupdf
 DESKTOP_EOF
 
 rm -f "$OUT"
