@@ -31,6 +31,14 @@ abaixo); depois do corte, o bump por release é `pkgver`/`Version` novo
 `scripts/bundle-linux-packages.sh` (deb/rpm), feito por quem publica a
 tag.
 
+**Ordem do corte:** os três PRs entram na `main` nesta ordem — #291
+(tarball, workflow e instalador) → #292 (Arch) → #295 (deb/rpm) — e só
+depois sai a tag `v1.0.0`. Taggear antes do #295 publica uma release sem
+`.deb`/`.rpm` (o passo de empacotamento e o `publish-release.sh` que
+exige os três formatos chegam no #295); taggear antes do #291 publica um
+`.tar.xz` com o `.desktop` antigo. Nada disso é opcional: a release
+publicada é a que estiver na `main` no instante da tag.
+
 ## Arch / Omarchy — `packaging/arch/` (PR #292)
 
 ```sh
