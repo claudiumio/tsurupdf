@@ -8,12 +8,13 @@
 //! esquerda — 9 na barra, onde o nome nasce do canto arredondado, e 1 na
 //! faixa —, então ele é papel ([`Placement`]) e não número do chamador.
 
-use iced::widget::container;
+use iced::widget::{button, container, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Theme};
 
 use crate::kiri::{self, Radius, Tokens};
 
-/// Estado da pílula: a aba ativa e as demais.
+/// Estado da pílula: a aba ativa e as demais. O estado carrega dois papéis: a superfície e o peso do rótulo; os dois sites (a faixa e a pílula da
+/// barra) leem o peso daqui, não de um `true` de ênfase solto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
     Active,
@@ -27,6 +28,70 @@ pub enum Surface {
 pub enum Placement {
     Bar,
     Strip,
+}
+
+/// Estilo do rótulo no papel: a ativa leva peso 600 (spec §5), a inativa fica
+/// na Regular. É o mesmo peso que `fit_label` mede e que o orçamento da barra
+/// usa, então o desenho e a conta não podem divergir.
+pub fn label_style(surface: Surface) -> kiri::TextStyle {
+    kiri::text_style(kiri::TextKind::Body, surface == Surface::Active)
+}
+
+/// O peso do rótulo como a fonte o desenha — o mesmo que a medida usa.
+fn fit_weight(surface: Surface) -> crate::fit::Weight {
+    match label_style(surface).weight {
+        600 => crate::fit::Weight::SemiBold,
+        500 => crate::fit::Weight::Medium,
+        _ => crate::fit::Weight::Regular,
+    }
+}
+
+/// Nome do documento com elipse no meio, cortado no peso em que ele vai ser
+/// desenhado: na ativa, a fonte é mais larga e o mesmo orçamento devolve menos
+/// glifos.
+pub fn fit_label(name: &str, surface: Surface) -> String {
+    let style = label_style(surface);
+    crate::fit::fit_at(name, kiri::TAB_NAME_MAX, style.size, fit_weight(surface))
+}
+
+/// Largura de um rótulo já cortado, no peso do papel. É o número que o
+/// orçamento da barra soma — medir na Regular fazia a pílula crescer sem a
+/// conta saber, porque a ativa é 600.
+pub fn label_width(text: &str, surface: Surface) -> f32 {
+    let style = label_style(surface);
+    crate::fit::width_px_at(text, style.size, fit_weight(surface))
+}
+
+/// Padding do nome dentro da pílula. Mora aqui porque é o mesmo nos dois
+/// sítios: sem ele a pílula do catálogo saía 16 px mais estreita que a real.
+pub const LABEL_PAD: Padding = Padding {
+    top: 4.0,
+    right: 8.0,
+    bottom: 4.0,
+    left: 8.0,
+};
+
+/// Nome da aba como botão. Fonte, corte e padding do rótulo saem todos daqui,
+/// então o app e a bancada do catálogo desenham a mesma pílula em vez de duas
+/// parecidas.
+pub fn label_button<'a, M: 'a>(
+    tokens: Tokens,
+    name: &str,
+    surface: Surface,
+    on_press: M,
+) -> button::Button<'a, M> {
+    let style = label_style(surface);
+    let active = surface == Surface::Active;
+    button(
+        text(fit_label(name, surface))
+            .size(style.size)
+            .line_height(style.line_height)
+            .font(style.font())
+            .color(if active { tokens.ink } else { tokens.muted }),
+    )
+    .padding(LABEL_PAD)
+    .style(kiri::ibtn_style(tokens, false))
+    .on_press(on_press)
 }
 
 /// Medidas da pílula. A altura é a de `chrome_rows` — a faixa de abas e a
@@ -179,6 +244,56 @@ mod tests {
             );
             assert_eq!(active.text_color, Some(t.ink), "{theme:?}");
         }
+    }
+
+    /// O peso é papel do estado: a ativa é 600, a inativa Regular (spec §5). É
+    /// a divergência que o `ui::tab` resolve — a faixa já desenhava 600 e a
+    /// pílula da barra desenhava 400 para a mesma aba.
+    #[test]
+    fn the_active_label_is_semibold_and_the_rest_is_regular() {
+        for theme in [KiriTheme::Light, KiriTheme::Dark] {
+            let t = Tokens::for_theme(theme, Lang::Pt);
+            let active = style(t, Surface::Active)(&Theme::Light).text_color;
+            let rest = style(t, Surface::Rest)(&Theme::Light).text_color;
+            assert_eq!(active, Some(t.ink), "{theme:?}");
+            assert_eq!(rest, Some(t.muted), "{theme:?}");
+        }
+        assert_eq!(label_style(Surface::Active).weight, 600, "spec §5");
+        assert_eq!(label_style(Surface::Rest).weight, 400);
+        assert_eq!(label_style(Surface::Active).size, 13.0);
+    }
+
+    /// O corte mede o peso em que o nome é desenhado: a 600 a fonte é mais
+    /// larga, então o mesmo orçamento devolve um nome mais curto. Cortar na
+    /// Regular deixa a elipse curta e o texto desenhado passa do orçamento.
+    #[test]
+    fn the_fit_measures_the_weight_it_draws() {
+        let long = "Contrato_de_Locacao_Comercial_v12_final_assinado.pdf";
+        let rest = fit_label(long, Surface::Rest);
+        let active = fit_label(long, Surface::Active);
+        assert!(
+            rest.contains('…') && active.contains('…'),
+            "{rest} / {active}"
+        );
+        assert!(
+            active.chars().count() <= rest.chars().count(),
+            "a ativa devolveu mais glifos: {} vs {}",
+            active.chars().count(),
+            rest.chars().count()
+        );
+        assert!(
+            label_width(&active, Surface::Active) <= kiri::TAB_NAME_MAX + 0.5,
+            "a ativa passa do orçamento: {}",
+            label_width(&active, Surface::Active)
+        );
+        // Estrito: mutar `label_width` de volta para a Regular deixa os dois
+        // lados iguais e este `>` cai — é o que prende o orçamento ao peso.
+        assert!(
+            label_width(&active, Surface::Active) > label_width(&active, Surface::Rest) + 1.0,
+            "o mesmo nome é mais largo em 600: {} vs {}",
+            label_width(&active, Surface::Active),
+            label_width(&active, Surface::Rest)
+        );
     }
 
     /// `preview` é o caminho do catálogo: ele força a superfície e o papel sem
