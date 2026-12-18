@@ -10,7 +10,7 @@ use iced::widget::button;
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
 
 use crate::kiri::{self, Tokens};
-use crate::ui::{lift, Role, Size, State};
+use crate::ui::{lift, mix, Size, State};
 
 /// Medidas de uma ação com rótulo. `radius` distingue os dois papéis porque os
 /// dois desenhos de hoje diferem: o primário é pílula, o fantasma é reto.
@@ -20,6 +20,16 @@ use crate::ui::{lift, Role, Size, State};
 /// escolher um deles. O padrão é o 32 do HUD e dos diálogos; a spec §9 pede
 /// "botões 28 pílula" para diálogo, e unificar os três numa medida só é decisão
 /// de design, não de migração.
+/// Os dois papéis que esta ação desenha. O `Role` do stack é maior que isso —
+/// e não pode vazar para cá: um `match` sobre ele obrigaria a inventar pintura
+/// para papéis que nenhum construtor cria, e um `_` faria o papel novo herdar a
+/// pintura do fantasma sem ninguém decidir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Primary,
+    Ghost,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spec {
     pub height: f32,
@@ -28,7 +38,7 @@ pub struct Spec {
     pub radius: f32,
 }
 
-pub fn spec(role: Role, size: Size) -> Spec {
+fn spec(kind: Kind, size: Size) -> Spec {
     let (height, pad_y, pad_x) = match size {
         Size::Mini => (24.0, 4.0, 10.0),
         Size::Regular => (28.0, 6.0, 14.0),
@@ -38,9 +48,9 @@ pub fn spec(role: Role, size: Size) -> Spec {
         height,
         pad_x,
         pad_y,
-        radius: match role {
-            Role::Primary => kiri::radius(kiri::Radius::Pill),
-            _ => kiri::radius(kiri::Radius::Button),
+        radius: match kind {
+            Kind::Primary => kiri::radius(kiri::Radius::Pill),
+            Kind::Ghost => kiri::radius(kiri::Radius::Button),
         },
     }
 }
@@ -48,7 +58,7 @@ pub fn spec(role: Role, size: Size) -> Spec {
 /// Ação de rótulo: papel, conteúdo, estado de trabalho e a mensagem.
 pub struct Action<'a, M> {
     tokens: Tokens,
-    role: Role,
+    kind: Kind,
     content: Element<'a, M>,
     size: Size,
     width: Option<Length>,
@@ -62,7 +72,7 @@ pub struct Action<'a, M> {
 pub fn primary<'a, M: 'a>(tokens: Tokens, content: impl Into<Element<'a, M>>) -> Action<'a, M> {
     Action {
         tokens,
-        role: Role::Primary,
+        kind: Kind::Primary,
         content: content.into(),
         size: Size::Large,
         width: None,
@@ -77,7 +87,7 @@ pub fn primary<'a, M: 'a>(tokens: Tokens, content: impl Into<Element<'a, M>>) ->
 pub fn ghost<'a, M: 'a>(tokens: Tokens, content: impl Into<Element<'a, M>>) -> Action<'a, M> {
     Action {
         tokens,
-        role: Role::Ghost,
+        kind: Kind::Ghost,
         content: content.into(),
         size: Size::Large,
         width: None,
@@ -148,7 +158,7 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
     fn build(self, forced: Option<State>) -> Element<'a, M> {
         let Self {
             tokens,
-            role,
+            kind,
             content,
             size,
             width,
@@ -157,7 +167,7 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
             busy,
             on_press,
         } = self;
-        let spec = spec(role, size);
+        let spec = spec(kind, size);
         let focus = focus || matches!(forced, Some(State::Focus));
         let disabled = match forced {
             Some(state) => state == State::Disabled,
@@ -168,7 +178,7 @@ impl<'a, M: Clone + 'a> Action<'a, M> {
                 Some(state) => state.status(),
                 None => status,
             };
-            paint(tokens, role, size, focus, busy, status)
+            paint(tokens, kind, size, focus, busy, status)
         };
         let handler = clickable(busy, if disabled { None } else { on_press });
         let height = if wrap {
@@ -200,9 +210,9 @@ fn clickable<M>(busy: bool, on_press: Option<M>) -> Option<M> {
 }
 
 /// Tabela de pintura. Só esta função decide superfície, texto e anel.
-pub(crate) fn paint(
+fn paint(
     tokens: Tokens,
-    role: Role,
+    kind: Kind,
     size: Size,
     focus: bool,
     busy: bool,
@@ -211,17 +221,21 @@ pub(crate) fn paint(
     use button::Status;
     let hot = matches!(status, Status::Hovered | Status::Pressed);
     let disabled = matches!(status, Status::Disabled);
-    let (background, text_color) = match role {
-        Role::Primary => {
+    let (background, text_color) = match kind {
+        Kind::Primary => {
             if disabled && !busy {
-                (tokens.track, tokens.faint)
+                // `faint` puro sobre `track` passa do teto da banda: 1,98:1 no
+                // escuro contra os 1,9 que o doc fixa, e um rótulo claro demais
+                // lê como habilitado. 8% na direção da própria superfície põe
+                // os dois temas dentro (1,86 escuro / 1,57 claro).
+                (tokens.track, mix(tokens.faint, tokens.track, 0.08))
             } else if hot {
                 (lift(tokens.accent, 0.08), tokens.bg)
             } else {
                 (tokens.accent, tokens.bg)
             }
         }
-        _ => {
+        Kind::Ghost => {
             let background = if disabled {
                 Color::TRANSPARENT
             } else if hot {
@@ -239,11 +253,11 @@ pub(crate) fn paint(
             (background, text_color)
         }
     };
-    let spec = spec(role, size);
+    let spec = spec(kind, size);
     // No preenchido o anel é o `ink`: um anel de acento sobre acento não
     // apareceria.
     let (ring, ring_width) = if focus && !disabled {
-        let color = if matches!(role, Role::Primary) {
+        let color = if matches!(kind, Kind::Primary) {
             tokens.ink
         } else {
             tokens.accent
@@ -277,15 +291,15 @@ mod tests {
 
     #[test]
     fn spec_keeps_the_three_measures_the_app_draws_today() {
-        let large = spec(Role::Primary, Size::Large);
+        let large = spec(Kind::Primary, Size::Large);
         assert_eq!((large.height, large.pad_y, large.pad_x), (32.0, 8.0, 12.0));
         assert_eq!(large.radius, 99.0, "o primário já é pílula");
-        let regular = spec(Role::Ghost, Size::Regular);
+        let regular = spec(Kind::Ghost, Size::Regular);
         assert_eq!(
             (regular.height, regular.pad_y, regular.pad_x),
             (28.0, 6.0, 14.0)
         );
-        let mini = spec(Role::Ghost, Size::Mini);
+        let mini = spec(Kind::Ghost, Size::Mini);
         assert_eq!((mini.height, mini.pad_y, mini.pad_x), (24.0, 4.0, 10.0));
         assert_eq!(mini.radius, 6.0, "o fantasma de hoje é reto");
         assert!(
@@ -294,12 +308,28 @@ mod tests {
         );
     }
 
+    fn luma(color: Color) -> f32 {
+        let channel = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+    }
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (x, y) = (luma(a), luma(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
     #[test]
     fn primary_fills_with_the_accent_and_keeps_it_while_busy() {
         let t = tokens(Theme::Dark);
         let rest = paint(
             t,
-            Role::Primary,
+            Kind::Primary,
             Size::Large,
             false,
             false,
@@ -309,7 +339,7 @@ mod tests {
         assert_eq!(rest.text_color, t.bg);
         let hot = paint(
             t,
-            Role::Primary,
+            Kind::Primary,
             Size::Large,
             false,
             false,
@@ -325,17 +355,24 @@ mod tests {
         );
         let off = paint(
             t,
-            Role::Primary,
+            Kind::Primary,
             Size::Large,
             false,
             false,
             button::Status::Disabled,
         );
         assert_eq!(off.background, Some(Background::Color(t.track)));
-        assert_eq!(off.text_color, t.faint, "desligado não disputa o acento");
+        assert_ne!(off.text_color, t.accent, "desligado não disputa o acento");
+        // A banda do doc é 1,4:1–1,9:1 contra a superfície do próprio
+        // controle: abaixo o glifo some, acima ele lê como habilitado.
+        let band = contrast(off.text_color, t.track);
+        assert!(
+            (1.4..=1.9).contains(&band),
+            "{band:.2}:1 fora da banda 1,4–1,9"
+        );
         let busy = paint(
             t,
-            Role::Primary,
+            Kind::Primary,
             Size::Large,
             false,
             true,
@@ -356,7 +393,7 @@ mod tests {
             let t = tokens(theme);
             let ghost = paint(
                 t,
-                Role::Ghost,
+                Kind::Ghost,
                 Size::Large,
                 true,
                 false,
@@ -366,7 +403,7 @@ mod tests {
             assert_eq!(ghost.border.width, 2.0);
             let primary = paint(
                 t,
-                Role::Primary,
+                Kind::Primary,
                 Size::Large,
                 true,
                 false,
@@ -375,7 +412,7 @@ mod tests {
             assert_eq!(primary.border.color, t.ink, "{theme:?}");
             let off = paint(
                 t,
-                Role::Ghost,
+                Kind::Ghost,
                 Size::Large,
                 true,
                 false,
@@ -393,7 +430,7 @@ mod tests {
         let t = tokens(Theme::Dark);
         let rest = paint(
             t,
-            Role::Ghost,
+            Kind::Ghost,
             Size::Large,
             false,
             false,
@@ -403,7 +440,7 @@ mod tests {
         assert_eq!(rest.text_color, t.muted);
         let hot = paint(
             t,
-            Role::Ghost,
+            Kind::Ghost,
             Size::Large,
             false,
             false,
@@ -413,13 +450,16 @@ mod tests {
         assert_eq!(hot.text_color, t.ink);
         let off = paint(
             t,
-            Role::Ghost,
+            Kind::Ghost,
             Size::Large,
             false,
             false,
             button::Status::Disabled,
         );
-        assert_eq!(off.text_color, t.faint);
+        assert_eq!(
+            off.text_color, t.faint,
+            "o fantasma desenha sobre o que houver atrás"
+        );
     }
 
     /// Envio em curso não aceita um segundo clique: o `busy` fecha o clique,

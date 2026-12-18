@@ -82,6 +82,17 @@ pub(crate) fn centered(target: f32, content: f32) -> Padding {
     Padding::from(((target - content) / 2.0).max(0.0))
 }
 
+/// Interpola `a` rumo a `b`, `k` de 0 a 1 — o rótulo desabilitado puxa o
+/// próprio token na direção da superfície em que está desenhado.
+pub(crate) fn mix(a: iced::Color, b: iced::Color, k: f32) -> iced::Color {
+    iced::Color {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+        a: a.a,
+    }
+}
+
 /// Clareia `color` rumo ao branco — hover das ações coloridas.
 pub(crate) fn lift(color: iced::Color, amount: f32) -> iced::Color {
     iced::Color {
