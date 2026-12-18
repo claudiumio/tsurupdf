@@ -163,10 +163,35 @@ paginou nas outras três pernas da matriz.
   llvmpipe), spool físico via CUPS (sem impressora), tema claro/escuro
   via portal (`theme=system` no Linux é sempre escuro), XWayland.
 - **Distros com glibc < 2.35** (Debian 11, Ubuntu 20.04, Mint antigo):
-  recusadas pelo piso derivado — o caminho nelas hoje é o tarball +
-  instalador por usuário, que não declara piso.
+  recusadas pelo piso derivado no `.deb`/`.rpm`, e o instalador por
+  usuário também recusa (sonda `getconf GNU_LIBC_VERSION` antes do
+  swap). Nelas não há caminho hoje, nem por pacote nem por instalador.
 - **Assinatura dos pacotes** (`.deb`/`.rpm` unsigned; o SHA256SUMS da
   release cobre a integridade, não a proveniência).
+
+## SteamOS, Steam Deck e sistemas imutáveis — passo manual (1.0)
+
+`/usr` é read-only nessa família, então `pacman`/AUR não é o caminho, e
+o instalador por usuário (`bun run install:tsuro -- --install`) exige
+Bun instalado. O caminho da 1.0 é manual, todo dentro do home, sem sudo
+e sem Bun:
+
+```sh
+mkdir -p ~/.local/share/tsurupdf ~/.local/share/applications \
+  ~/.local/share/icons/hicolor/512x512/apps
+tar -xJf TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz -C ~/.local/share/tsurupdf
+version=$(ls ~/.local/share/tsurupdf)
+cp "$HOME/.local/share/tsurupdf/$version/tsurupdf.png" \
+  ~/.local/share/icons/hicolor/512x512/apps/tsurupdf.png
+sed "s|^Exec=TsuruPDF %F$|Exec=\"$HOME/.local/share/tsurupdf/$version/TsuruPDF\" %F|" \
+  "$HOME/.local/share/tsurupdf/$version/tsurupdf.desktop" >~/.local/share/applications/tsurupdf.desktop
+```
+
+A receita é a mesma que o instalador faz, escrita à mão: o `.desktop`
+do usuário é o que o launcher lê, e o `Exec` absoluto é obrigatório
+porque o tarball traz `Exec=TsuruPDF` (nome no PATH). Medido num HOME
+temporário com o tarball real: `desktop-file-validate` sai 0 e o `Exec`
+aponta para binário executável. Nada é escrito fora de `~/.local/share`.
 
 ## Flatpak: avaliado, não construído
 
@@ -193,7 +218,6 @@ decidir com número:
 
 **Recomendação**: não construir Flatpak nesta rodada. Os `.deb`/`.rpm`
 cobrem a maior parte do mapa (Debian/Fedora/openSUSE + Arch já tinha);
-a família imutável roda o tarball hoje pelo instalador por usuário
-(`bun run install:tsuro -- --install`, sem sudo) — que é justamente o
-modelo que casa com sistema imutável, sem sandbox novo nem runtime de
-2 GB. Reavaliar Flatpak só se virar alvo de release com canal próprio.
+a família imutável roda o tarball hoje pela receita manual da seção
+acima (sem sudo, sem Bun, sem sandbox novo nem runtime de 2 GB).
+Reavaliar Flatpak só se virar alvo de release com canal próprio.
