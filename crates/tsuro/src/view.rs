@@ -8746,6 +8746,24 @@ mod tests {
             "dicas de item de segmentado: pager 2, zoom 4, o `seg` da barra da seleção, o seletor de tema (três) e o grupo de ferramenta (dois)"
         );
     }
+
+    /// O campo da barra é o único do kit com o glifo em `accent` (spec §5);
+    /// painel e paleta ficam em `muted`. Quem escolhe é o sítio, então o
+    /// guarda do tom mora aqui: trocar `Accent` por `Neutral` no
+    /// `search_field` da barra derruba este teste (não há outra asserção
+    /// sobre a cor do glifo em sítio nenhum — o catálogo só desenha).
+    #[test]
+    fn the_bar_search_field_keeps_its_accent_glyph() {
+        const VIEW: &str = include_str!("view.rs");
+        let at = VIEW
+            .find("crate::ui::field::search_field(")
+            .expect("o campo da barra chama o componente");
+        let site = &VIEW[at..(at + 1200).min(VIEW.len())];
+        assert!(
+            site.contains(concat!("Tone::", "Accent")),
+            "o campo da barra desenha o glifo em acento"
+        );
+    }
 }
 
 #[cfg(test)]
