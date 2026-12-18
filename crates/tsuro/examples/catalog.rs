@@ -84,6 +84,7 @@ fn page<'a>(
         menu_section(t),
         badge_section(t),
         tab_section(t),
+        strip_section(t),
         tooltip_section(t),
     ]
     .spacing(14)
@@ -643,6 +644,53 @@ fn tab_section(t: Tokens) -> Element<'static, Msg> {
         ]
         .spacing(10)
         .into(),
+    )
+}
+
+fn strip_section(t: Tokens) -> Element<'static, Msg> {
+    let close = |ink| {
+        iced::widget::button(text("×").size(13).line_height(16.0).color(ink))
+            .padding(Padding::from([4, 6]))
+            .style(kiri::ibtn_style(t, false))
+            .on_press(Msg::Nope)
+    };
+    let pill = |name: &'static str, surface: tsuro::ui::tab::Surface| {
+        let style = tsuro::ui::tab::label_style(surface);
+        let ink = if surface == tsuro::ui::tab::Surface::Active {
+            t.ink
+        } else {
+            t.muted
+        };
+        let label = text(tsuro::ui::tab::fit_label(name, surface))
+            .size(style.size)
+            .line_height(style.line_height)
+            .font(style.font())
+            .color(ink);
+        let close_ink = if surface == tsuro::ui::tab::Surface::Active {
+            t.muted
+        } else {
+            t.faint
+        };
+        tsuro::ui::tab::tab(
+            t,
+            row![label, close(close_ink)]
+                .spacing(4)
+                .align_y(Alignment::Center),
+        )
+        .preview(surface)
+        .view()
+    };
+    let strip = tsuro::ui::tab_strip::strip(t)
+        .push(pill("guia-folio.pdf", tsuro::ui::tab::Surface::Active))
+        .push(pill("sumario-folio.pdf", tsuro::ui::tab::Surface::Rest))
+        .push(pill("contrato-assinado.pdf", tsuro::ui::tab::Surface::Rest))
+        .view();
+    section(
+        t,
+        "Faixa de abas · pílula 26 + 4 de respiro, gap 4",
+        column![fit_cell(t, "três abas · a ativa em 600", strip)]
+            .spacing(10)
+            .into(),
     )
 }
 

@@ -193,7 +193,7 @@ pub fn chrome_height(session: &Session) -> f32 {
 
 /// Altura da faixa de abas (issue #40), reservada só com 2+ documentos.
 pub fn tab_strip_height() -> f32 {
-    kiri::Metrics::current().tab_strip_height()
+    crate::ui::tab_strip::spec(kiri::Metrics::current()).height
 }
 
 /// Papel do post-it (issue #30): amarelo fixo, como o marcador nota do
@@ -1749,16 +1749,16 @@ const TAB_DOT: f32 = 6.0;
 /// quando cabe.
 fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
     let body = kiri::text_style(kiri::TextKind::Body, false);
+    // O nome da aba ativa é 600; a conta mede o rótulo no peso em que ele é
+    // desenhado, senão a pílula cresce sem o orçamento saber.
+    let active = crate::ui::tab::Surface::Active;
     let name = ready
         .source
         .path()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut pill = crate::fit::width_px(
-        &crate::fit::fit(&name, kiri::TAB_NAME_MAX, body.size),
-        body.size,
-    );
+    let mut pill = crate::ui::tab::label_width(&crate::ui::tab::fit_label(&name, active), active);
     // O dot, quando o desenho o pinta.
     let items = if ready.marks_dirty() {
         pill += TAB_DOT;
@@ -1812,11 +1812,17 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
                     .style(kiri::bar_dot_style(t)),
             );
         }
+        // O nome da aba ativa é 600 na faixa e aqui: a pílula da barra é a
+        // mesma aba, então o peso vem do papel (`ui::tab::label_style`), não de
+        // um `true` local.
+        let name_surface = crate::ui::tab::Surface::Active;
+        let name_style = crate::ui::tab::label_style(name_surface);
         doc_row = doc_row.push(tip(
             t,
-            text(crate::fit::fit(&name, kiri::TAB_NAME_MAX, body.size))
-                .size(body.size)
-                .line_height(body.line_height)
+            text(crate::ui::tab::fit_label(&name, name_surface))
+                .size(name_style.size)
+                .line_height(name_style.line_height)
+                .font(name_style.font())
                 .color(t.ink),
             identity_tip(ready.source.path()),
             Position::Bottom,
@@ -5293,23 +5299,29 @@ fn disk_stale_row(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     .into()
 }
 
-/// Faixa de abas sob a toolbar (issue #40, spec §5): pílula de 26, raio 9,
-/// gap 4 e `TAB_STRIP_AIR` de respiro em cima e embaixo (faixa de 34 no macOS).
-/// A aba ativa leva `fill_1` e peso 600; as demais são transparentes com texto
-/// `label_2`. Só existe com 2+ abas ou com o Início por cima delas.
+/// Faixa de abas sob a toolbar (issue #40, spec §5): a tira e as medidas moram
+/// em `ui::tab_strip`, a pílula em `ui::tab`. Aqui ficam só o estado das abas e
+/// as mensagens. Só existe com 2+ abas ou com o Início por cima delas.
 fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
-    let mut strip = row![].spacing(4).align_y(Alignment::Center);
+    let mut line = crate::ui::tab_strip::strip(t);
     for (index, doc) in tabs.docs().iter().enumerate() {
-        let label = short_name(doc.source.path());
         let active = tabs.home().is_none() && index == tabs.active_index();
+        let surface = if active {
+            crate::ui::tab::Surface::Active
+        } else {
+            crate::ui::tab::Surface::Rest
+        };
+        let style = crate::ui::tab::label_style(surface);
+        let label = crate::ui::tab::fit_label(&short_name(doc.source.path()), surface);
         let name = tip(
             t,
-            button(styled(
-                label,
-                kiri::TextKind::Body,
-                active,
-                if active { t.ink } else { t.muted },
-            ))
+            button(
+                text(label)
+                    .size(style.size)
+                    .line_height(style.line_height)
+                    .font(style.font())
+                    .color(if active { t.ink } else { t.muted }),
+            )
             .padding(Padding::from([4, 8]))
             .style(kiri::ibtn_style(t, false))
             .on_press(Message::SelectTab(index)),
@@ -5334,46 +5346,23 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
             },
             Position::Bottom,
         );
-        // Padding de 1px: o hover dos botões não cobre a moldura.
-        strip = strip.push(
+        line = line.push(
             crate::ui::tab::tab(t, row![name, close].align_y(Alignment::Center))
                 .active(active)
                 .view(),
         );
     }
-    // Faixa de abas (issue #40): o grupo centra na janela como a pílula da
-    // barra e a faixa de comandos (CLA-73); com abas demais para a largura, as
-    // duas sobras vão a zero e a faixa volta a começar na borda.
-    container(
-        row![
-            Space::new().width(Length::Fill),
-            strip,
-            Space::new().width(Length::Fill)
-        ]
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(tab_strip_height()))
-    .padding(Padding::from([kiri::TAB_STRIP_AIR, 8.0]))
-    .align_y(Alignment::Center)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(t.chrome)),
-        ..container::Style::default()
-    })
-    .into()
+    line.view()
 }
 
-/// Nome na aba: elipse no meio como a pílula do documento (o fim — onde
-/// mora o `.pdf` e a versão — continua legível), medida pela fonte e não por
-/// contagem de caracteres: o orçamento é o mesmo `TAB_NAME_MAX` da pílula, então
-/// uma aba de glifas largas não estica a faixa (CLA-73).
+/// Nome na aba, sem o corte: o corte é do `ui::tab::fit_label`, que mede no
+/// peso em que o nome vai ser desenhado (o orçamento é o mesmo `TAB_NAME_MAX`
+/// da pílula, então uma aba de glifas largas não estica a faixa). O fim — onde
+/// moram o `.pdf` e a versão — continua legível pela elipse no meio (CLA-73).
 fn short_name(path: &std::path::Path) -> String {
-    let name = path
-        .file_name()
+    path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    let size = kiri::text_style(kiri::TextKind::Body, false).size;
-    crate::fit::fit(&name, kiri::TAB_NAME_MAX, size)
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// Painel de navegação (spec §5): cabeçalho de seção 11/14 w700 `label_3`,
@@ -7193,6 +7182,18 @@ mod tests {
     /// `command_group_budget`, lendo um documento de verdade: reservar demais
     /// (o trilho contado duas vezes) ou de menos move *este* centro para fora
     /// por metade do erro.
+    /// Largura da pílula da aba medida no render macOS de 1024 com o nome em
+    /// 400, mais o que a fonte cresce quando a ativa vira 600 — o mesmo delta
+    /// que o orçamento já paga (`ui::tab::label_width`), então os dois lados da
+    /// conta continuam falando da mesma pílula.
+    fn drawn_pill() -> f32 {
+        const MEASURED_REGULAR: f32 = 118.0;
+        let active = crate::ui::tab::Surface::Active;
+        let label = crate::ui::tab::fit_label("guia-folio.pdf", active);
+        MEASURED_REGULAR + crate::ui::tab::label_width(&label, active)
+            - crate::ui::tab::label_width(&label, crate::ui::tab::Surface::Rest)
+    }
+
     #[test]
     fn centered_lead_puts_the_group_on_the_window_axis() {
         use crate::kiri::{Metrics, Platform};
@@ -7327,7 +7328,7 @@ mod tests {
             let (_, pill_left, pill_room, _) = tab(mac, window, pill_budget);
             let (_, command_left, command_room, _) = command(mac, window, command_budget);
             for (name, left, room, drawn) in [
-                ("aba", pill_left, pill_room, DRAWN_PILL),
+                ("aba", pill_left, pill_room, drawn_pill()),
                 ("comandos", command_left, command_room, DRAWN_COMMAND),
             ] {
                 let center = left + drawn / 2.0;
@@ -7371,8 +7372,7 @@ mod tests {
         assert!(dirty.marks_dirty(), "a marcação deixa a pílula suja");
 
         // Onde o centro da pílula desenhada cai com o vão que o orçamento pede.
-        // `DRAWN_PILL` é a largura medida no render macOS de 1024.
-        const DRAWN_PILL: f32 = 118.0;
+        let drawn = drawn_pill();
         let center = |group: f32, drawn: f32| {
             let (left, right) = super::bar_pad(mac);
             let frame = (super::ROOT_PAD + left, super::ROOT_PAD + right);
@@ -7381,9 +7381,9 @@ mod tests {
                 super::centered_lead(1024.0, frame, before, group, 247.0, super::TAB_CENTER_GAP);
             frame.0 + before + shift + drawn / 2.0
         };
-        let clean_center = center(super::tab_pill_budget(&clean, mac), DRAWN_PILL);
+        let clean_center = center(super::tab_pill_budget(&clean, mac), drawn);
         // Com o dot, a linha desenha o dot e um vão a mais entre os itens.
-        let grown = DRAWN_PILL + super::TAB_DOT + super::DOC_ROW_GAP;
+        let grown = drawn + super::TAB_DOT + super::DOC_ROW_GAP;
         let dirty_center = center(super::tab_pill_budget(&dirty, mac), grown);
         assert!(
             (dirty_center - clean_center).abs() < 0.01,
@@ -8280,10 +8280,14 @@ mod tests {
     #[test]
     fn tab_label_keeps_ending_and_tip_has_path() {
         use super::{identity_tip, short_name};
+        use crate::ui::tab::{fit_label, Surface};
         use std::path::Path;
         assert_eq!(short_name(Path::new("/a/curto.pdf")), "curto.pdf");
         let long = "Contrato_de_Locacao_Comercial_v12_final_assinado.pdf";
-        let label = short_name(Path::new(&format!("/docs/{long}")));
+        let label = fit_label(
+            &short_name(Path::new(&format!("/docs/{long}"))),
+            Surface::Rest,
+        );
         assert!(label.contains('…'), "elipse no meio, não no fim");
         assert!(label.ends_with(".pdf"), "terminação intacta: {label}");
         let tip = identity_tip(Path::new(&format!("/docs/sub/{long}")));
@@ -8297,22 +8301,25 @@ mod tests {
     #[test]
     fn tab_label_budget_is_measured_for_wide_glyphs() {
         use super::short_name;
-        use crate::fit::width_px;
+        use crate::ui::tab::Surface;
         use std::path::Path;
-        let size = super::kiri::text_style(super::kiri::TextKind::Body, false).size;
+        let surface = Surface::Rest;
         // Nomes com escapes: o teste de glifas do chrome varre este arquivo e
         // exigiria uma face embutida para CJK e emoji.
         let cjk = "\u{6771}\u{4eac}\u{306e}\u{6587}\u{66f8}\u{306e}\u{66f8}\u{304d}\u{65b9}_2024_11_capitulo_final_revisado.pdf";
         let emoji = "Relatorio_\u{1f600}_2024_versao_final_aprovada.pdf";
         for name in ["Relatorio_de_Atividades_2024_final_v3.pdf", cjk, emoji] {
-            let label = short_name(Path::new(&format!("/docs/{name}")));
-            let width = width_px(&label, size);
+            let label = crate::ui::tab::fit_label(
+                &short_name(Path::new(&format!("/docs/{name}"))),
+                surface,
+            );
+            let width = crate::ui::tab::label_width(&label, surface);
             assert!(
                 width <= super::kiri::TAB_NAME_MAX + 0.5,
                 "{label} mede {width} px"
             );
             // Nome que não cabe vira elipse no meio com a cauda intacta.
-            let full = crate::fit::width_px(name, size);
+            let full = crate::ui::tab::label_width(name, surface);
             if full > super::kiri::TAB_NAME_MAX {
                 assert!(label.contains('…'), "{label} devia ter elipse");
             }
