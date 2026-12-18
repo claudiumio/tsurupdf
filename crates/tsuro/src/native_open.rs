@@ -403,6 +403,8 @@ mod tests {
             lang: tsuro::i18n::Lang::Pt,
             render_scale: 1.0,
             settings: Default::default(),
+            queued: Vec::new(),
+            warning: None,
         };
         assert!(!desktop.session.is_opening());
         let _ = desktop.update(Message::Session(SessionMessage::LoadingTick));

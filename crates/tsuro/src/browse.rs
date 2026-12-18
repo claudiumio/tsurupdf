@@ -134,7 +134,7 @@ fn read_recents_from(file: &Path) -> Vec<PathBuf> {
         if line.is_empty() {
             continue;
         }
-        let path = PathBuf::from(line);
+        let path = crate::positions::unescape_path(line);
         if !is_pdf(&path) {
             continue;
         }
@@ -156,7 +156,7 @@ pub fn save_recents(paths: &[PathBuf]) -> std::io::Result<()> {
     }
     let mut body = String::new();
     for path in paths.iter().take(RECENTS_CAP) {
-        body.push_str(&path.to_string_lossy());
+        body.push_str(&crate::positions::escape_path(path));
         body.push('\n');
     }
     crate::io_atomic::write_file(&file, body)
@@ -546,5 +546,34 @@ mod tests {
             assert!(!tmp.exists());
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Um recente com nome não-UTF-8 (válido no Linux) volta do arquivo com o
+    /// caminho intacto. Gravar com `to_string_lossy` troca os bytes por U+FFFD
+    /// e o recente passa a apontar para um arquivo que não existe.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_recent_survives_the_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+        let file = std::env::temp_dir().join(format!(
+            "tsuro-recents-nonutf8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let recent = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/relat\xf3rio.pdf".to_vec(),
+        ));
+        with_recents_path(file.clone(), || {
+            save_recents(std::slice::from_ref(&recent)).unwrap();
+            assert_eq!(
+                read_recents(),
+                vec![recent],
+                "o caminho volta byte a byte depois de reabrir o app"
+            );
+        });
+        let _ = std::fs::remove_file(&file);
     }
 }
