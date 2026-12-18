@@ -38,10 +38,10 @@ const MAX_RENDER_SIDE: u32 = 16_384;
 /// Teto de pixels RGBA (bytes = este valor × 4). 64M ≈ 256 MiB; A4 a 8× ≈ 32M.
 const MAX_RENDER_PIXELS: u32 = 64_000_000;
 
-/// Objetos de texto por página acima dos quais o texto não é extraído: o
-/// `text page` do Pdfium é tudo ou nada e, medido no stream denso do CLA-126,
-/// custa ~126 B por caractere. Página legítima, mesmo densa, fica em centenas
-/// de objetos; o teto deixa passar ~500 mil caracteres.
+/// Objetos de texto por página acima dos quais a página fica fora da busca.
+/// O `text page` do Pdfium é tudo ou nada e, medido no stream denso do
+/// CLA-126, custa ~126 B por caractere. Página legítima, mesmo densa, fica em
+/// centenas de objetos; o teto deixa passar ~500 mil caracteres.
 const MAX_TEXT_OBJECTS: usize = 10_000;
 
 /// Caracteres de uma página que ficam retidos, entre `plain` e glifos de 20 B:
@@ -1337,8 +1337,9 @@ fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer
     // ~126 B por caractere. Numa página gerada por máquina (stream denso, ~480
     // mil objetos de texto) montá-lo mede 2,9 GB de pico (CLA-126), e o
     // trabalho todo cai na worker, que segura os renders. Acima do teto a
-    // página fica sem texto — busca, seleção e cópia a pulam — em vez de
-    // arrastar o processo.
+    // página lê e pagina normalmente, mas **não é pesquisável**: a busca não
+    // tem texto dela, então um termo que só existe ali não aparece, sem aviso
+    // na tela (o `12+` do contador ainda não cobre isso).
     if text_objects(page) > MAX_TEXT_OBJECTS {
         return Ok(empty_layer(page_no));
     }
