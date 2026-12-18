@@ -56,7 +56,7 @@ The short way, with [Bun](https://bun.sh/):
 bun run install:tsuro -- --install
 ```
 
-It queries the latest [GitHub Release](https://github.com/claudiumio/tsuro-pdf/releases), downloads the artifact for your OS, and verifies the SHA-256. Without `--install` it only downloads. `--check` reports whether a newer version exists; `--version v0.6.0` pins a tag. On Linux, `--force` installs the per-user copy even when a distro package is present, and `--allow-unverified` accepts an artifact the release published without a SHA-256. If there is no release for your OS yet, the script prints the clone path and exits with code 1.
+It queries the latest [GitHub Release](https://github.com/claudiumio/tsuro-pdf/releases), downloads the artifact for your OS, and verifies the SHA-256. Without `--install` it only downloads. `--check` reports the installed version and whether a newer one exists (exit 0 when something is installed, even before a release carries an artifact for your OS); `--version v0.6.0` pins a tag. On Linux, `--force` installs the per-user copy even when a distro package is present, and `--allow-unverified` accepts an artifact the release published without a SHA-256. If there is no release for your OS yet, the script prints the clone path and exits with code 1.
 
 The app also checks on launch (Settings → About shows the state) and can install from there: on macOS the bundle is swapped in place and reopened; on Windows the NSIS installer runs silently after the app closes and reopens it.
 

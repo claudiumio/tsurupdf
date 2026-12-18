@@ -167,6 +167,51 @@ export function unverifiedAssetError(plan: InstallPlan, allowUnverified: boolean
   );
 }
 
+export type CheckReport = { lines: string[]; exitCode: number };
+
+export type CheckResolution = { plan: InstallPlan } | { error: PlanError };
+
+/**
+ * Saída do `--check`: a instalação local vem primeiro e decide o código de
+ * saída. Uma release sem artefato para este sistema é aviso, não erro, quando
+ * já existe instalação — antes ela escondia a versão instalada e saía 1.
+ */
+export function checkReport(
+  local: Installed,
+  resolution: CheckResolution | null,
+  triple: Triple,
+): CheckReport {
+  if (local.state === "unknown") {
+    return {
+      lines: [`Não foi possível ler a versão instalada: ${local.reason}`],
+      exitCode: 1,
+    };
+  }
+  if (local.state === "package") {
+    return {
+      lines: [
+        `Instalado pelo pacote do sistema: ${local.path}`,
+        "Atualize pelo gerenciador de pacotes (apt/dnf/pacman), não por este instalador.",
+      ],
+      exitCode: 0,
+    };
+  }
+  const installed = local.state === "installed" ? local.version : null;
+  const lines = [`Instalado: ${installed ?? "nenhum"}`];
+  if (!resolution || "error" in resolution) {
+    const error = resolution?.error;
+    lines.push(
+      error && (error.code === "no-release" || error.code === "missing-asset")
+        ? `Aviso: nenhuma release publica artefato para ${triple}; a checagem de versão nova não se aplica.`
+        : `Aviso: ${error?.message.split("\n")[0] ?? "release indisponível"} A checagem de versão nova não se aplica.`,
+    );
+    return { lines, exitCode: installed === null ? 1 : 0 };
+  }
+  lines.push(`Release: ${resolution.plan.tag}`);
+  lines.push(`Há versão nova: ${isNewer(resolution.plan.tag, installed) ? "sim" : "não"}`);
+  return { lines, exitCode: 0 };
+}
+
 export function normalizeTag(tag: string): string {
   return tag.trim().replace(/^v/i, "");
 }
