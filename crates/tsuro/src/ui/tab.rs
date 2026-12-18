@@ -122,10 +122,17 @@ mod tests {
             let rest = style(t, Surface::Rest)(&Theme::Light);
             assert!(matches!(rest.background, Some(Background::Color(c)) if c.a == 0.0));
             assert_eq!(rest.border.width, 0.0, "{theme:?}");
+            assert_eq!(rest.border.radius, radius(Radius::Tab).into(), "{theme:?}");
             assert_eq!(rest.text_color, Some(t.muted), "{theme:?}");
             let active = style(t, Surface::Active)(&Theme::Light);
             assert!(
                 matches!(active.background, Some(Background::Color(c)) if c == t.surface),
+                "{theme:?}"
+            );
+            assert_eq!(active.border.width, 0.0, "{theme:?}");
+            assert_eq!(
+                active.border.radius,
+                radius(Radius::Tab).into(),
                 "{theme:?}"
             );
             assert_eq!(active.text_color, Some(t.ink), "{theme:?}");
