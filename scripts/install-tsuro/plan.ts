@@ -43,8 +43,15 @@ export type Host =
 
 export type Installed =
   | { state: "installed"; version: string }
+  | { state: "package"; path: string }
   | { state: "absent" }
   | { state: "unknown"; reason: string };
+
+/** Piso de glibc do binário Linux: o CI compila em Ubuntu 24.04, mas o 1.0 sai em 2.35. */
+export const LINUX_GLIBC_FLOOR = "2.35";
+
+/** Loader dinâmico que todo binário glibc x86_64 usa; ausente em musl e em NixOS. */
+export const LINUX_GLIBC_LOADER = "/lib64/ld-linux-x86-64.so.2";
 
 export type InstallPlan = {
   tag: string;
@@ -102,13 +109,62 @@ export function hostError(host: Extract<Host, { ok: false }>): PlanError {
     return {
       code: "unsupported-host",
       message:
-        "Não há build para Linux neste instalador além de x86_64. Use o clone e o bundle local.",
+        "Não há build aarch64 Linux publicado, em nenhum canal: o artefato sai só para x86_64. " +
+        "Compilar do código também não resolve por este caminho — o bundle local é x86_64. " +
+        `Acompanhe: ${TRACKING_ISSUE}`,
     };
   }
   return {
     code: "unsupported-host",
     message: `Sistema não suportado (${host.platform}/${host.arch}).`,
   };
+}
+
+/** `2.39` >= `2.35`; compara parte a parte, sem float (`2.4` > `2.39` seria mentira). */
+export function glibcAtLeast(found: string, floor: string): boolean {
+  const a = found.split(".").map((n) => Number.parseInt(n, 10));
+  const b = floor.split(".").map((n) => Number.parseInt(n, 10));
+  if (a.some((n) => !Number.isFinite(n)) || b.some((n) => !Number.isFinite(n))) return false;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    if (x !== y) return x > y;
+  }
+  return true;
+}
+
+/**
+ * Motivo para recusar a instalação neste host, ou null se dá para instalar.
+ * Só o binário glibc x86_64 é publicado: musl (Alpine) e NixOS instalam o
+ * arquivo e depois não abrem nada, então a recusa acontece antes do swap.
+ */
+export function linuxRuntimeError(glibc: string | null, loaderPresent: boolean): string | null {
+  if (!glibc) {
+    return (
+      "Este sistema não usa glibc (musl/Alpine ou sem getconf GNU_LIBC_VERSION). " +
+      "O tarball Linux é dinâmico contra glibc e não abre aqui."
+    );
+  }
+  if (!glibcAtLeast(glibc, LINUX_GLIBC_FLOOR)) {
+    return `glibc ${glibc} neste sistema, e o binário exige ${LINUX_GLIBC_FLOOR} ou mais novo.`;
+  }
+  if (!loaderPresent) {
+    return (
+      `Falta ${LINUX_GLIBC_LOADER} (caso de NixOS, que guarda o loader no store). ` +
+      "O tarball não abre aqui."
+    );
+  }
+  return null;
+}
+
+/** `true` quando o plano não tem digest nem sidecar e a plataforma exige conferência. */
+export function unverifiedAssetError(plan: InstallPlan, allowUnverified: boolean): string | null {
+  if (allowUnverified || plan.os === "macos") return null;
+  if (plan.digest || plan.checksumUrl) return null;
+  return (
+    `O artefato ${plan.assetName} veio sem SHA-256 (nem digest nem .sha256 na release). ` +
+    "Sem conferência o instalador não instala; passe --allow-unverified se aceitar o risco."
+  );
 }
 
 export function normalizeTag(tag: string): string {
@@ -247,13 +303,19 @@ export function checksumSidecar(release: GhRelease, assetName: string): GhAsset 
   );
 }
 
-export function noReleaseError(): PlanError {
+export function noReleaseError(os: "macos" | "windows" | "linux" = "macos"): PlanError {
+  const build =
+    os === "linux"
+      ? "No Linux, depois do clone: cargo build --release -p tsuro && ./scripts/bundle-linux.sh (precisa de xz-utils e python3-pil)"
+      : os === "windows"
+        ? "No Windows, depois do clone: cargo build --release -p tsuro && powershell -File scripts/bundle-windows.ps1"
+        : "No Mac, depois do clone: cargo build --release -p tsuro && ./scripts/bundle-macos.sh";
   return {
     code: "no-release",
     message: [
       "Ainda não há GitHub Release para este sistema.",
       `git clone ${CLONE_URL}`,
-      "No Mac, depois do clone: cargo build --release -p tsuro && ./scripts/bundle-macos.sh",
+      build,
       `Acompanhe: ${TRACKING_ISSUE}`,
     ].join("\n"),
   };
@@ -278,7 +340,7 @@ export function planFromRelease(
     return { error: hostError(host) };
   }
   if (!release || !release.tag_name) {
-    return { error: noReleaseError() };
+    return { error: noReleaseError(host.os) };
   }
   const asset = selectAsset(release, host.triple);
   if (!asset) {
@@ -293,7 +355,7 @@ export function planFromRelease(
     return {
       error: {
         code: "missing-asset",
-        message: `A release ${release.tag_name} não tem artefato para ${host.triple}.\n${noReleaseError().message}`,
+        message: `A release ${release.tag_name} não tem artefato para ${host.triple}.\n${noReleaseError(host.os).message}`,
       },
     };
   }

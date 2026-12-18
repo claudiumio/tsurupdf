@@ -2,12 +2,13 @@
 /**
  * Instalador provisório do TsuruPDF (Bun). Não entra no .app.
  *
- * Flags (inglês): --check  --install  --version v0.2.0
+ * Flags (inglês): --check  --install  --version v0.2.0  --nightly  --force  --allow-unverified
  * Mensagens: português.
  *
  * Windows, quando o NSIS existir: `setup.exe /S` (CurrentUser).
  * Linux: extrai o tarball para o XDG_DATA_HOME do usuário (sem sudo).
  */
+import { existsSync } from "node:fs";
 import {
   access,
   lstat,
@@ -30,11 +31,14 @@ import {
   isTranslocated,
   LINUX_APP_DEST,
   listsSubkey,
+  LINUX_GLIBC_LOADER,
+  linuxRuntimeError,
   MAC_APP_DEST,
   noNightlyError,
   parseSha256File,
   pickNightlyRelease,
   planFromRelease,
+  unverifiedAssetError,
   versionFromDesktopEntry,
   versionFromInfoPlist,
   versionFromRegQuery,
@@ -50,15 +54,25 @@ type Args = {
   install: boolean;
   version?: string;
   nightly: boolean;
+  force: boolean;
+  allowUnverified: boolean;
 };
 
 function parseArgs(argv: string[]): Args | { error: string } {
-  const args: Args = { check: false, install: false, nightly: false };
+  const args: Args = {
+    check: false,
+    install: false,
+    nightly: false,
+    force: false,
+    allowUnverified: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--check") args.check = true;
     else if (a === "--install") args.install = true;
     else if (a === "--nightly") args.nightly = true;
+    else if (a === "--force") args.force = true;
+    else if (a === "--allow-unverified") args.allowUnverified = true;
     else if (a === "--version" || a.startsWith("--version=")) {
       const value = a.includes("=") ? a.slice("--version=".length) : argv[++i];
       if (!value) return { error: "Passe uma tag em --version, por exemplo --version v0.2.0." };
@@ -81,11 +95,13 @@ function parseArgs(argv: string[]): Args | { error: string } {
 function help(): string {
   return [
     "Uso: bun run install:tsuro -- [--check | --install] [--version vX.Y.Z | --nightly]",
-    "  (padrão)   baixa o artefato estável, confere SHA-256 se houver, não instala",
+    "  (padrão)   baixa o artefato estável, confere o SHA-256, não instala",
     "  --check    só diz se a release é mais nova que a instalação",
     "  --install  copia para /Applications (Mac), corre o NSIS /S (Windows) ou extrai o tarball (Linux)",
     "  --version  pin a uma tag em vez de /releases/latest",
     "  --nightly  canal instável: a maior versão publicada com -nightly.",
+    "  --force    instala no escopo do usuário mesmo com o pacote do sistema instalado",
+    "  --allow-unverified  aceita artefato sem SHA-256 na release (Linux/Windows)",
   ].join("\n");
 }
 
@@ -142,15 +158,62 @@ function linuxDataDir(): string {
   return process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
 }
 
-async function installedOnLinux(): Promise<Installed> {
+/** `.desktop` do pacote (deb/rpm/Arch) — caminho do sistema, não do usuário. */
+const LINUX_SYSTEM_DESKTOP = "/usr/share/applications/tsurupdf.desktop";
+
+function linuxPathDirs(): string[] {
+  return (process.env.PATH ?? "").split(":");
+}
+
+/**
+ * Instalação de pacote: o `.desktop` do sistema ou um `tsurupdf` no PATH.
+ * O instalador escreve em `$XDG_DATA_HOME`, que tem precedência no launcher:
+ * instalar por cima sombreia o pacote e o usuário fica com dois TsuruPDF.
+ */
+export async function packageManagedLinux(
+  systemDesktop = LINUX_SYSTEM_DESKTOP,
+  pathDirs = linuxPathDirs(),
+): Promise<string | null> {
+  if (existsSync(systemDesktop)) return systemDesktop;
+  for (const dir of pathDirs) {
+    if (!dir) continue;
+    const candidate = join(dir, "tsurupdf");
+    try {
+      await lstat(candidate);
+      return candidate;
+    } catch {
+      // não está neste diretório do PATH
+    }
+  }
+  return null;
+}
+
+/** Glibc do host (`glibc 2.39` → `2.39`), ou null quando `getconf` não responde. */
+export function hostGlibcVersion(): string | null {
+  try {
+    const out = Bun.spawnSync(["getconf", "GNU_LIBC_VERSION"]);
+    if (out.exitCode !== 0) return null;
+    return /(\d+\.\d+)/.exec(out.stdout.toString())?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function installedOnLinux(
+  systemDesktop = LINUX_SYSTEM_DESKTOP,
+  pathDirs = linuxPathDirs(),
+): Promise<Installed> {
   const desktop = join(linuxDataDir(), "applications", "tsurupdf.desktop");
   let body: string;
   try {
     body = await readFile(desktop, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
-    const message = err instanceof Error ? err.message : String(err);
-    return { state: "unknown", reason: `Não consegui ler ${desktop} (${message})` };
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      const message = err instanceof Error ? err.message : String(err);
+      return { state: "unknown", reason: `Não consegui ler ${desktop} (${message})` };
+    }
+    const managed = await packageManagedLinux(systemDesktop, pathDirs);
+    return managed ? { state: "package", path: managed } : { state: "absent" };
   }
   const version = versionFromDesktopEntry(body);
   return version
@@ -271,6 +334,18 @@ async function run(cmd: string[], cwd?: string): Promise<void> {
   }
 }
 
+/** Igual a `run`, mas sem herdar stderr: a mensagem do comando importa. */
+async function runCaptured(cmd: string[]): Promise<{ code: number; stderr: string }> {
+  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
+  const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+  return { code, stderr };
+}
+
+function lastLine(text: string): string {
+  const lines = text.trim().split(/\r?\n/).filter((l) => l.trim() !== "");
+  return lines.at(-1) ?? "sem saída";
+}
+
 async function findApp(root: string): Promise<string> {
   const glob = new Bun.Glob("**/TsuruPDF.app");
   for await (const match of glob.scan({ cwd: root, onlyFiles: false })) {
@@ -308,10 +383,26 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Versão embutida no nome do asset (`TsuruPDF-<versão>-<triple>.tar.xz`). */
+/**
+ * Versão embutida no nome do asset (`TsuruPDF-<versão>-<triple>.tar.xz`).
+ * A versão vira nome de pasta dentro do destino, então só entra o formato que
+ * o release publica: `0.9.1` ou `0.9.1-nightly.20261213.7`. Qualquer outra
+ * coisa (`../`, caminho absoluto) é recusada antes de virar caminho.
+ */
 export function linuxVersionFromAsset(assetName: string): string | null {
   const match = /^TsuruPDF-(.+)-x86_64-unknown-linux-gnu\.tar\.xz$/.exec(assetName);
-  return match?.[1] ?? null;
+  const version = match?.[1];
+  return version && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/.test(version) ? version : null;
+}
+
+/**
+ * `tar -xJf` sem xz-utils sai com "xz: Cannot exec" e o usuário só vê um
+ * código de tar; a mensagem nomeia o pacote que falta.
+ */
+export function tarFailureMessage(code: number, stderr: string): string {
+  return /xz/i.test(stderr)
+    ? "O tarball é .tar.xz e este sistema não extraiu com xz: instale xz-utils (xz no Arch) e rode de novo."
+    : `tar -xJf saiu com ${code}: ${lastLine(stderr)}`;
 }
 
 /** Cita um valor de Exec= (Desktop Entry Spec: aspas escapam `"$`¥ e `\`). */
@@ -364,7 +455,8 @@ async function installLinuxLocked(
   // nova é derivada da versão do plano, nunca da ordem de um readdir.
   const stage = await mkdtemp(join(dest, ".install-"));
   try {
-    await run(["tar", "-xJf", tarball, "-C", stage]);
+    const tar = await runCaptured(["tar", "-xJf", tarball, "-C", stage]);
+    if (tar.code !== 0) throw new Error(tarFailureMessage(tar.code, tar.stderr));
     const stagedApp = join(stage, `TsuruPDF-${version}`);
     const bin = join(stagedApp, "TsuruPDF");
     try {
@@ -430,11 +522,6 @@ async function installLinuxLocked(
       await rm(appDir, { recursive: true, force: true });
       await rename(stagedApp, appDir);
     }
-    for (const entry of await readdir(dest)) {
-      if (entry.startsWith("TsuruPDF-") && entry !== `TsuruPDF-${version}`) {
-        await rm(join(dest, entry), { recursive: true, force: true });
-      }
-    }
     // O tarball traz o ícone; ele vai para hicolor por usuário e o .desktop
     // aponta para o arquivo instalado (nome temático continua absoluto).
     const iconSrc = join(appDir, "tsurupdf.png");
@@ -450,9 +537,21 @@ async function installLinuxLocked(
     if (!/^X-TsuruPDF-Version=/m.test(desktop)) {
       desktop += `\nX-TsuruPDF-Version=${version}\n`;
     }
+    // O .desktop novo entra ANTES de remover as pastas antigas, por rename
+    // atômico de um temporário: o entry visível nunca aponta para um binário
+    // que já não existe. Na ordem inversa (remover e depois escrever) havia
+    // uma janela em que o launcher chamava um caminho removido.
     const appsDir = join(dataDir, "applications");
     await mkdir(appsDir, { recursive: true });
-    await writeFile(join(appsDir, "tsurupdf.desktop"), desktop);
+    const desktopPath = join(appsDir, "tsurupdf.desktop");
+    const desktopTmp = join(appsDir, `.tsurupdf.desktop.${process.pid}.tmp`);
+    await writeFile(desktopTmp, desktop);
+    await rename(desktopTmp, desktopPath);
+    for (const entry of await readdir(dest)) {
+      if (entry.startsWith("TsuruPDF-") && entry !== `TsuruPDF-${version}`) {
+        await rm(join(dest, entry), { recursive: true, force: true });
+      }
+    }
     console.log(`Instalado em ${appDir}`);
   } finally {
     await rm(stage, { recursive: true, force: true }).catch(() => undefined);
@@ -498,11 +597,48 @@ async function main() {
       console.error(`Release: ${plan.tag}`);
       process.exit(1);
     }
+    if (local.state === "package") {
+      console.log(`Instalado pelo pacote do sistema: ${local.path}`);
+      console.log(`Release: ${plan.tag}`);
+      console.log("Atualize pelo gerenciador de pacotes (apt/dnf/pacman), não por este instalador.");
+      return;
+    }
     const installed = local.state === "installed" ? local.version : null;
     console.log(`Instalado: ${installed ?? "nenhum"}`);
     console.log(`Release: ${plan.tag}`);
     console.log(`Há versão nova: ${isNewer(plan.tag, installed) ? "sim" : "não"}`);
     return;
+  }
+
+  // Artefato sem SHA-256 não instala por padrão: Linux e Windows são o que
+  // este instalador baixa da rede, e um arquivo não conferido é o risco que a
+  // flag explícita assume. macOS mantém o comportamento do DMG notarizado.
+  const unverified = unverifiedAssetError(plan, parsed.allowUnverified);
+  if (unverified) {
+    console.error(unverified);
+    process.exit(1);
+  }
+
+  if (plan.os === "linux") {
+    if (parsed.install && !parsed.force) {
+      const managed = await packageManagedLinux();
+      if (managed) {
+        console.error(
+          `TsuruPDF já está instalado pelo pacote do sistema (${managed}). ` +
+            "Atualize pelo gerenciador de pacotes. " +
+            "Passe --force para instalar a cópia por usuário, que sombreia o pacote no launcher.",
+        );
+        process.exit(1);
+      }
+    }
+    if (parsed.install) {
+      // O tarball é dinâmico contra glibc; musl e NixOS extraem e não abrem.
+      const runtime = linuxRuntimeError(hostGlibcVersion(), existsSync(LINUX_GLIBC_LOADER));
+      if (runtime) {
+        console.error(`${runtime} Nada foi instalado; use o pacote da distro ou compile localmente.`);
+        process.exit(1);
+      }
+    }
   }
 
   console.log(`Release ${plan.tag} → ${plan.assetName}`);
