@@ -2406,7 +2406,9 @@ impl Tabs {
         ready.viewport = self.active().viewport;
         let before = self.chrome_rows();
         self.pending = None;
-        self.open_error = None;
+        // O aviso da faixa fica: `begin_open` já limpa a cada abertura nova, e
+        // limpar aqui apagava a falha de um arquivo da fila assim que o
+        // seguinte abria (`a.pdf missing.pdf b.pdf` ficava sem o aviso).
         self.home = None;
         self.docs.push(ready);
         self.active = self.docs.len() - 1;
@@ -5255,9 +5257,10 @@ impl Session {
                 // Linux troca de verdade e no escopo do usuário: `xdg-mime`
                 // escreve em `~/.config/mimeapps.list` (sem root). O Sobre
                 // continua abrindo com o comando à mão, para o caso de o
-                // gerenciador de arquivos ignorar o palpite (L50).
+                // gerenciador de arquivos ignorar o palpite ou de o
+                // `tsurupdf.desktop` não estar instalado (L50).
                 #[cfg(target_os = "linux")]
-                set_default_reader();
+                let _ = set_default_reader();
                 // Windows bloqueia troca silenciosa de padrão (UserChoice com
                 // hash); no macOS a troca é do usuário no Finder (a ponte em
                 // `native_open` só recebe os arquivos). Nos dois casos o
@@ -8078,16 +8081,102 @@ fn open_default_apps_settings() {
         .spawn();
 }
 
+/// Id do desktop entry que o bundle instala.
+#[cfg(target_os = "linux")]
+const DESKTOP_ID: &str = "tsurupdf.desktop";
+
+#[cfg(all(target_os = "linux", test))]
+thread_local! {
+    /// Diretórios de busca trocados no teste: o `~/.local/share` da máquina que
+    /// roda não decide o resultado nem recebe escrita.
+    static READER_DIRS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Troca os diretórios de busca do `.desktop` durante `f` (só teste).
+#[cfg(all(target_os = "linux", test))]
+fn with_reader_dirs<R>(dirs: Vec<PathBuf>, f: impl FnOnce() -> R) -> R {
+    let previous = READER_DIRS.with(|slot| slot.borrow_mut().replace(dirs));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    READER_DIRS.with(|slot| *slot.borrow_mut() = previous);
+    match result {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Roda `f` como se nenhum `tsurupdf.desktop` estivesse instalado (só teste).
+#[cfg(all(test, target_os = "linux"))]
+fn no_installed_desktop_entry<R>(f: impl FnOnce() -> R) -> R {
+    with_reader_dirs(Vec::new(), f)
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+fn no_installed_desktop_entry<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Onde um `tsurupdf.desktop` instalado pode estar, na ordem do XDG: dados do
+/// usuário, dados do sistema (incluindo o runtime do Flatpak).
+#[cfg(target_os = "linux")]
+fn desktop_entry_dirs() -> Vec<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dirs) = READER_DIRS.with(|slot| slot.borrow().clone()) {
+            return dirs;
+        }
+    }
+    let mut dirs = Vec::new();
+    match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        Some(home) => dirs.push(PathBuf::from(home).join("applications")),
+        None => {
+            if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+                dirs.push(PathBuf::from(home).join(".local/share/applications"));
+            }
+        }
+    }
+    match std::env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty()) {
+        Some(list) => {
+            dirs.extend(std::env::split_paths(&list).map(|dir| dir.join("applications")));
+        }
+        None => {
+            dirs.push(PathBuf::from("/usr/local/share/applications"));
+            dirs.push(PathBuf::from("/usr/share/applications"));
+        }
+    }
+    dirs.push(PathBuf::from("/app/share/applications"));
+    dirs
+}
+
+/// Primeiro `.desktop` instalado. Sem ele o `xdg-mime` gravaria no
+/// `mimeapps.list` uma associação para um id que não existe, e o gerenciador
+/// de arquivos ficaria com um padrão quebrado.
+#[cfg(target_os = "linux")]
+fn find_desktop_entry(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(DESKTOP_ID))
+        .find(|path| path.is_file())
+}
+
 /// Leitor padrão no Linux pelo próprio sistema (`xdg-mime`, escopo do
 /// usuário: `~/.config/mimeapps.list`, sem root). Fire-and-forget, como os
 /// Ajustes do SO: a linha do Sobre é o caminho manual (L50).
 #[cfg(target_os = "linux")]
-fn set_default_reader() {
-    let _ = std::process::Command::new("xdg-mime")
-        .args(["default", "tsurupdf.desktop", "application/pdf"])
+fn default_reader_command() -> std::process::Command {
+    let mut command = std::process::Command::new("xdg-mime");
+    command
+        .args(["default", DESKTOP_ID, "application/pdf"])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn set_default_reader() -> bool {
+    if find_desktop_entry(&desktop_entry_dirs()).is_none() {
+        return false;
+    }
+    default_reader_command().spawn().is_ok()
 }
 
 /// Abre os Ajustes do macOS na tela Arquivos e Pastas (o prompt do TCC não
@@ -14134,7 +14223,65 @@ mod tests {
             assert_eq!(pending.path(), Path::new("/tmp/ultimo.pdf"));
             let notice = tabs.open_error.clone().expect("a falha fica na faixa");
             assert!(notice.contains("nao-abre.pdf"), "{notice}");
+            // O último da fila abre: entrar a aba nova não pode apagar o aviso
+            // do arquivo que falhou no mesmo lote.
+            let Some(mut last) = sample_ready() else {
+                return;
+            };
+            last.source = OpenSource::Path(PathBuf::from("/tmp/ultimo.pdf"));
+            let _ = session.finish_open(Ok(last));
+            let Session::Ready(tabs) = &session else {
+                panic!("o terceiro abriu: {session:?}");
+            };
+            assert_eq!(tabs.len(), 2, "duas abas abertas");
+            let notice = tabs
+                .open_error
+                .clone()
+                .expect("o aviso sobrevive à aba nova");
+            assert!(notice.contains("nao-abre.pdf"), "{notice}");
         });
+    }
+
+    /// O `.desktop` do bundle autoriza o `xdg-mime`: sem ele instalado o
+    /// `mimeapps.list` ganharia um id que não existe (L50). A busca roda sobre
+    /// diretórios temporários — o `~/.local/share` da máquina não é tocado.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_default_reader_needs_an_installed_desktop_entry() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("tsuro-desktop-{}-{stamp}", std::process::id()));
+        let empty = root.join("sem-entrada");
+        let installed = root.join("com-entrada");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        assert_eq!(find_desktop_entry(&[empty.clone()]), None);
+        assert!(
+            !with_reader_dirs(vec![empty.clone()], set_default_reader),
+            "sem `.desktop` instalado nada é registrado"
+        );
+        std::fs::write(
+            installed.join(DESKTOP_ID),
+            "[Desktop Entry]\nName=TsuruPDF\n",
+        )
+        .unwrap();
+        assert_eq!(
+            find_desktop_entry(&[empty.clone(), installed.clone()]),
+            Some(installed.join(DESKTOP_ID)),
+            "pula o diretório sem o arquivo"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        // O comando montado é o do XDG: `xdg-mime default <id> <mime>`.
+        assert_eq!(
+            default_reader_command()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["default", DESKTOP_ID, "application/pdf"]
+        );
     }
 
     /// "Abrir outro" na tela de erro: com o seletor que não abriu, o clique
@@ -14363,13 +14510,15 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn set_default_reader_on_home_opens_about_and_closes_settings() {
-        let mut session = Session::empty();
-        apply(&mut session, Message::ToggleSettings);
-        apply(&mut session, Message::SetDefaultReader);
-        assert!(!session.settings().open);
-        assert!(matches!(&session, Session::Empty(home) if home.about_open));
-        apply(&mut session, Message::ClosePrintDialog);
-        assert!(matches!(&session, Session::Empty(home) if !home.about_open));
+        no_installed_desktop_entry(|| {
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::SetDefaultReader);
+            assert!(!session.settings().open);
+            assert!(matches!(&session, Session::Empty(home) if home.about_open));
+            apply(&mut session, Message::ClosePrintDialog);
+            assert!(matches!(&session, Session::Empty(home) if !home.about_open));
+        });
     }
 
     #[test]
@@ -15477,11 +15626,11 @@ mod tests {
             };
             assert_eq!(tabs.settings.update, UpdateState::Current);
             #[cfg(not(target_os = "windows"))]
-            {
+            no_installed_desktop_entry(|| {
                 apply(&mut session, Message::SetDefaultReader);
                 assert!(active_ready(&session).about_open);
                 assert!(!session.settings().open);
-            }
+            });
         });
         let _ = std::fs::remove_file(prefs);
     }

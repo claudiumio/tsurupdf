@@ -49,12 +49,22 @@ where
     I: IntoIterator<Item = std::ffi::OsString>,
 {
     let mut paths: Vec<PathBuf> = Vec::new();
+    // `--` fecha as opções: o que vem depois é arquivo, mesmo que comece com
+    // hífen (`tsurupdf -- --help`). Sem isso o separador em si virava caminho e
+    // a faixa de abas dizia "Falha ao abrir --".
+    let mut only_paths = false;
     for arg in args {
-        if arg == "-h" || arg == "--help" {
-            return Cli::Help;
-        }
-        if arg == "-V" || arg == "--version" {
-            return Cli::Version;
+        if !only_paths {
+            if arg == "--" {
+                only_paths = true;
+                continue;
+            }
+            if arg == "-h" || arg == "--help" {
+                return Cli::Help;
+            }
+            if arg == "-V" || arg == "--version" {
+                return Cli::Version;
+            }
         }
         paths.push(PathBuf::from(arg));
     }
@@ -89,14 +99,41 @@ fn no_display() -> &'static str {
     )
 }
 
+/// Texto do pânico (o `expect` do iced/winit carrega `String`).
+#[cfg(target_os = "linux")]
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default()
+}
+
+/// O pânico é a conexão com a sessão gráfica? Só o que o `iced_winit` levanta
+/// ao criar o event loop conta: X morto, Wayland sem compositor, nenhuma
+/// variável de display. Qualquer outro pânico segue o caminho normal (L33).
+#[cfg(target_os = "linux")]
+fn is_display_failure(text: &str) -> bool {
+    const SIGNS: [&str; 4] = [
+        "XOpenDisplayFailed",
+        "WaylandError(Connection",
+        "neither WAYLAND_DISPLAY",
+        "Create event loop: Os(",
+    ];
+    SIGNS.iter().any(|sign| text.contains(sign))
+}
+
 /// `catch_unwind` em volta do `run`: o iced/winit panica ao abrir a conexão
-/// com um X morto (exit 101, sem mensagem). Aqui a plataforma só falha por
-/// isso, então a linha explica e o código sai 1 (L33).
+/// com um X morto (exit 101, sem mensagem). Só esse pânico vira a linha
+/// amigável e o código 1; os outros voltam a subir como sempre.
 #[cfg(target_os = "linux")]
 fn run_guarded(session: Session) -> iced::Result {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(session))) {
         Ok(result) => result,
-        Err(_) => {
+        Err(payload) => {
+            if !is_display_failure(panic_text(&*payload)) {
+                std::panic::resume_unwind(payload);
+            }
             eprintln!("{}", no_display());
             std::process::exit(1);
         }
@@ -218,6 +255,43 @@ mod tests {
         assert_eq!(parse_args(args(&["--version"])), Cli::Version);
         assert_eq!(parse_args(args(&["-V"])), Cli::Version);
         assert_eq!(parse_args(args(&["a.pdf", "--help"])), Cli::Help);
+    }
+
+    /// `--` separa opções de arquivos: o separador não é caminho e o que vem
+    /// depois é arquivo mesmo com hífen.
+    #[test]
+    fn the_double_dash_ends_the_options() {
+        assert_eq!(
+            parse_args(args(&["--", "a.pdf", "-h"])),
+            Cli::Run(vec![PathBuf::from("a.pdf"), PathBuf::from("-h")])
+        );
+        assert_eq!(
+            parse_args(args(&["a.pdf", "--"])),
+            Cli::Run(vec![PathBuf::from("a.pdf")])
+        );
+        assert_eq!(parse_args(args(&["--"])), Cli::Run(Vec::new()));
+        assert_eq!(
+            parse_args(args(&["--", "--help"])),
+            Cli::Run(vec![PathBuf::from("--help")])
+        );
+    }
+
+    /// O guard só trata como falta de display o pânico do `iced_winit` ao abrir
+    /// o event loop; qualquer outro pânico continua subindo (L33).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_event_loop_panic_reads_as_a_missing_display() {
+        let dead_x = r#"Create event loop: Os(OsError { line: 788, file: "/winit/src/platform_impl/linux/mod.rs", error: XNotSupported(XOpenDisplayFailed) })"#;
+        let no_vars = r#"Create event loop: Os(OsError { line: 765, file: "/winit/src/platform_impl/linux/mod.rs", error: Misc("neither WAYLAND_DISPLAY nor WAYLAND_SOCKET nor DISPLAY is set.") })"#;
+        let no_compositor = r#"Create event loop: Os(OsError { line: 89, file: "/winit/src/platform_impl/linux/wayland/event_loop/mod.rs", error: WaylandError(Connection(NoCompositor)) })"#;
+        assert!(super::is_display_failure(dead_x));
+        assert!(super::is_display_failure(no_vars));
+        assert!(super::is_display_failure(no_compositor));
+        assert!(
+            !super::is_display_failure("index out of bounds: the len is 3 but the index is 7"),
+            "bug de verdade não vira 'sem display'"
+        );
+        assert!(!super::is_display_failure(""));
     }
 
     /// Nome de arquivo não-UTF-8 é válido no Linux: vira caminho, não panic
