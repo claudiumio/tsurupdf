@@ -16,8 +16,9 @@ on:
         required: false
         default: ""
 
+# Só o publish escreve (tag e release); os builds rodam com leitura.
 permissions:
-  contents: write
+  contents: read
 
 # Uma release por vez: o gate decide, mas só o publish cria a tag.
 concurrency:
@@ -69,6 +70,12 @@ jobs:
             echo "::notice::$TAG já está publicada; nada a fazer."
           else
             PUBLISH=true
+            # A nota é escrita no repositório e o publish morre sem ela depois de
+            # três builds de OS: confere no gate, onde a falha custa 30 s.
+            if [ ! -f "docs/releases/$TAG.md" ]; then
+              echo "::error::falta docs/releases/$TAG.md — a nota da release é escrita no repositório."
+              exit 1
+            fi
           fi
 
           {
@@ -213,6 +220,8 @@ jobs:
     needs: [gate, macos, windows]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       SIGNED: ${{ needs.windows.outputs.signed }}
     steps:
