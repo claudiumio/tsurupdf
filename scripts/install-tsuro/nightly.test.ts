@@ -45,6 +45,7 @@ const canSpawnStubGh = hasBash && process.platform !== "win32";
 
 const mac = { ok: true as const, triple: "aarch64-apple-darwin" as const, os: "macos" as const };
 const win = { ok: true as const, triple: "x86_64-pc-windows-msvc" as const, os: "windows" as const };
+const linux = { ok: true as const, triple: "x86_64-unknown-linux-gnu" as const, os: "linux" as const };
 
 const nightlyList = JSON.parse(
   readFileSync(join(fixtures, "list-nightly.json"), "utf8"),
@@ -374,6 +375,18 @@ describe("publish do nightly", () => {
       join(artifacts, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe"),
       "exe",
     );
+    writeFileSync(
+      join(artifacts, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-unknown-linux-gnu.tar.xz"),
+      "tarball",
+    );
+    writeFileSync(
+      join(artifacts, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.deb"),
+      "deb",
+    );
+    writeFileSync(
+      join(artifacts, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.rpm"),
+      "rpm",
+    );
     return { root: stub.root, artifacts, out, stub };
   }
 
@@ -392,7 +405,7 @@ describe("publish do nightly", () => {
     });
   }
 
-  test.skipIf(!hasBash)("cria draft, sobe os dois sistemas e publica por último", () => {
+  test.skipIf(!hasBash)("cria draft, sobe os três sistemas e publica por último", () => {
     const f = fixture();
     try {
       const run = publish(f);
@@ -402,9 +415,12 @@ describe("publish do nightly", () => {
         "SHA256SUMS",
         "TsuruPDF-0.9.1-nightly.20261213.49-aarch64-apple-darwin.dmg",
         "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe",
+        "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-unknown-linux-gnu.tar.xz",
+        "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.deb",
+        "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.rpm",
       ]);
       const sums = readFileSync(join(f.out, "SHA256SUMS"), "utf8").trim().split("\n");
-      expect(sums).toHaveLength(2);
+      expect(sums).toHaveLength(5);
 
       const log = readFileSync(f.stub.ghLog, "utf8");
       expect(log).toContain("release create");
@@ -520,11 +536,12 @@ describe("instalador no canal nightly", () => {
     expect(pickNightlyRelease([])).toBeNull();
   });
 
-  test("plano nightly usa o DMG e o NSIS da própria versão", () => {
+  test("plano nightly usa o DMG, o NSIS e o tarball da própria versão", () => {
     const release = nightlyRelease();
     for (const [host, name] of [
       [mac, "TsuruPDF-0.9.1-nightly.20261213.49-aarch64-apple-darwin.dmg"],
       [win, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe"],
+      [linux, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-unknown-linux-gnu.tar.xz"],
     ] as const) {
       const result = planFromRelease(release, host);
       if (!("plan" in result)) throw new Error("nightly ficou sem plano");

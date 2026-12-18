@@ -29,6 +29,7 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 - `cargo run -p tsuro -- public/samples/guia-folio.pdf` — manual check
 - `./scripts/bundle-macos.sh` — macOS `.app`
 - `powershell -File scripts/bundle-windows.ps1` — NSIS CurrentUser
+- `./scripts/bundle-linux.sh` — Linux tarball (`TsuruPDF-{versão}-x86_64-unknown-linux-gnu.tar.xz`, binário + `libpdfium.so` ao lado)
 - `bun run install:tsuro` — instalador provisório (GitHub Releases)
 - `bun run install:tsuro -- --nightly` — canal instável (maior prerelease `-nightly.`)
 - `bun run test:install` — plano de install e nightly (fixtures, sem rede)
@@ -56,8 +57,8 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 - `.github/workflows/pr.yml` — `cargo test` on pull_request
 - `.github/workflows/review.yml` — rustfmt --check and clippy on pull_request
 - `.github/workflows/issues.yml` — triage labels on issues
-- `.github/workflows/nightly.yml` — gate de 6 h + comparação com o último nightly, build macOS/Windows (dry-run no PR que mexe no arquivo) e publish em prerelease
-- `.github/workflows/release.yml` — DMG + NSIS no tag `v*` (exceto `v*-nightly.*`)
+- `.github/workflows/nightly.yml` — gate de 6 h + comparação com o último nightly, build macOS/Windows/Linux (dry-run no PR que mexe no arquivo ou nos scripts que ele roda) e publish em prerelease
+- `.github/workflows/release.yml` — DMG + NSIS + tarball Linux no tag `v*` (exceto `v*-nightly.*`)
 - New viewer code → `crates/tsuro/...`; new signature code → `crates/tsuro-sign/...`. NEVER outside those two crates.
 
 ## Style (example beats prose)

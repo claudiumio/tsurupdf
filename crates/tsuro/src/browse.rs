@@ -35,6 +35,10 @@ pub struct EmptyState {
     pub cwd: Option<PathBuf>,
     pub listing: Vec<FsEntry>,
     pub listing_error: Option<String>,
+    /// Falha ao abrir o seletor de arquivo (D2: sem backend no Linux o
+    /// gesto sumia em silêncio). Renderizado no topo do Início; limpo na
+    /// próxima tentativa de abrir.
+    pub open_notice: Option<String>,
     pub recents: Vec<PathBuf>,
     /// Última geração de `Opened`; sobrevive ao Close para recusar resultado atrasado.
     pub open_gen: u64,

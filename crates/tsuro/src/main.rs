@@ -159,6 +159,22 @@ fn window_icon() -> iced::window::Icon {
 const WINDOW_ICON: u32 = 256;
 
 #[cfg(not(target_os = "macos"))]
+fn platform_specific() -> iced::window::settings::PlatformSpecific {
+    // app_id Wayland casa com o basename do .desktop (tsurupdf.desktop):
+    // sem ele o compositor não agrupa a janela com o ícone do launcher.
+    // No X11 o winit usa o mesmo nome como WM_CLASS (instância/classe), então o
+    // StartupWMClass do .desktop tem de ser "tsurupdf" e não o nome do binário.
+    #[cfg(target_os = "linux")]
+    let settings = iced::window::settings::PlatformSpecific {
+        application_id: "tsurupdf".to_string(),
+        ..Default::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let settings = Default::default();
+    settings
+}
+
+#[cfg(not(target_os = "macos"))]
 fn run(session: Session) -> iced::Result {
     // O iced 0.14 pede um `boot` que implementa `Fn` (pode ser chamado mais de
     // uma vez), e a sessão só existe uma: ela espera aqui até o primeiro boot.
@@ -177,6 +193,7 @@ fn run(session: Session) -> iced::Result {
     .window(iced::window::Settings {
         min_size: Some(iced::Size::new(tsuro::view::MIN_WINDOW_WIDTH, 0.0)),
         icon: Some(window_icon()),
+        platform_specific: platform_specific(),
         ..iced::window::Settings::default()
     })
     .exit_on_close_request(false)
