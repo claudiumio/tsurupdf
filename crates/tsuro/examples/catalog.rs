@@ -258,8 +258,7 @@ fn actions_section(t: Tokens) -> Element<'static, Msg> {
                 headline("rótulo que quebra"),
                 action::ghost(
                     t,
-                    text("/Users/claudio/Documents/Projetos/relatorio-anual-2026.pdf — página 12")
-                        .size(12)
+                    text("/Users/ana/Documents/relatorio-anual-2026.pdf — página 12").size(12)
                 )
                 .width(Length::Fixed(240.0))
                 .wrap(true)
