@@ -286,6 +286,7 @@ pub(crate) fn paint(
         (0.0, Color::TRANSPARENT)
     };
     button::Style {
+        snap: true,
         background: Some(Background::Color(background)),
         text_color: content_color(tokens, role, tone, selected, disabled),
         border: Border {

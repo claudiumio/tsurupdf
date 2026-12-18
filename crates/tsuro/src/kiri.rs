@@ -55,9 +55,10 @@ pub struct Tokens {
     pub danger_ink: Color,
     /// Folha PDF — sempre branca, qualquer tema.
     pub page: Color,
-    /// Highlight de busca.
+    /// Hit da busca; a tinta entra no bitmap, não no canvas (CLA-85).
     pub mark: Color,
-    /// Hit atual da busca (Enter/F3) — âmbar cheio sobre o amarelo claro.
+    /// Hit atual da busca (Enter/F3) — amarelo mais saturado que o do hit, e
+    /// claro o bastante para a glifa que ele cobre (CLA-85).
     pub mark_current: Color,
     // v0.9 — papéis do redesign (ver Roles).
     pub sumi_2: Color,
@@ -104,7 +105,7 @@ impl Tokens {
             danger_ink: r.red_ink,
             page: r.page,
             mark: hex(0xfd, 0xe6, 0x8a),
-            mark_current: hex(0xf5, 0x9e, 0x0b),
+            mark_current: hex(0xfa, 0xdc, 0x32),
             sumi_2: r.sumi_2,
             rail: r.rail,
             panel: r.panel,
@@ -522,7 +523,7 @@ pub fn elevation(preset: Elevation) -> ElevationSpec {
 }
 
 /// Ícone Ori (origami tsuru) — cor fixa no SVG, sem `.style()`.
-/// Uso: `ori!("folder-open")` → 16×16. Pílula de busca usa `ori_small!`.
+/// Uso: `ori!("folder-open")` → 16×16, o tamanho do kit.
 /// V2 (28 ícones): folder, file-text, x, copy, highlighter, underline,
 /// strike, note, fit-page, folder-open, search, chevron-left, chevron-right,
 /// minus, plus, fit-width, pages, shield, home, more, print, rotate, undo,
@@ -531,13 +532,6 @@ pub fn elevation(preset: Elevation) -> ElevationSpec {
 macro_rules! ori {
     ($file:literal, $color:expr) => {
         $crate::kiri::ori_icon($file, 16.0, $color)
-    };
-}
-
-#[allow(unused_macros)]
-macro_rules! ori_small {
-    ($file:literal, $color:expr) => {
-        $crate::kiri::ori_icon($file, 15.0, $color)
     };
 }
 
@@ -701,8 +695,6 @@ pub const CHROME_GAP: f32 = 6.0;
 
 #[allow(unused_imports)]
 pub(crate) use ori;
-#[allow(unused_imports)]
-pub(crate) use ori_small;
 
 /// Ícone Ori, tingido pela cor recebida: o SVG é neutro (`currentColor`) e o
 /// iced troca os pixels pela cor, então o mesmo arquivo serve claro e escuro.
@@ -725,7 +717,7 @@ pub fn ori_icon<Message: 'static>(
 
 /// Separador vertical 1×18px da toolbar.
 pub fn vsep(tokens: Tokens) -> iced::Element<'static, crate::session::Message> {
-    container(Space::with_width(Length::Fixed(1.0)))
+    container(Space::new().width(Length::Fixed(1.0)))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(18.0))
         .padding([2, 0])
@@ -751,6 +743,7 @@ pub fn ibtn_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -778,6 +771,7 @@ pub fn bar_btn_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -814,24 +808,6 @@ pub fn seg_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
             radius: 99.0.into(),
             ..Border::default()
         },
-        ..container::Style::default()
-    }
-}
-
-/// Aba (spec §5): 26 de altura, raio 9, sem moldura. A ativa leva `fill_1` e
-/// peso 600 (no `view.rs`); a inativa é transparente com texto `label_2`.
-pub fn tab_pill_style(tokens: Tokens, active: bool) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(if active {
-            tokens.surface
-        } else {
-            Color::TRANSPARENT
-        })),
-        border: Border {
-            radius: radius(Radius::Tab).into(),
-            ..Border::default()
-        },
-        text_color: Some(if active { tokens.ink } else { tokens.muted }),
         ..container::Style::default()
     }
 }
@@ -887,12 +863,27 @@ pub fn annot_stroke(color: AnnotColor) -> Color {
 /// Cor do PDF salvo para highlight e ícone de nota. O arquivo guarda a tinta
 /// opaca: o leitor que pinta highlight com multiply chega ao pastel do papel.
 pub fn annot_pdf_fill(color: AnnotColor) -> (u8, u8, u8) {
-    annot_pdf_rgb(annot_fill_rgb(color))
+    opaque_rgb(annot_fill_rgb(color))
 }
 
 /// Cor do PDF salvo para as linhas (`/C` de sublinhado e riscado).
 pub fn annot_pdf_stroke(color: AnnotColor) -> (u8, u8, u8) {
-    annot_pdf_rgb(annot_stroke_rgb(color))
+    opaque_rgb(annot_stroke_rgb(color))
+}
+
+/// Tinta do hit de busca que é multiplicada no bitmap da página (CLA-85), como
+/// o highlight: pintado opaco no canvas, o retângulo cobria a palavra que o
+/// usuário procurou. O `warn` do chrome clareia demais o papel e o âmbar cheio
+/// escurece a glifa; o amarelo saturado do hit atual mede 4,8:1 para a glifa
+/// que cobre no `guia-folio.pdf` e ainda separa do hit pelo matiz, não só pela
+/// luz.
+pub fn search_hit_ink(tokens: Tokens, current: bool) -> (u8, u8, u8) {
+    let ink = if current {
+        tokens.mark_current
+    } else {
+        tokens.mark
+    };
+    opaque_rgb((ink.r, ink.g, ink.b))
 }
 
 fn annot_fill_rgb(color: AnnotColor) -> (f32, f32, f32) {
@@ -921,47 +912,9 @@ fn annot_stroke_rgb(color: AnnotColor) -> (f32, f32, f32) {
     }
 }
 
-fn annot_pdf_rgb((r, g, b): (f32, f32, f32)) -> (u8, u8, u8) {
+fn opaque_rgb((r, g, b): (f32, f32, f32)) -> (u8, u8, u8) {
     let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     (byte(r), byte(g), byte(b))
-}
-
-/// Superfície elevada (spec §4/§5): fundo `elevated`, hairline `line` e a
-/// sombra do preset. O raio é o que distingue menu, popover e folha.
-fn raised(
-    tokens: Tokens,
-    role: Radius,
-    preset: Elevation,
-) -> impl Fn(&iced::Theme) -> container::Style {
-    let spec = elevation(preset);
-    move |_| container::Style {
-        background: Some(Background::Color(tokens.elevated)),
-        border: Border {
-            color: tokens.line_elevated,
-            width: spec.ring.map_or(0.0, |(width, _)| width.max(1.0)),
-            radius: radius(role).into(),
-        },
-        shadow: spec.shadows[0].unwrap_or_default(),
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
-    }
-}
-
-/// Cartão do menu ⋯ (spec §5): raio 12, item de 24.
-pub fn menu_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    raised(tokens, Radius::Menu, Elevation::Menu)
-}
-
-/// Folha de diálogo (spec §5): raio 26. Configurações, impressão, avisos e
-/// recuperação falam nesta altura; só o menu usa o raio menor.
-pub fn sheet_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    raised(tokens, Radius::Sheet, Elevation::Popover)
-}
-
-/// Popover (spec §5): raio 20, um por vez. É o vocabulário da paleta, que
-/// flutua sobre o documento e fecha no clique fora.
-pub fn popover_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    raised(tokens, Radius::Popover, Elevation::Popover)
 }
 
 /// Véu dos modais (spec §4): preto 25%, o mesmo em todos os sete lugares.
@@ -972,11 +925,12 @@ pub fn scrim() -> Color {
 }
 
 /// Dica (tooltip) de ícone/botão: fundo `elevated`, borda `line`, raio 6,
-/// sombra leve — mesmo vocabulário do `menu_style`, para o rótulo não boiar
+/// sombra leve — mesmo vocabulário do `ui::card::Surface::Menu`, para o rótulo não boiar
 /// solto sobre o conteúdo em nenhum tema. `text_color` sempre `ink` (não o
 /// padrão do iced), senão o contraste falha no tema claro.
 pub fn tooltip_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
+        snap: true,
         background: Some(Background::Color(tokens.elevated)),
         border: Border {
             color: tokens.line_elevated,
@@ -1000,6 +954,7 @@ pub fn menu_item_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status) 
             _ => Color::TRANSPARENT,
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -1031,6 +986,7 @@ pub fn menu_row_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: menu_row_ink(tokens, tone),
             border: if focus {
@@ -1115,7 +1071,7 @@ pub fn menu_rule_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::St
 /// em `line`, 4 de respiro em cima e embaixo, sem sangrar até a borda.
 pub fn menu_separator(tokens: Tokens) -> iced::Element<'static, crate::session::Message> {
     container(
-        container(Space::with_height(Length::Fixed(MENU_RULE_H)))
+        container(Space::new().height(Length::Fixed(MENU_RULE_H)))
             .width(Length::Fill)
             .height(Length::Fixed(MENU_RULE_H))
             .style(menu_rule_style(tokens)),
@@ -1145,6 +1101,7 @@ pub fn home_card_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status) 
     move |_, status| {
         let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(tokens.elevated)),
             text_color: tokens.ink,
             border: Border {
@@ -1236,6 +1193,7 @@ pub fn hud_primary_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status
             _ => tokens.accent,
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.bg,
             border: Border {
@@ -1267,6 +1225,7 @@ pub fn panel_primary_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: if unavailable { tokens.faint } else { tokens.bg },
             border: Border {
@@ -1287,6 +1246,7 @@ pub fn hud_ghost_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status) 
         // em vez de parecer um botão normal que ignora o clique.
         let disabled = matches!(status, button::Status::Disabled);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if interactive {
                 tokens.hover
             } else {
@@ -1331,24 +1291,6 @@ pub fn bar_dot_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Styl
     }
 }
 
-/// Barra de anotar (Destacar · Sublinhar · Riscar · Nota): fundo `elevated`,
-/// borda `accent` a 30%, raio 99.
-pub fn bar_mark_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(tokens.elevated)),
-        border: Border {
-            color: Color {
-                a: 0.3,
-                ..tokens.accent
-            },
-            width: 1.0,
-            radius: 99.0.into(),
-        },
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
-    }
-}
-
 /// Campo de busca/página dentro da pílula: transparente, sem borda própria
 /// (a moldura é do `pill_style`), placeholder `muted`. Focado, o campo ganha
 /// o anel de acento do kit (spec §5). A borda existe sempre com largura 1 e
@@ -1359,7 +1301,7 @@ pub fn bar_input_style(
     move |_theme, status| text_input::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border {
-            color: if matches!(status, text_input::Status::Focused) {
+            color: if matches!(status, text_input::Status::Focused { .. }) {
                 tokens.accent
             } else {
                 Color::TRANSPARENT
@@ -1374,27 +1316,6 @@ pub fn bar_input_style(
             a: 0.4,
             ..tokens.accent
         },
-    }
-}
-
-/// Campo de busca da barra (spec §5): superfície própria de 24 px, raio
-/// pílula e borda de 1 px `separator`. No escuro a superfície é `fill_1` (o
-/// branco do kit é do tema claro); o anel de acento do foco fica no
-/// `bar_input_style` do campo interno, que é transparente.
-pub fn search_field_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(if tokens.is_dark {
-            tokens.surface
-        } else {
-            tokens.elevated
-        })),
-        border: Border {
-            color: tokens.line,
-            width: 1.0,
-            radius: radius(Radius::Pill).into(),
-        },
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
     }
 }
 
@@ -1491,6 +1412,7 @@ pub fn panel_seg_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.ink,
             border: Border {
@@ -1552,6 +1474,7 @@ pub fn panel_toc_item_style(
             }
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: if active { tokens.accent } else { tokens.ink },
             border: Border {
@@ -1571,6 +1494,7 @@ pub fn panel_fold_style(tokens: Tokens) -> impl Fn(&iced::Theme, button::Status)
             _ => Color::TRANSPARENT,
         };
         button::Style {
+            snap: true,
             background: Some(Background::Color(background)),
             text_color: tokens.muted,
             border: Border {
@@ -1597,27 +1521,29 @@ pub fn panel_card_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::S
     }
 }
 
+/// WCAG relative luminance of an sRGB color, and the contrast ratio between two
+/// luminances. Shared by the contrast tests, including the search hit in
+/// `session.rs`, which measures the pixels the reader actually sees.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// WCAG relative luminance of an sRGB color, and the contrast ratio
-    /// between two luminances. Shared by the contrast tests.
-    fn linear(v: f32) -> f32 {
+pub(crate) fn luminance(c: Color) -> f32 {
+    let linear = |v: f32| {
         if v <= 0.04045 {
             v / 12.92
         } else {
             ((v + 0.055) / 1.055).powf(2.4)
         }
-    }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
 
-    fn luminance(c: Color) -> f32 {
-        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-    }
+#[cfg(test)]
+pub(crate) fn ratio(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
 
-    fn ratio(a: f32, b: f32) -> f32 {
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn platform_metrics_follow_the_spec_table() {
@@ -1739,27 +1665,16 @@ mod tests {
     }
 
     /// O placeholder da busca é texto que o usuário lê para saber o que o
-    /// campo faz: `muted`, não `faint` (1,84:1 no claro). No escuro o campo
-    /// tem superfície própria (`surface` #353535): `muted` mede 4,52:1 ali e
-    /// 6,15:1 sobre o `chrome`, os dois acima do piso de 4,5:1.
+    /// campo faz: `muted`, não `faint`. O guarda do componente mora em
+    /// `ui::field`, que confere que esta pílula concorda com ele.
     #[test]
     fn bar_input_placeholder_is_muted_not_faint() {
         for theme in [Theme::Light, Theme::Dark] {
             let t = Tokens::for_theme(theme, Lang::Pt);
-            let style = bar_input_style(t)(&iced::Theme::Dark, text_input::Status::Active);
-            assert_eq!(style.placeholder, t.muted, "{theme:?}");
-            assert_ne!(style.placeholder, t.faint, "{theme:?}");
+            let pill = bar_input_style(t)(&iced::Theme::Dark, text_input::Status::Active);
+            assert_eq!(pill.placeholder, t.muted, "{theme:?}");
+            assert_ne!(pill.placeholder, t.faint, "{theme:?}");
         }
-        let light = Tokens::for_theme(Theme::Light, Lang::Pt);
-        assert!(
-            ratio(luminance(light.muted), luminance(light.elevated)) >= 4.5,
-            "placeholder no claro tem que passar AA sobre o campo"
-        );
-        let dark = Tokens::for_theme(Theme::Dark, Lang::Pt);
-        assert!(
-            ratio(luminance(dark.muted), luminance(dark.surface)) >= 4.5,
-            "placeholder no escuro tem que passar AA sobre a superfície do campo"
-        );
     }
 
     #[test]
@@ -1816,23 +1731,6 @@ mod tests {
             (s.size, s.line_height, s.weight),
             (11.0, iced::Pixels(14.0), 700)
         );
-    }
-
-    #[test]
-    fn tab_pill_fills_active_and_keeps_inactive_flat() {
-        // Spec §5: a aba ativa leva `fill_1` (`surface`); a inativa é
-        // transparente, sem moldura, e o texto cai para `label_2`.
-        let dark = Tokens::for_theme(Theme::Dark, Lang::Pt);
-        let style = tab_pill_style(dark, false)(&iced::Theme::Dark);
-        assert!(matches!(style.background, Some(Background::Color(c)) if c.a == 0.0));
-        assert_eq!(style.border.width, 0.0);
-        assert_eq!(style.text_color, Some(dark.muted));
-        let style = tab_pill_style(dark, true)(&iced::Theme::Dark);
-        assert!(matches!(style.background, Some(Background::Color(c)) if c == dark.surface));
-        assert_eq!(style.text_color, Some(dark.ink));
-        let light = Tokens::for_theme(Theme::Light, Lang::Pt);
-        let style = tab_pill_style(light, true)(&iced::Theme::Light);
-        assert!(matches!(style.background, Some(Background::Color(c)) if c == light.surface));
     }
 
     #[test]
@@ -1966,20 +1864,6 @@ mod tests {
             );
             assert_eq!(focus.border.color, t.accent);
             assert_eq!(focus.border.width, 2.0);
-        }
-    }
-
-    /// O cartão do ⋯ e o fio entre grupos saem do mesmo vocabulário do resto
-    /// do chrome: raio 12, superfície `elevated` e a borda composta sobre ela
-    /// (`line_elevated`), não sobre `window_bg`.
-    #[test]
-    fn menu_card_and_separator_read_the_tokens() {
-        for theme in [Theme::Light, Theme::Dark] {
-            let t = Tokens::for_theme(theme, Lang::Pt);
-            let card = menu_style(t)(&iced::Theme::Light);
-            assert_eq!(card.border.radius, radius(Radius::Menu).into());
-            assert_eq!(card.background, Some(Background::Color(t.elevated)));
-            assert_eq!(card.border.color, t.line_elevated);
         }
     }
 
@@ -2329,6 +2213,7 @@ pub fn settings_nav_style(
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if active {
                 tokens.surface
             } else if hovered {
@@ -2355,6 +2240,7 @@ pub fn settings_row_style(
     move |_theme, status| {
         let interactive = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if interactive {
                 tokens.surface
             } else {
@@ -2381,12 +2267,12 @@ pub fn settings_search_style(
     move |_theme, status| text_input::Style {
         background: Background::Color(tokens.surface),
         border: Border {
-            color: if matches!(status, text_input::Status::Focused) {
+            color: if matches!(status, text_input::Status::Focused { .. }) {
                 tokens.muted
             } else {
                 tokens.hairline
             },
-            width: if matches!(status, text_input::Status::Focused) {
+            width: if matches!(status, text_input::Status::Focused { .. }) {
                 2.0
             } else {
                 1.0
@@ -2422,13 +2308,13 @@ pub fn scroll_style(
                 is_vertical_scrollbar_dragged,
                 ..
             } => is_vertical_scrollbar_dragged,
-            scrollable::Status::Active => false,
+            scrollable::Status::Active { .. } => false,
         };
         let rail = scrollable::Rail {
             background: None,
             border: Border::default(),
             scroller: scrollable::Scroller {
-                color: if active { tokens.muted } else { tokens.faint },
+                background: Background::Color(if active { tokens.muted } else { tokens.faint }),
                 border: Border {
                     radius: radius(Radius::Pill).into(),
                     ..Border::default()
@@ -2440,6 +2326,13 @@ pub fn scroll_style(
             vertical_rail: rail,
             horizontal_rail: rail,
             gap: None,
+            // O overlay de autoscroll não é usado no app; o `Style` exige o campo.
+            auto_scroll: scrollable::AutoScroll {
+                background: Background::Color(tokens.surface),
+                border: Border::default(),
+                shadow: Shadow::default(),
+                icon: tokens.muted,
+            },
         }
     }
 }
@@ -2472,6 +2365,7 @@ pub fn settings_seg_style(
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
+            snap: true,
             background: Some(Background::Color(if active {
                 tokens.elevated
             } else if hovered {

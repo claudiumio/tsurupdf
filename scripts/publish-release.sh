@@ -20,9 +20,19 @@ ARTIFACTS="${1:-$WORKSPACE/artifacts}"
 OUT="${2:-$(mktemp -d)}"
 mkdir -p "$OUT"
 
-# A tag nasce no commit que acabou de ser compilado e testado.
+# A tag nasce no commit que acabou de ser compilado e testado. A v0.9.1 mostrou
+# que confiar nisso não basta: a main andou durante o build, a ref não pegou e o
+# `release create` criou a tag no topo da main. Três travas independentes —
+# `--method POST` na criação da ref, leitura de volta exigindo o SHA compilado, e
+# `--target` no `release create`, que fixa a tag mesmo sem a ref.
 if ! gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" >/dev/null 2>&1; then
-  gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"
+  gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+    -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
+fi
+TAGGED="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
+if [ "$TAGGED" != "$GITHUB_SHA" ]; then
+  echo "::error::$TAG aponta para $TAGGED, não para o commit construído $GITHUB_SHA — tag e artefato divergiriam." >&2
+  exit 1
 fi
 
 find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' \) -exec cp {} "$OUT/" \;
@@ -85,4 +95,4 @@ Instalação:
 SHA-256 em \`SHA256SUMS\`. Instalador terminal: \`bun run install:tsuro -- --install\`.
 Code signing policy: https://github.com/${GITHUB_REPOSITORY}/blob/$TAG/docs/code-signing.md
 EOF
-gh release create "$TAG" --title "TsuruPDF ${TAG}" --notes-file "$NOTES" "$OUT"/*
+gh release create "$TAG" --target "$GITHUB_SHA" --title "TsuruPDF ${TAG}" --notes-file "$NOTES" "$OUT"/*

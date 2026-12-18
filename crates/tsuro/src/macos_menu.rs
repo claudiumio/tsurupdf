@@ -241,10 +241,17 @@ impl TsuroMenuItem {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MenuEvents {
     receiver: Arc<Mutex<UnboundedReceiver<Message>>>,
     bar: Option<Retained<NSMenu>>,
     sender: UnboundedSender<Message>,
+}
+
+impl std::hash::Hash for MenuEvents {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(Arc::as_ptr(&self.receiver) as usize);
+    }
 }
 
 impl MenuEvents {

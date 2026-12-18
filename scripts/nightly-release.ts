@@ -10,6 +10,8 @@
  * O desenho é o do t3code: a versão é o patch seguinte ao Cargo.toml, a data UTC
  * e o run_number (`0.9.1-nightly.20261212.42`), a tag é `v<versão>` por build e
  * só sai um build quando passaram 6 h e a main está à frente do último nightly.
+ * O mesmo gate vale para o tick da agenda e para o merge na main: o agendador do
+ * host não cria runs `on.schedule`, então o push é o que faz o canal andar.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -86,8 +88,9 @@ export function applyManifestVersion(source: string, version: string): string {
 }
 
 /**
- * Decide se este tick publica. `status` é o resultado de `compareCommits` entre
- * o último nightly e o head da main (`ahead`, `identical`, `behind`, `diverged`).
+ * Decide se esta execução publica. `status` é o resultado de `compareCommits`
+ * entre o último nightly e o head da main (`ahead`, `identical`, `behind`,
+ * `diverged`). Agenda e push na main passam pelo mesmo gate.
  */
 export function decideNightly(input: {
   event: string;
@@ -103,11 +106,11 @@ export function decideNightly(input: {
   if (input.event === "workflow_dispatch") {
     return { run: true, reason: "dispatch manual" };
   }
-  if (input.event !== "schedule") {
+  if (input.event !== "schedule" && input.event !== "push") {
     return { run: false, reason: `evento ${input.event} não publica nightly` };
   }
   if (input.paused) {
-    return { run: false, reason: "PAUSE_NIGHTLY=true: agendado pausado" };
+    return { run: false, reason: "PAUSE_NIGHTLY=true: nightly pausado" };
   }
   if (!input.hasNightly) {
     return { run: true, reason: "nenhum nightly publicado ainda" };
@@ -238,7 +241,10 @@ function plan() {
       nightlyVersion(release.tagName) !== null &&
       Date.now() - Date.parse(release.publishedAt) < GAP_MS,
   );
-  const status = event === "schedule" && latest ? compareStatus(repo, latest.tagName, sha) : null;
+  const status =
+    (event === "schedule" || event === "push") && latest
+      ? compareStatus(repo, latest.tagName, sha)
+      : null;
   const decision = decideNightly({
     event,
     dryRun,
