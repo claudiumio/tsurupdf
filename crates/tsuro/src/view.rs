@@ -1876,8 +1876,11 @@ fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
     // número de itens.
     pill += DOC_ROW_GAP * (items - 1.0);
     // Paddings da pílula: saem do papel da barra (`ui::tab::spec`), não de um
-    // literal. Os 2 px a mais são o arredondamento herdado de quando a pílula
-    // levava moldura de 1 px — hoje `ui::tab::style` desenha fio zero.
+    // literal. Os 2 px a mais vêm da conta original, que presumia moldura de
+    // 1 px dos dois lados; a pílula nunca desenhou fio (`ui::tab::style` tem
+    // `border.width` zero, e o `tab_pill_style` do `kiri` também não declarava
+    // largura). Ficam porque o orçamento é o do desenho de hoje — tirá-los
+    // move a folga do eixo em 1 px, e isso é outro PR, com medida.
     let pad = crate::ui::tab::spec(crate::ui::tab::Placement::Bar).pad;
     pill += pad.left + pad.right + 2.0;
     pill
