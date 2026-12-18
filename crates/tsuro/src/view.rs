@@ -8494,6 +8494,45 @@ mod tests {
         assert_eq!(search_count_tip(&normal, (false, false), Lang::Pt), None);
     }
 
+    /// O motivo do teto de hits e a composição com os dois buracos do texto:
+    /// a dica diz todos os motivos, uma vez cada, em PT e EN (o teto de hits
+    /// sozinho não tinha teste — trocar a string deixava a suíte verde).
+    #[test]
+    fn search_tip_names_the_hit_cap_and_every_gap_once() {
+        use super::search_count_tip;
+        use crate::page::{Glyph, PageNo, Quad, TextLayer};
+        use crate::search::Search;
+        let layer = TextLayer {
+            page: PageNo::first(),
+            plain: "a a".into(),
+            glyphs: vec![Glyph::new("a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+        };
+        let capped = Search::derive_capped("a", &[Some(layer)], 1);
+        assert!(capped.truncated(), "a fixture precisa do teto de hits");
+        assert_eq!(
+            search_count_tip(&capped, (false, false), Lang::Pt).as_deref(),
+            Some("Total cortado no teto da busca")
+        );
+        assert_eq!(
+            search_count_tip(&capped, (false, false), Lang::En).as_deref(),
+            Some("Total cut at the search limit")
+        );
+        assert_eq!(
+            search_count_tip(&capped, (true, true), Lang::Pt).as_deref(),
+            Some(
+                "Total cortado no teto da busca; Páginas densas fora da busca; \
+                 Texto cortado em página longa (busca parcial)"
+            )
+        );
+        assert_eq!(
+            search_count_tip(&capped, (true, true), Lang::En).as_deref(),
+            Some(
+                "Total cut at the search limit; Pages too dense left out of the search; \
+                 Text cut on a long page (partial search)"
+            )
+        );
+    }
+
     /// Inventário das dicas: cada uma pendura o alvo no `ui::tooltip`, e nenhum
     /// sítio volta a montar a pílula à mão. São 32 — 19 penduradas neste
     /// arquivo, 8 nos itens de segmentado e 5 que desceram para os componentes
