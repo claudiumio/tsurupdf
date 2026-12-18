@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import {
   hostGlibcVersion,
   installLinux,
+  main,
   installedOnLinux,
   linuxVersionFromAsset,
   packageManagedLinux,
@@ -547,11 +548,12 @@ describe("tar sem xz-utils", () => {
   });
 });
 
-// Integração do CLI: prende a fiação do main(), não só a função pura. Um
-// servidor local faz o papel da API do GitHub (TSURU_API_BASE), então o
-// teste é hermético e roda offline como o resto da suíte.
-describe.skipIf(process.platform === "win32")("CLI --check (integração)", () => {
-  const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "install-tsuro.ts");
+// Integração do CLI: prende a fiação do main(), não só a função pura. O
+// servidor local faz o papel da API e entra pelo parâmetro de `main`, que o
+// CLI nunca passa — nenhuma variável de ambiente desvia a origem do binário.
+// Só Linux: o `--check` lê a instalação pelo caminho de cada OS e no macOS
+// ela mora em /Applications, fora do HOME temporário.
+describe.skipIf(process.platform !== "linux")("CLI --check (integração)", () => {
   const asset = "TsuruPDF-1.0.0-x86_64-unknown-linux-gnu.tar.xz";
   const release = {
     tag_name: "v1.0.0",
@@ -572,21 +574,29 @@ describe.skipIf(process.platform === "win32")("CLI --check (integração)", () =
     });
   }
 
-  // Spawn assíncrono: o servidor da API vive neste processo, e um
-  // `Bun.spawnSync` bloquearia o event loop que precisa respondê-lo.
   async function runCheck(dataHome: string, apiBase: string) {
     const home = join(dataHome, "home");
     mkdirSync(home, { recursive: true });
-    const proc = Bun.spawn([process.execPath, cli, "--check"], {
-      env: { ...process.env, HOME: home, XDG_DATA_HOME: join(dataHome, "share"), TSURU_API_BASE: apiBase },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    return {
-      code,
-      lines: stdout.split("\n").filter((l) => l.trim() !== ""),
-    };
+    const prevHome = process.env.HOME;
+    const prevData = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(dataHome, "share");
+    const logs: string[] = [];
+    const prevLog = console.log;
+    const prevError = console.error;
+    console.log = (...args: unknown[]) => void logs.push(args.join(" "));
+    console.error = (...args: unknown[]) => void logs.push(args.join(" "));
+    try {
+      const code = await main(["--check"], { apiBase });
+      return { code, lines: logs.filter((l) => l.trim() !== "") };
+    } finally {
+      console.log = prevLog;
+      console.error = prevError;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevData === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = prevData;
+    }
   }
 
   function installEntry(dataHome: string, version: string) {
@@ -641,5 +651,25 @@ describe.skipIf(process.platform === "win32")("CLI --check (integração)", () =
       api.stop(true);
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("origem da API não vem do ambiente", () => {
+  test("TSURU_API_BASE no ambiente não muda a API_BASE compilada", () => {
+    const probe = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        'import { API_BASE } from "./scripts/install-tsuro/plan.ts"; console.log(API_BASE);',
+      ],
+      {
+        cwd: join(dirname(fileURLToPath(import.meta.url)), "..", ".."),
+        env: { ...process.env, TSURU_API_BASE: "http://127.0.0.1:1/evil" },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(probe.exitCode).toBe(0);
+    expect(probe.stdout.toString().trim()).toBe("https://api.github.com/repos/claudiumio/tsuro-pdf");
   });
 });

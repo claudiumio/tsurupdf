@@ -133,16 +133,16 @@ function asRelease(raw: unknown): GhRelease | null {
   return obj as GhRelease;
 }
 
-async function fetchRelease(version?: string): Promise<GhRelease | null> {
+async function fetchRelease(version?: string, apiBase = API_BASE): Promise<GhRelease | null> {
   const url = version
-    ? `${API_BASE}/releases/tags/${encodeURIComponent(version)}`
-    : `${API_BASE}/releases/latest`;
+    ? `${apiBase}/releases/tags/${encodeURIComponent(version)}`
+    : `${apiBase}/releases/latest`;
   return asRelease(await githubJson(url));
 }
 
 /** Lista aberta do canal instável: o nightly é o maior `-nightly.` da lista. */
-async function listReleases(): Promise<GhRelease[]> {
-  const raw = await githubJson(`${API_BASE}/releases?per_page=30`);
+async function listReleases(apiBase = API_BASE): Promise<GhRelease[]> {
+  const raw = await githubJson(`${apiBase}/releases?per_page=30`);
   if (!Array.isArray(raw)) return [];
   return raw
     .map((entry) => asRelease(entry))
@@ -560,11 +560,21 @@ async function installLinuxLocked(
   }
 }
 
-async function main() {
-  const parsed = parseArgs(process.argv.slice(2));
+/**
+ * Roda o instalador e devolve o código de saída. `apiBase` existe só para o
+ * teste de integração chamar esta mesma função contra um servidor local: o
+ * CLI nunca passa esse argumento, então nenhuma variável de ambiente desvia
+ * a origem do binário e do digest.
+ */
+export async function main(
+  argv: string[] = process.argv.slice(2),
+  options: { apiBase?: string } = {},
+): Promise<number> {
+  const apiBase = options.apiBase ?? API_BASE;
+  const parsed = parseArgs(argv);
   if ("error" in parsed) {
     console.error(parsed.error);
-    process.exit(parsed.error.startsWith("Uso:") ? 0 : 1);
+    return parsed.error.startsWith("Uso:") ? 0 : 1;
   }
   const host = hostFrom(process.platform, process.arch);
   // `--check` responde primeiro o que está instalado: uma release sem
@@ -574,42 +584,41 @@ async function main() {
   if (parsed.check) {
     if (!host.ok) {
       console.error(hostError(host).message);
-      process.exit(1);
+      return 1;
     }
     local = await installedVersion(host.os);
     if (local.state === "package" || local.state === "unknown") {
       const report = checkReport(local, null, host.triple);
       for (const line of report.lines) console.log(line);
-      process.exit(report.exitCode);
+      return report.exitCode;
     }
   }
   let release: GhRelease | null;
   try {
     if (parsed.nightly) {
-      const nightly = pickNightlyRelease(await listReleases());
+      const nightly = pickNightlyRelease(await listReleases(apiBase));
       if (!nightly) {
         console.error(noNightlyError().message);
-        process.exit(1);
+        return 1;
       }
       console.log(`Canal nightly: ${nightly.tag_name}`);
       release = nightly;
     } else {
-      release = await fetchRelease(parsed.version);
+      release = await fetchRelease(parsed.version, apiBase);
     }
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
-    return;
+    return 1;
   }
   const planned = planFromRelease(release, host);
   if (parsed.check && local) {
     const report = checkReport(local, planned, host.triple);
     for (const line of report.lines) console.log(line);
-    process.exit(report.exitCode);
+    return report.exitCode;
   }
   if ("error" in planned) {
     console.error(planned.error.message);
-    process.exit(1);
+    return 1;
   }
   const { plan } = planned;
 
@@ -619,7 +628,7 @@ async function main() {
   const unverified = unverifiedAssetError(plan, parsed.allowUnverified);
   if (unverified) {
     console.error(unverified);
-    process.exit(1);
+    return 1;
   }
 
   if (plan.os === "linux") {
@@ -631,7 +640,7 @@ async function main() {
             "Atualize pelo gerenciador de pacotes. " +
             "Passe --force para instalar a cópia por usuário, que sombreia o pacote no launcher.",
         );
-        process.exit(1);
+        return 1;
       }
     }
     if (parsed.install) {
@@ -639,7 +648,7 @@ async function main() {
       const runtime = linuxRuntimeError(hostGlibcVersion(), existsSync(LINUX_GLIBC_LOADER));
       if (runtime) {
         console.error(`${runtime} Nada foi instalado; use o pacote da distro ou compile localmente.`);
-        process.exit(1);
+        return 1;
       }
     }
   }
@@ -654,7 +663,7 @@ async function main() {
     console.log(
       "Dry-run. Passe --install para copiar para /Applications (Mac), correr o NSIS (Windows) ou extrair o tarball (Linux).",
     );
-    return;
+    return 0;
   }
   try {
     if (plan.os === "macos") {
@@ -667,6 +676,7 @@ async function main() {
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
+  return 0;
 }
 
 // O teste importa installLinux/linuxVersionFromAsset sem rodar o CLI.
@@ -674,9 +684,9 @@ const invokedDirectly = import.meta.main;
 if (invokedDirectly) {
   await mkdir(tmpdir(), { recursive: true });
   try {
-    await main();
+    process.exitCode = await main();
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
