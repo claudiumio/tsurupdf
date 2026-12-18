@@ -73,6 +73,7 @@ const hasRpmbuild = Bun.which("rpmbuild") !== null;
 const hasRpm = Bun.which("rpm") !== null;
 const hasReadelf = Bun.which("readelf") !== null;
 const hasDesktopValidate = Bun.which("desktop-file-validate") !== null;
+const hasTar = Bun.which("tar") !== null;
 
 function sh(args: string[], cwd = REPO): string {
   const run = Bun.spawnSync(args, { cwd });
@@ -433,5 +434,59 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
     expect(spec).toMatch(/^ExclusiveArch:\s+x86_64$/m);
     expect(existsSync(join(REPO, "packaging", "arch", "PKGBUILD"))).toBe(true);
     expect(dirname(SCRIPT)).toContain("scripts");
+  });
+});
+
+describe.skipIf(!linux || !hasBash || !hasTar)("receita manual de sistemas imutáveis", () => {
+  test("a receita do README grava X-TsuruPDF-Version e o --check lê a versão", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-immutable-"));
+    const home = join(root, "home");
+    const prevHome = process.env.HOME;
+    const prevData = process.env.XDG_DATA_HOME;
+    try {
+      const readme = readFileSync(join(REPO, "packaging", "README.md"), "utf8");
+      const section = readme.slice(readme.indexOf("## SteamOS"));
+      const block = /```sh\n([\s\S]*?)```/.exec(section);
+      if (!block?.[1]) throw new Error("a receita do README não está num bloco ```sh");
+      // O bloco documentado roda literalmente: é ele que o usuário copia.
+      const stage = join(root, "stage", `TsuruPDF-${VERSION}`);
+      mkdirSync(stage, { recursive: true });
+      for (const file of ARCHIVE_FILES) {
+        const src = join(FIXTURES, file);
+        // O fixture não traz LICENSE; a receita não o usa, mas o formato do
+        // tarball é o da release.
+        if (file === "LICENSE" && !existsSync(src)) writeFileSync(join(stage, file), "MIT\n");
+        else copyFileSync(src, join(stage, file));
+      }
+      chmodSync(join(stage, "TsuruPDF"), 0o755);
+      const tarball = join(
+        root,
+        `TsuruPDF-${VERSION}-x86_64-unknown-linux-gnu.tar.xz`,
+      );
+      const tar = Bun.spawnSync(["tar", "-cJf", tarball, "-C", join(root, "stage"), `TsuruPDF-${VERSION}`]);
+      if (tar.exitCode !== 0) throw new Error(`tar falhou: ${tar.stderr.toString()}`);
+
+      const recipe = Bun.spawnSync(["bash", "-e", "-c", block[1]], {
+        cwd: root,
+        env: { ...process.env, HOME: home, XDG_DATA_HOME: join(home, ".local", "share") },
+      });
+      expect(recipe.exitCode).toBe(0);
+
+      const entry = readFileSync(join(home, ".local", "share", "applications", "tsurupdf.desktop"), "utf8");
+      expect(entry).toContain(`X-TsuruPDF-Version=${VERSION}`);
+      expect(entry).toContain(`Exec="${join(home, ".local", "share", "tsurupdf", `TsuruPDF-${VERSION}`, "TsuruPDF")}" %F`);
+
+      // `installedOnLinux` lê o XDG_DATA_HOME do processo: o mesmo que a
+      // receita usou, para o teste olhar a instalação que ela criou.
+      process.env.XDG_DATA_HOME = join(home, ".local", "share");
+      const { installedOnLinux } = await import("../scripts/install-tsuro.ts");
+      expect(await installedOnLinux()).toEqual({ state: "installed", version: VERSION });
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevData === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = prevData;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

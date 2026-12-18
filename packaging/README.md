@@ -122,7 +122,15 @@ e o `libxkbcommon-x11` no `Depends`/`Requires`. Cada perna instala o
 pacote **sem** instalar nada de XKB depois: se a lib viesse por fora, a
 prova não valeria.
 
-| Família | glibc do host | Instala | XKB veio do pacote | Abre (X11) | Pagina (`AE`) | Remove sem sobras |
+**Piso declarado: um só, `2.35`.** É o maior símbolo GLIBC **forte** do
+payload (`readelf --version-info` sem as linhas `Flags: weak`), e é o que
+sai no `libc6 (>= 2.35)` do `.deb` e no `libc.so.6(GLIBC_2.35)(64bit)` do
+`.rpm` do mesmo artefato — conferido nos pacotes que o CI construiu, não
+só na bancada. A coluna "glibc da distro" abaixo é a versão **da
+distro**, não o requisito do pacote: Debian 12 tem 2.36 e instala um
+pacote que pede 2.35.
+
+| Família | glibc da distro (não é o piso) | Instala | XKB veio do pacote | Abre (X11) | Pagina (`AE`) | Remove sem sobras |
 |---|---|---|---|---|---|---|
 | Debian 12 | 2.36 | **apt OK** (antes recusava) | sim | vivo, 0 panic | 128 694 px | sim |
 | Ubuntu 22.04 | 2.35 | **apt OK** (antes recusava) | sim | vivo, 0 panic | 128 694 px | sim |
@@ -185,13 +193,18 @@ cp "$HOME/.local/share/tsurupdf/$version/tsurupdf.png" \
   ~/.local/share/icons/hicolor/512x512/apps/tsurupdf.png
 sed "s|^Exec=TsuruPDF %F$|Exec=\"$HOME/.local/share/tsurupdf/$version/TsuruPDF\" %F|" \
   "$HOME/.local/share/tsurupdf/$version/tsurupdf.desktop" >~/.local/share/applications/tsurupdf.desktop
+printf 'X-TsuruPDF-Version=%s\n' "${version#TsuruPDF-}" \
+  >>~/.local/share/applications/tsurupdf.desktop
 ```
 
 A receita é a mesma que o instalador faz, escrita à mão: o `.desktop`
-do usuário é o que o launcher lê, e o `Exec` absoluto é obrigatório
-porque o tarball traz `Exec=TsuruPDF` (nome no PATH). Medido num HOME
-temporário com o tarball real: `desktop-file-validate` sai 0 e o `Exec`
-aponta para binário executável. Nada é escrito fora de `~/.local/share`.
+do usuário é o que o launcher lê, o `Exec` absoluto é obrigatório porque
+o tarball traz `Exec=TsuruPDF` (nome no PATH), e a linha
+`X-TsuruPDF-Version` é o que `bun run install:tsuro -- --check` lê para
+dizer a versão instalada. Medido num HOME temporário com o tarball real:
+`desktop-file-validate` sai 0, o `Exec` aponta para binário executável e
+`install:tsuro --check` imprime `Instalado: 0.9.1`. Nada é escrito fora
+de `~/.local/share`.
 
 ## Flatpak: avaliado, não construído
 
