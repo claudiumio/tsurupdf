@@ -270,13 +270,16 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
         const built = buildPackages(root, buildTarball(root, { version: nightly }), nightly);
         const debVersion = debControl(built.deb).Version;
         expect(debVersion).toBe("9.9.9~nightly.20261213.22");
-        // dpkg: nightly < estável da mesma versão.
+        // dpkg: nightly < estável da mesma versão, e o contrário é falso.
         expect(Bun.spawnSync(["dpkg", "--compare-versions", debVersion, "lt", "9.9.9"]).exitCode).toBe(0);
+        expect(Bun.spawnSync(["dpkg", "--compare-versions", "9.9.9", "lt", debVersion]).exitCode).not.toBe(0);
 
         const nevra = sh(["rpm", "-qp", "--queryformat", "%{VERSION}-%{RELEASE}", built.rpm]).trim();
         expect(nevra).toBe("9.9.9-0.1.2026121322nightly");
-        const cmp = sh(["rpm", "--eval", "%{lua: print(rpm.vercmp(\"9.9.9-1\", \"9.9.9-0.1.2026121322nightly\"))}"]).trim();
-        expect(cmp).toBe("1");
+        const evalCmp = (a: string, b: string) =>
+          sh(["rpm", "--eval", `%{lua: print(rpm.vercmp("${a}", "${b}"))}`]).trim();
+        expect(evalCmp("9.9.9-1", "9.9.9-0.1.2026121322nightly")).toBe("1");
+        expect(evalCmp("9.9.9-0.1.2026121322nightly", "9.9.9-1")).toBe("-1");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
