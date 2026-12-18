@@ -71,11 +71,11 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 
 | Componente | Hoje | Spec | Situação |
 |---|---|---|---|
-| Cartão do menu ⋯ | `view.rs:1126 overflow_menu`, `kiri.rs:916 menu_style` | §5 Menu | fila (lote 2) |
+| Cartão do menu ⋯ | `view.rs overflow_menu`, `kiri::elevation(Menu)` via `ui::card` | §2.3 | **lote 2** |
 | Linha de menu (ícone + rótulo + atalho) | `view.rs:1377 menu_item`, `kiri.rs:961 menu_item_style`, `kiri.rs:984 menu_row_style` | §5 Menu | **lote 1** |
 | Linha de recente (recuada) | `view.rs:1414 menu_recent` | §5 Menu | **lote 1** |
 | Linha desabilitada | `view.rs:1437 menu_disabled` | §5 Menu | **lote 1** |
-| Popover / paleta (cmd+k) | `view.rs:3664 palette_layer`, `view.rs:3700 palette_card`, `kiri.rs:928 popover_style` | §5 Popover | fila (lote 2) |
+| Popover / paleta (cmd+k) | `view.rs palette_layer`, `palette_card`, `ui::card::Surface::Popover` | §2.3 | **lote 2** |
 | Folha de Configurações | `view.rs:2869 settings_layer`, `kiri.rs:922 sheet_style` | §5 Diálogos | fila (lote 3) |
 | Grupo de Configurações | `view.rs:3070 settings_group`, `kiri.rs:1952 settings_group_style` | §5 Sidebar | fila (lote 3) |
 | Linha de Configurações | `view.rs:3144 settings_row`, `kiri.rs:2019 settings_row_style` | §5 Sidebar | fila (lote 3) |
@@ -166,6 +166,7 @@ tooltip::tip(
 | `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16 |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
+| `ui::card` (superfície elevada) | — | 12 (menu) · 20 (popover) · 26 (folha) | fio 1 px `line_elevated` | — | `elevated`, texto `ink`; sombra 0 4 24 r0,3 no menu, 0 18 46 r0,25 na folha e no popover |
 | `ui::action` (rótulo) | 24 / 28 / 32 | ∞ no primário, 6 no fantasma | — | 4/10 · 6/14 · 8/12 | 13/16 |
 
 `ui::action` é o botão de rótulo (diálogos, HUD, cartões). Exporta `primary` e `ghost`, não perigoso: o `Danger` da §5 não tem chamador em nenhum sítio e sai quando tiver. Altura é a da spec porque o rótulo mede uma linha; quem recebe rótulo de comprimento variável com largura cheia (a lista de posições do HUD, `caminho — página N`) chama `.wrap(true)` e a altura passa a ser a do conteúdo. `.focus(bool)` desenha o anel de 2 px: `accent` no fantasma, `ink` no preenchido (acento sobre acento não aparece). Desabilitado, o primário pinta `track` e o rótulo é `faint` puxado 8% na direção dessa superfície — `faint` puro dava 1,98:1 no escuro, acima do teto 1,9 da banda, e um rótulo claro demais lê como habilitado; com os 8% os dois temas ficam dentro (1,86 escuro / 1,57 claro). **Divergência registrada:** a §5 de `01-fundacao-visual.md` desenha os botões de diálogo em 28 px com padding 8 e raio pílula; o código migrado mede 32 com padding 8/12 e pílula só no primário (o fantasma é raio 6). Ficou o código — é a fonte de verdade desde a liberação da Fase 2 — e é essa a tabela para a etapa 3.

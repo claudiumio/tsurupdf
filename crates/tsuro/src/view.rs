@@ -2144,7 +2144,7 @@ fn overflow_menu(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
         // nunca deixa item fora da tela.
         .max_height(max_h)
         .padding(6)
-        .style(kiri::menu_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Menu))
         .into()
 }
 
@@ -2456,7 +2456,7 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     container(col)
         .width(Length::Fixed(layout.card_w))
         .padding(PRINT_CARD_PAD)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3337,7 +3337,7 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     container(body.push(buttons))
         .width(Length::Fixed(440.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3441,7 +3441,7 @@ fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     container(body.push(buttons))
         .width(Length::Fixed(440.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -3532,7 +3532,7 @@ fn about_card(t: Tokens) -> Element<'static, Message> {
     container(body)
         .width(Length::Fixed(320.0))
         .padding(16)
-        .style(kiri::sheet_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
 }
 
@@ -4623,7 +4623,7 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
     )
     .width(Length::Fixed(440.0))
     .padding(16)
-    .style(kiri::sheet_style(t))
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
     .into()
 }
 
@@ -4733,7 +4733,7 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     container(card.push(query).push(list).spacing(8))
         .width(Length::Fixed(560.0))
         .padding(12)
-        .style(kiri::popover_style(t))
+        .style(crate::ui::card::style(t, crate::ui::card::Surface::Popover))
         .into()
 }
 
@@ -4767,7 +4767,7 @@ fn save_warning_card(t: Tokens) -> Element<'static, Message> {
     )
     .width(Length::Fixed(440.0))
     .padding(16)
-    .style(kiri::sheet_style(t))
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
     .into()
 }
 
