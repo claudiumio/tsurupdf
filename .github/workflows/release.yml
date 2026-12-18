@@ -59,6 +59,13 @@ jobs:
           if [ "$NAMED" = true ]; then
             test "$TAG" = "v$VERSION"
           fi
+          # A tag vira nome de arquivo e output do job: só passa no formato fixo.
+          # `=~` e não `grep`: o `$` do bash casa no fim da string, então um
+          # valor com quebra de linha não forja uma linha extra em GITHUB_OUTPUT.
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::tag inválida: $TAG"
+            exit 1
+          fi
 
           BUILD=true
           if [ "$EVENT" = "workflow_dispatch" ] && [ -z "$INPUT_TAG" ]; then
