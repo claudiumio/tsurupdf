@@ -38,6 +38,16 @@ const MAX_RENDER_SIDE: u32 = 16_384;
 /// Teto de pixels RGBA (bytes = este valor × 4). 64M ≈ 256 MiB; A4 a 8× ≈ 32M.
 const MAX_RENDER_PIXELS: u32 = 64_000_000;
 
+/// Objetos de texto por página acima dos quais o texto não é extraído: o
+/// `text page` do Pdfium é tudo ou nada e, medido no stream denso do CLA-126,
+/// custa ~126 B por caractere. Página legítima, mesmo densa, fica em centenas
+/// de objetos; o teto deixa passar ~500 mil caracteres.
+const MAX_TEXT_OBJECTS: usize = 10_000;
+
+/// Caracteres de uma página que ficam retidos, entre `plain` e glifos de 20 B:
+/// 200 mil ≈ 4 MB, contra os ~200 KB de uma página de texto de verdade.
+const MAX_PAGE_TEXT_CHARS: usize = 200_000;
+
 // Todos os documentos abertos vivem numa única worker thread do processo, e
 // cada operação é uma ida-e-volta leve pelo canal. Uma thread só (e um
 // `Pdfium` só) não é economia de recurso: o `pdfium-render` embrulha a
@@ -1323,25 +1333,30 @@ fn frameworks_lib_path(exe: &Path) -> PathBuf {
 }
 
 fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer, EngineError> {
+    // Antes de pedir o texto: o `text page` do Pdfium é tudo ou nada e custa
+    // ~126 B por caractere. Numa página gerada por máquina (stream denso, ~480
+    // mil objetos de texto) montá-lo mede 2,9 GB de pico (CLA-126), e o
+    // trabalho todo cai na worker, que segura os renders. Acima do teto a
+    // página fica sem texto — busca, seleção e cópia a pulam — em vez de
+    // arrastar o processo.
+    if text_objects(page) > MAX_TEXT_OBJECTS {
+        return Ok(empty_layer(page_no));
+    }
     let text = match page.text() {
         Ok(text) => text,
-        Err(_) => {
-            return Ok(TextLayer {
-                page: page_no,
-                plain: String::new(),
-                glyphs: Vec::new(),
-            });
-        }
+        Err(_) => return Ok(empty_layer(page_no)),
     };
     let chars = text.chars();
-    let count = chars.len();
+    // `count` é a contagem do Pdfium (barata); o teto corta a página que passa
+    // dele sem ler nem reter o resto.
+    let count = chars.len().min(MAX_PAGE_TEXT_CHARS);
     // Capacidade pela contagem de caracteres: subdimensiona em página com
     // acento, mas a realocação que sobra custa 0,11 µs por página, contra
     // 8 µs de uma passada que meça os bytes antes.
     let mut plain = String::with_capacity(count);
     let mut glyphs = Vec::with_capacity(count);
     let mut buf = [0u8; 4];
-    for ch in chars.iter() {
+    for ch in chars.iter().take(count) {
         // ASCII não tem o que normalizar; o não-ASCII mantém o NFC do
         // comportamento antigo, mas sem alocar `String` por glifo.
         let len = match ch.unicode_char() {
@@ -1363,6 +1378,28 @@ fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer
         plain,
         glyphs,
     })
+}
+
+/// Objetos de texto da página sem carregar o `text page`: a lista de objetos
+/// já existe no load da página, então a contagem não tem I/O — 76 ms em 480
+/// mil objetos.
+///
+/// shortcut: conta objetos, não caracteres; um objeto com milhões de
+/// caracteres ainda chega no `text page`. Suba para medir bytes quando
+/// aparecer PDF com poucos objetos e muito texto.
+fn text_objects(page: &PdfPage<'_>) -> usize {
+    page.objects()
+        .iter()
+        .filter(|object| object.object_type() == PdfPageObjectType::Text)
+        .count()
+}
+
+fn empty_layer(page_no: PageNo) -> TextLayer {
+    TextLayer {
+        page: page_no,
+        plain: String::new(),
+        glyphs: Vec::new(),
+    }
 }
 
 /// Escreve `c` em `plain` em UTF-8, com NFC no não-ASCII como o
@@ -1698,6 +1735,68 @@ mod tests {
         // Canal em ordem: este pedido só volta depois do Close.
         assert!(engine.media(PageNo::first()).is_err(), "documento fechado");
         assert!(weak.upgrade().is_none(), "fechar solta os bytes");
+    }
+
+    /// Uma página com `lines` blocos de texto de `chars` caracteres, cada um
+    /// numa linha própria: cada `BT`/`ET` vira um objeto de texto do Pdfium.
+    fn dense_text_pdf(lines: usize, chars: usize) -> Arc<[u8]> {
+        use pdf_writer::{Content, Name, Pdf, Rect, Ref, Str};
+        let mut pdf = Pdf::new();
+        let (catalog, tree, page, content_id, font) = (
+            Ref::new(1),
+            Ref::new(2),
+            Ref::new(3),
+            Ref::new(4),
+            Ref::new(5),
+        );
+        pdf.catalog(catalog).pages(tree);
+        pdf.pages(tree).kids([page]).count(1);
+        pdf.page(page)
+            .media_box(Rect::new(0.0, 0.0, 612.0, 792.0))
+            .parent(tree)
+            .contents(content_id);
+        pdf.type1_font(font).base_font(Name(b"F1"));
+        let text = "a".repeat(chars);
+        let step = 780.0 / lines.max(1) as f32;
+        let mut content = Content::new();
+        for line in 0..lines {
+            // Linha própria por bloco: sobrepostos, o Pdfium junta os
+            // caracteres e a página vira uma linha só.
+            content.begin_text();
+            content.set_font(Name(b"F1"), 6.0);
+            content.set_text_matrix([0.2, 0.0, 0.0, 0.2 * step, 5.0, 780.0 - line as f32 * step]);
+            content.show(Str(text.as_bytes()));
+            content.end_text();
+        }
+        pdf.stream(content_id, &content.finish());
+        Arc::from(pdf.finish())
+    }
+
+    /// Página de texto além do teto corta em `MAX_PAGE_TEXT_CHARS` em vez de
+    /// reter um glifo por caractere de tudo (CLA-126).
+    #[test]
+    fn dense_page_text_stops_at_the_char_cap() {
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(400, 600)) else {
+            return;
+        };
+        let (_, layer) = engine.page_data(PageNo::first()).expect("texto");
+        assert_eq!(layer.plain.chars().count(), MAX_PAGE_TEXT_CHARS);
+        assert_eq!(layer.glyphs.len(), MAX_PAGE_TEXT_CHARS);
+        let total: usize = layer.glyphs.iter().map(Glyph::byte_len).sum();
+        assert_eq!(total, layer.plain.len(), "os glifos cobrem o plain cortado");
+    }
+
+    /// Acima do teto de objetos a página fica sem texto: o `text page` do
+    /// Pdfium custaria gigabytes (CLA-126).
+    #[test]
+    fn dense_page_above_the_object_cap_has_no_text() {
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(MAX_TEXT_OBJECTS + 100, 1)) else {
+            return;
+        };
+        let (media, layer) = engine.page_data(PageNo::first()).expect("page data");
+        assert_eq!(media.width, 612.0, "a página abre e sabe o tamanho");
+        assert!(layer.plain.is_empty());
+        assert!(layer.glyphs.is_empty());
     }
 
     /// Com a busca lendo o documento todo, cada byte por glifo conta: uma
