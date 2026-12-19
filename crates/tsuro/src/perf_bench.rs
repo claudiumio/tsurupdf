@@ -708,6 +708,18 @@ fn fold_bench() {
         text.push('b');
         cases.push((format!("cluster-k{k}"), text));
     }
+    // As formas exatas que o review de `a03e3e6` mediu.
+    let mut dot = String::from("a");
+    for _ in 0..10_000 {
+        dot.push('\u{301}');
+    }
+    dot.push('\u{323}');
+    cases.push(("marks-10k-dot".to_string(), dot));
+    let mut alt = String::from("a");
+    for i in 0..50_000u32 {
+        alt.push(if i % 2 == 0 { '\u{323}' } else { '\u{301}' });
+    }
+    cases.push(("alt-50k".to_string(), alt));
     for (kind, plain) in cases {
         let mut best = f64::MAX;
         let mut fold_bytes = 0usize;
