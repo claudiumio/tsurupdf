@@ -1894,88 +1894,118 @@ mod tests {
     }
 
     /// CLA-138, caminho de volta: o `/QuadPoints` salvo tem de continuar no
-    /// espaço do arquivo (sem `/Rotate`) e voltar para o mesmo lugar da tela.
+    /// espaço do arquivo (sem `/Rotate`), em qualquer dos quatro giros — e a
+    /// janela esperada vem do PDF gerado, não de uma conta com a mesma
+    /// transformação que a produção usa.
     #[test]
-    fn save_copy_keeps_marks_on_native_rotated_text() {
+    fn save_copy_keeps_marks_on_every_native_rotation() {
         use crate::session::{AnnotColor, TextRange};
-        let Ok(engine) = PdfiumEngine::open(synthetic_rotated_text_pdf(90)) else {
-            return;
-        };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
-        let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
-        let Some(first) = quads.first().copied() else {
-            return;
+        // Texto do `synthetic_rotated_text_pdf`: x = 80, 12 pt, baselines
+        // 760/742/724 — a mesma caixa em espaço de página nas quatro fixtures.
+        let window = (55.0f32, 690.0f32, 285.0f32, 800.0f32);
+        let unrotated = MediaBox {
+            width: 595.0,
+            height: 842.0,
         };
-        let annotations = vec![
-            Annotation {
-                id: 1,
-                page,
-                range: TextRange { start: 0, end: 3 },
-                quads: quads.clone(),
-                kind: AnnotKind::Highlight,
-                color: AnnotColor::Green,
-                text: String::new(),
-                marker: None,
-            },
-            Annotation {
-                id: 2,
-                page,
-                range: TextRange { start: 0, end: 1 },
-                quads: vec![first],
-                kind: AnnotKind::Note,
-                color: AnnotColor::Orange,
-                text: "nota".into(),
-                marker: None,
-            },
-        ];
-        let saved = engine.save_copy(&annotations).expect("cópia marcada").bytes;
-        let reread = PdfiumEngine::open(Arc::from(saved.as_slice())).expect("reabrir cópia");
-        let stored = reread.annotations(page).expect("anotações salvas");
-        let highlight = stored
-            .iter()
-            .find(|a| a.kind == AnnotKind::Highlight)
-            .expect("destaque salvo");
-        assert_eq!(highlight.quads.len(), quads.len());
-        // O esperado é a caixa do texto no PDF gerado (x = 80, baselines
-        // 760/742/724, 12 pt), não uma conta feita com a mesma transformação
-        // que a produção usa: o que se prova é que o `/QuadPoints` gravado
-        // continua no espaço do arquivo.
-        for quad in &highlight.quads {
+        let inside = |quad: &Quad| {
             let (x0, y0, x1, y1) = quad_bounds(quad);
+            (window.0..=window.2).contains(&x0)
+                && (window.0..=window.2).contains(&x1)
+                && (window.1..=window.3).contains(&y0)
+                && (window.1..=window.3).contains(&y1)
+        };
+        for rotate in [0, 90, 180, 270] {
+            let quarters = (rotate / 90) as u8;
+            let Ok(engine) = PdfiumEngine::open(synthetic_rotated_text_pdf(rotate)) else {
+                return; // sem Pdfium ao lado do binário de teste
+            };
+            let (_, text) = engine.page_data(page).expect("page data");
+            // Os três primeiros glifos em ordem de conteúdo (a mesma ordem nas
+            // quatro fixtures, porque o stream é o mesmo): nada aqui depende de
+            // qual linha o Pdfium lista primeiro com a página girada. A marca é
+            // um retângulo só, a união deles.
+            let Some(marked) = text
+                .glyphs
+                .iter()
+                .take(3)
+                .map(|g| g.quad())
+                .reduce(|a, b| a.union(b))
+            else {
+                return;
+            };
+            let annotations = vec![
+                Annotation {
+                    id: 1,
+                    page,
+                    range: TextRange { start: 0, end: 3 },
+                    quads: vec![marked],
+                    kind: AnnotKind::Highlight,
+                    color: AnnotColor::Green,
+                    text: String::new(),
+                    marker: None,
+                },
+                Annotation {
+                    id: 2,
+                    page,
+                    range: TextRange { start: 0, end: 1 },
+                    quads: vec![marked],
+                    kind: AnnotKind::Note,
+                    color: AnnotColor::Orange,
+                    text: "nota".into(),
+                    marker: None,
+                },
+            ];
+            let saved = engine.save_copy(&annotations).expect("cópia marcada").bytes;
+            let reread = PdfiumEngine::open(Arc::from(saved.as_slice())).expect("reabrir cópia");
+            let stored = reread.annotations(page).expect("anotações salvas");
+            let highlight = stored
+                .iter()
+                .find(|a| a.kind == AnnotKind::Highlight)
+                .unwrap_or_else(|| panic!("/Rotate {rotate}: destaque não voltou do arquivo"));
+            let file_quad = highlight.quads[0];
             assert!(
-                (70.0..=260.0).contains(&x0) && (70.0..=260.0).contains(&x1),
-                "destaque fora da coluna do texto: x {x0}..{x1}"
+                inside(&file_quad),
+                "/Rotate {rotate}: destaque gravado fora do texto, em {:?}",
+                quad_bounds(&file_quad)
+            );
+            let note = stored
+                .iter()
+                .find(|a| a.kind == AnnotKind::Note)
+                .unwrap_or_else(|| panic!("/Rotate {rotate}: nota não voltou do arquivo"));
+            let (nx0, ny0, nx1, ny1) = note.bounds;
+            // O quadrado de 20 pt da nota pode passar da borda da caixa.
+            let note_window = (
+                window.0 - 25.0,
+                window.1 - 25.0,
+                window.2 + 25.0,
+                window.3 + 25.0,
             );
             assert!(
-                (700.0..=790.0).contains(&y0) && (700.0..=790.0).contains(&y1),
-                "destaque fora das linhas do texto: y {y0}..{y1}"
+                (note_window.0..=note_window.2).contains(&nx0)
+                    && (note_window.0..=note_window.2).contains(&nx1)
+                    && (note_window.1..=note_window.3).contains(&ny0)
+                    && (note_window.1..=note_window.3).contains(&ny1),
+                "/Rotate {rotate}: nota gravada fora do texto, em {nx0},{ny0}..{nx1},{ny1}"
             );
+            // O teste só morde se cada giro errado cair fora da janela: sem o
+            // desfazer (valor de tela indo para o arquivo) e com o desfazer
+            // aplicado duas vezes. Nos dois sentidos, nas quatro rotações.
+            if rotate != 0 {
+                for (name, mutant) in [
+                    ("sem desfazer", turned_quad(file_quad, quarters, unrotated)),
+                    (
+                        "desfez duas vezes",
+                        unturned_quad(file_quad, quarters, unrotated),
+                    ),
+                ] {
+                    assert!(
+                        !inside(&mutant),
+                        "/Rotate {rotate}: {name} cairia na janela do texto — o teste não morde"
+                    );
+                }
+            }
         }
-        // E o giro aconteceu: a sessão vê a página deitada (x ≈ 721..769), o
-        // arquivo guarda as coordenadas em pé — se alguém "consertasse" a
-        // escrita gravando o quad da sessão, esta asserção cairia.
-        let (sx0, _, _, _) = quad_bounds(&first);
-        let (fx0, _, _, _) = quad_bounds(&highlight.quads[0]);
-        assert!(
-            (sx0 - fx0).abs() > 100.0,
-            "o arquivo recebeu coordenada de tela: sessão {sx0}, arquivo {fx0}"
-        );
-        let note = stored
-            .iter()
-            .find(|a| a.kind == AnnotKind::Note)
-            .expect("nota salva");
-        // A nota é um quadrado de 20 pt ancorado no primeiro glifo: no arquivo
-        // ele tem de continuar sobre as linhas do texto, que ficam em
-        // x 80..260 / y 721..769 (o quadrado pode passar 20 pt da borda).
-        let (nx0, ny0, nx1, ny1) = note.bounds;
-        assert!(
-            (60.0..=280.0).contains(&nx0)
-                && (60.0..=280.0).contains(&nx1)
-                && (700.0..=790.0).contains(&ny0)
-                && (700.0..=790.0).contains(&ny1),
-            "nota fora do texto no arquivo: {nx0},{ny0}..{nx1},{ny1}"
-        );
     }
 
     #[test]
