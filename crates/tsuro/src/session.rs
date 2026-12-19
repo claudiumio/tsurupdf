@@ -12532,14 +12532,14 @@ mod tests {
             return;
         }
         let hit_page = PageNo::from_index(last);
-        ready.pages.text[last as usize] = Some(TextLayer {
-            page: hit_page,
-            plain: "cláusula".into(),
-            glyphs: vec![Glyph::new(
+        ready.pages.text[last as usize] = Some(TextLayer::new(
+            hit_page,
+            "cláusula".into(),
+            vec![Glyph::new(
                 "cláusula",
                 Quad::from_rect(0.0, 0.0, 10.0, 10.0),
             )],
-        });
+        ));
         let file = std::env::temp_dir().join(format!(
             "tsuro-positions-unit-{}-search",
             std::process::id()
@@ -12578,11 +12578,11 @@ mod tests {
         }
         for idx in [0, last] {
             let page = PageNo::from_index(idx);
-            ready.pages.text[idx as usize] = Some(TextLayer {
+            ready.pages.text[idx as usize] = Some(TextLayer::new(
                 page,
-                plain: "alvo".into(),
-                glyphs: vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                "alvo".into(),
+                vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
         let mut session = Session::Ready(Tabs::single(ready));
         let state = |s: &Session| match s {
@@ -12620,11 +12620,11 @@ mod tests {
         }
         for idx in [0, last] {
             let page = PageNo::from_index(idx);
-            ready.pages.text[idx as usize] = Some(TextLayer {
+            ready.pages.text[idx as usize] = Some(TextLayer::new(
                 page,
-                plain: "alvo".into(),
-                glyphs: vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                "alvo".into(),
+                vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
         let mut session = Session::Ready(Tabs::single(ready));
         let t = Tokens::for_theme(Theme::Dark, Lang::Pt);
@@ -13410,11 +13410,11 @@ mod tests {
         }
         for idx in [0, last] {
             let page = PageNo::from_index(idx);
-            ready.pages.text[idx as usize] = Some(TextLayer {
+            ready.pages.text[idx as usize] = Some(TextLayer::new(
                 page,
-                plain: "alvo".into(),
-                glyphs: vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                "alvo".into(),
+                vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::SearchChanged("alvo".into()));
@@ -15174,11 +15174,11 @@ mod tests {
     }
 
     fn fake_layer(page: u32, plain: &str) -> Option<TextLayer> {
-        Some(TextLayer {
-            page: PageNo::from_index(page),
-            plain: plain.into(),
-            glyphs: Vec::new(),
-        })
+        Some(TextLayer::new(
+            PageNo::from_index(page),
+            plain.into(),
+            Vec::new(),
+        ))
     }
 
     #[test]
@@ -15409,11 +15409,11 @@ mod tests {
         if ready.pages.text.is_empty() {
             return;
         }
-        ready.pages.text[0] = Some(TextLayer {
-            page: PageNo::first(),
-            plain: "ola mundo".into(),
-            glyphs: Vec::new(),
-        });
+        ready.pages.text[0] = Some(TextLayer::new(
+            PageNo::first(),
+            "ola mundo".into(),
+            Vec::new(),
+        ));
         ready
             .annotations
             .push(fake_annot(1, 0, 0, 3, AnnotKind::Highlight, ""));
@@ -15537,11 +15537,7 @@ mod tests {
                 Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
             })
             .collect();
-        TextLayer {
-            page: PageNo::first(),
-            plain: "abc".to_string(),
-            glyphs,
-        }
+        TextLayer::new(PageNo::first(), "abc".to_string(), glyphs)
     }
 
     fn synthetic_ready() -> Ready {
@@ -15608,11 +15604,7 @@ mod tests {
                 Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
             })
             .collect();
-        TextLayer {
-            page: PageNo::first(),
-            plain: "abcdefghijkl".to_string(),
-            glyphs,
-        }
+        TextLayer::new(PageNo::first(), "abcdefghijkl".to_string(), glyphs)
     }
 
     /// Arrasto de um glifo a outro da camada larga: `from`/`to` são índices
@@ -17451,14 +17443,14 @@ mod tests {
 
     /// Camada de texto de uma página a partir de `(cluster, [l, b, r, t])`.
     fn layer_of(glyphs: &[(&str, [f32; 4])]) -> TextLayer {
-        TextLayer {
-            page: PageNo::first(),
-            plain: glyphs.iter().map(|(c, _)| *c).collect(),
-            glyphs: glyphs
+        TextLayer::new(
+            PageNo::first(),
+            glyphs.iter().map(|(c, _)| *c).collect(),
+            glyphs
                 .iter()
                 .map(|(c, [l, b, r, t])| glyph_at(c, *l, *b, *r, *t))
                 .collect(),
-        }
+        )
     }
 
     fn range(start: usize, end: usize) -> TextRange {
@@ -18259,11 +18251,11 @@ mod tests {
         let mut ready = sample_ready()?;
         assert!(ready.page_count() >= 2, "fixture de duas páginas");
         for (page, plain) in [(0u32, LIST_PAGE_A), (1, LIST_PAGE_B)] {
-            ready.pages.text[page as usize] = Some(TextLayer {
-                page: PageNo::from_index(page),
-                plain: plain.into(),
-                glyphs: Vec::new(),
-            });
+            ready.pages.text[page as usize] = Some(TextLayer::new(
+                PageNo::from_index(page),
+                plain.into(),
+                Vec::new(),
+            ));
         }
         let mut annots = Vec::new();
         for i in 0..12u64 {
@@ -22500,11 +22492,7 @@ mod tests {
                         width: 1.0,
                         height: 1.0,
                     },
-                    TextLayer {
-                        page: stale_page,
-                        plain: "velho".into(),
-                        glyphs: Vec::new(),
-                    },
+                    TextLayer::new(stale_page, "velho".into(), Vec::new()),
                 )),
             },
         );
@@ -23237,11 +23225,11 @@ mod tests {
     fn plant_text(ready: &mut Ready, pages: &[(u32, &str)]) {
         for (idx, plain) in pages {
             let page = PageNo::from_index(*idx);
-            ready.pages.text[*idx as usize] = Some(TextLayer {
+            ready.pages.text[*idx as usize] = Some(TextLayer::new(
                 page,
-                plain: plain.to_string(),
-                glyphs: vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                plain.to_string(),
+                vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
     }
 
