@@ -4646,11 +4646,17 @@ fn palette_layer(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     stack![mouse_area(dim).on_press(Message::PaletteClose), card].into()
 }
 
-/// Título de 1 linha para a linha da paleta: outline trunca como no
-/// painel; o resto só colapsa whitespace (trechos já vêm colapsados).
+/// Título de 1 linha para a linha da paleta: outline e nota de marcador
+/// truncam como no painel; o resto só colapsa whitespace (trechos já vêm
+/// colapsados). A nota truncada é só o que a linha mostra — o texto gravado
+/// continua inteiro no store.
 fn palette_title(item: &PaletteItem) -> String {
     match item {
         PaletteItem::OutlineRow { title, .. } => outline_title(title),
+        PaletteItem::BookmarkHit { note, label, .. } => match note {
+            Some(note) => clip_one_line(note, ANNOT_ROW_CHARS),
+            None => label.clone(),
+        },
         _ => item
             .title()
             .split_whitespace()
@@ -8297,7 +8303,7 @@ mod tests {
 
     #[test]
     fn palette_title_keeps_rows_single_line() {
-        use super::{palette_title, PaletteItem};
+        use super::{palette_title, PaletteItem, ANNOT_ROW_CHARS};
         use crate::page::PageNo;
         use std::path::PathBuf;
         let outline = PaletteItem::OutlineRow {
@@ -8317,6 +8323,24 @@ mod tests {
             excerpt: "trecho limpo".into(),
         };
         assert_eq!(palette_title(&hit), "trecho limpo");
+        // Nota longa no título: a linha corta em `ANNOT_ROW_CHARS`, sem a
+        // quebra estourar a altura fixa; o store guarda o texto inteiro.
+        let long = "palavra ".repeat(40);
+        let bookmark = PaletteItem::BookmarkHit {
+            page: PageNo::first(),
+            note: Some(long.clone()),
+            label: "Marcador · 1".into(),
+        };
+        let shown = palette_title(&bookmark);
+        assert_eq!(shown.chars().count(), ANNOT_ROW_CHARS + 1, "{shown:?}");
+        assert!(shown.ends_with('…'), "{shown:?}");
+        assert_eq!(bookmark.title(), long, "o título cru guarda a nota");
+        let plain = PaletteItem::BookmarkHit {
+            page: PageNo::first(),
+            note: None,
+            label: "Marcador · 2".into(),
+        };
+        assert_eq!(palette_title(&plain), "Marcador · 2");
     }
 
     #[test]

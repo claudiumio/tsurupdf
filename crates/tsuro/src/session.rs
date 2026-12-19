@@ -9426,23 +9426,28 @@ impl Ready {
             );
             return false;
         }
-        if let Err(e) = crate::bookmarks::read_bookmarks() {
-            self.save_status = Some(format!(
-                "{}: {e}",
-                self.lang
-                    .pick("Erro ao ler marcador", "Failed to read bookmark")
-            ));
-            return false;
-        }
-        let note = self
-            .bookmarks
+        let live = match crate::bookmarks::read_bookmarks() {
+            Ok(all) => crate::bookmarks::find_bookmarks(&all, &path)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang
+                        .pick("Erro ao ler marcador", "Failed to read bookmark")
+                ));
+                return false;
+            }
+        };
+        let note = live
             .iter()
             .find(|bookmark| bookmark.page == page)
             .and_then(|bookmark| bookmark.note.clone());
         self.bookmark_note = Some(BookmarkNoteDraft {
             page,
             text: note.unwrap_or_default(),
-            existed: self.bookmarks.iter().any(|bookmark| bookmark.page == page),
+            existed: live.iter().any(|bookmark| bookmark.page == page),
         });
         true
     }
@@ -22917,7 +22922,7 @@ mod tests {
 
     /// #221: falha ao gravar não pode fechar o editor nem dizer que guardou.
     #[test]
-    fn bookmark_note_save_failure_keeps_the_draft_and_reports() {
+    fn bookmark_note_unreadable_store_keeps_the_draft_and_reports() {
         let Some(ready) = sample_ready() else {
             return;
         };
@@ -22952,6 +22957,60 @@ mod tests {
             );
         });
         let _ = std::fs::remove_dir(&store);
+    }
+
+    /// Store legível e gravação impossível: a leitura passa, quem falha é
+    /// `save_bookmarks`. O editor continua aberto com o texto digitado, o
+    /// status diz que não gravou e o arquivo fica intacto.
+    #[cfg(unix)]
+    #[test]
+    fn bookmark_note_write_failure_keeps_the_draft_and_reports() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-readonly",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("bookmarks");
+        std::fs::write(&store, "").unwrap();
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("rascunho".into()),
+            );
+            let open = std::fs::metadata(&dir).unwrap().permissions();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // Raiz ignora o bit de escrita do dono: sem como forçar a falha.
+            let forced = std::fs::write(dir.join("probe"), b"x").is_err();
+            let _ = std::fs::remove_file(dir.join("probe"));
+            if !forced {
+                std::fs::set_permissions(&dir, open).unwrap();
+                return;
+            }
+            apply(&mut session, Message::BookmarkNoteSave);
+            std::fs::set_permissions(&dir, open).unwrap();
+            let doc = active_ready(&session);
+            let draft = doc
+                .bookmark_note
+                .as_ref()
+                .expect("editor continua aberto com o texto");
+            assert_eq!(draft.text, "rascunho");
+            assert!(doc.bookmarks.is_empty());
+            let status = doc.save_status.clone().unwrap_or_default();
+            assert!(status.contains("Erro ao salvar nota"), "{status}");
+            assert!(
+                !status.contains("Nota do marcador salva"),
+                "sem gravação não há promessa de salvamento: {status}"
+            );
+            assert_eq!(std::fs::read_to_string(&store).unwrap(), "", "nada gravado");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
