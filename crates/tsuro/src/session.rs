@@ -1306,8 +1306,15 @@ impl PaletteAction {
 
     /// Comando de documento: age na aba na tela, então não vale no Início,
     /// onde não há documento aberto (`Abrir PDF…` é a exceção dos dois lados).
+    /// A resposta vem do guard do router, não de uma segunda lista: uma ação
+    /// nova não pode ficar fora dele por omissão.
     fn needs_document(self) -> bool {
-        !matches!(self, PaletteAction::OpenFile)
+        match self.message() {
+            Some(message) => acts_on_active_document(&message),
+            // Sem mensagem: ir para página e os escopos de marcação agem no
+            // documento da tela.
+            None => true,
+        }
     }
 
     /// Vale no contexto? No Início só `Abrir PDF…` age; com documento na
@@ -7745,6 +7752,8 @@ fn acts_on_active_document(message: &Message) -> bool {
             | Message::HistoryBack
             | Message::HistoryForward
             | Message::SetViewMode(_)
+            | Message::TogglePages
+            | Message::ToggleBookmark
     )
 }
 
@@ -8427,6 +8436,11 @@ pub(crate) fn shortcut_hint(msg: &Message) -> Option<&'static str> {
             "Ctrl+K"
         }),
         Message::RotateView => Some("R"),
+        Message::FocusSearch => Some(if cfg!(target_os = "macos") {
+            "Cmd+F"
+        } else {
+            "Ctrl+F"
+        }),
         Message::ToggleTool => Some("T"),
         Message::CopyAnnotations => Some("M"),
         Message::CopySelection => Some(if cfg!(target_os = "macos") {
@@ -13705,7 +13719,6 @@ mod tests {
                     | Message::ClosePrintDialog
                     | Message::SearchNext
                     | Message::SearchPrev
-                    | Message::FocusSearch
                     | Message::ZoomIn
                     | Message::ZoomOut
             )
@@ -13786,6 +13799,7 @@ mod tests {
             Message::PickFile,
             Message::OpenPalette,
             Message::RotateView,
+            Message::FocusSearch,
             Message::ToggleTool,
             Message::CopyAnnotations,
             Message::CopySelection,
@@ -13799,7 +13813,7 @@ mod tests {
             Message::HistoryBack,
             Message::HistoryForward,
         ];
-        assert_eq!(hinted.len(), 15);
+        assert_eq!(hinted.len(), 16);
         for msg in hinted {
             let hint = shortcut_hint(&msg).expect("com hint");
             assert!(hint.is_ascii(), "hint não-ASCII: {hint:?} ({msg:?})");
@@ -23178,6 +23192,42 @@ mod tests {
         });
     }
 
+    /// Disponibilidade da paleta e guard do router são a mesma resposta: a
+    /// ação não pode prometer "abre um PDF" para um comando que o router
+    /// deixaria passar, nem o contrário.
+    #[test]
+    fn palette_document_actions_follow_the_router_guard() {
+        for id in PaletteAction::ALL {
+            match id.message() {
+                Some(message) => assert_eq!(
+                    id.needs_document(),
+                    acts_on_active_document(&message),
+                    "{id:?} discordo do guard do router"
+                ),
+                None => assert!(id.needs_document(), "{id:?} age num documento"),
+            }
+        }
+        // Os dois comandos que só a paleta oferece agem no documento escondido
+        // quando o Início está na tela: o guard precisa barrá-los.
+        assert!(acts_on_active_document(&Message::TogglePages));
+        assert!(acts_on_active_document(&Message::ToggleBookmark));
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::GoHome);
+            apply(&mut session, Message::TogglePages);
+            apply(&mut session, Message::ToggleBookmark);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            let doc = tabs.active();
+            assert!(!doc.pages_open, "painel não abre com o Início na tela");
+            assert!(doc.bookmarks.is_empty(), "marcador não nasce escondido");
+        });
+    }
+
     /// O que a linha mostra como atalho é a tecla, nunca a condição que falta
     /// nem a dica de uso: só ações com mensagem despachável têm atalho.
     #[test]
@@ -23270,17 +23320,37 @@ mod tests {
     fn palette_confirm_on_blocked_row_keeps_the_selection() {
         // No Início vazio e sobre as abas, Enter repetido numa linha bloqueada
         // não despacha (nem abre o seletor de arquivo) e não perde a seleção.
+        // O alvo fica fora da linha 0 de propósito: um rebuild devolveria a
+        // seleção para o topo e o teste precisa ver a diferença.
+        let blocked_at = |palette: &PaletteState| -> usize {
+            let index = palette
+                .items()
+                .iter()
+                .position(PaletteItem::blocked)
+                .expect("linha bloqueada na lista");
+            assert_ne!(index, 0, "alvo do Enter tem que estar fora do topo");
+            index
+        };
         let mut session = Session::Empty(EmptyState::default());
         apply(&mut session, Message::OpenPalette);
-        apply(&mut session, Message::PaletteQuery("zoom".into()));
+        let target = match &session {
+            Session::Empty(empty) => blocked_at(empty.palette.as_ref().expect("paleta aberta")),
+            other => panic!("esperava Empty, veio {other:?}"),
+        };
+        if let Session::Empty(empty) = &mut session {
+            empty.palette.as_mut().expect("paleta aberta").selected = Some(target);
+        }
         for _ in 0..3 {
             apply(&mut session, Message::PaletteConfirm);
             match &session {
                 Session::Empty(empty) => {
                     let palette = empty.palette.as_ref().expect("paleta segue aberta");
-                    assert!(palette.items()[0].blocked());
-                    assert_eq!(palette.selected(), Some(0));
-                    assert_eq!(palette.query(), "zoom", "a query digitada fica");
+                    assert!(palette.items()[target].blocked());
+                    assert_eq!(
+                        palette.selected(),
+                        Some(target),
+                        "Enter bloqueado não devolve a seleção ao topo"
+                    );
                 }
                 other => panic!("esperava Empty, veio {other:?}"),
             }
@@ -23293,15 +23363,33 @@ mod tests {
             let mut session = Session::Ready(Tabs::single(ready));
             apply(&mut session, Message::GoHome);
             apply(&mut session, Message::OpenPalette);
-            apply(&mut session, Message::PaletteQuery("aumentar".into()));
+            let target = match &session {
+                Session::Ready(tabs) => blocked_at(
+                    tabs.home()
+                        .expect("Início aberto")
+                        .palette
+                        .as_ref()
+                        .expect("paleta aberta"),
+                ),
+                other => panic!("esperava Ready, veio {other:?}"),
+            };
+            if let Session::Ready(tabs) = &mut session {
+                if let Some(palette) = tabs.home.as_mut().and_then(|home| home.palette.as_mut()) {
+                    palette.selected = Some(target);
+                }
+            }
             for _ in 0..3 {
                 apply(&mut session, Message::PaletteConfirm);
                 let Session::Ready(tabs) = &session else {
                     panic!("esperava Ready");
                 };
-                let palette = tabs.home().expect("Início segue na tela").palette.as_ref();
-                let palette = palette.expect("paleta segue aberta");
-                assert_eq!(palette.selected(), Some(0));
+                let palette = tabs
+                    .home()
+                    .expect("Início segue na tela")
+                    .palette
+                    .as_ref()
+                    .expect("paleta segue aberta");
+                assert_eq!(palette.selected(), Some(target));
                 assert_eq!(tabs.active().view_rotation, 1, "nada despachou");
                 assert!(tabs.pending_gen().is_none(), "nenhum arquivo aberto");
             }
