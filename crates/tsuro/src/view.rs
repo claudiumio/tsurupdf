@@ -23,11 +23,11 @@ use crate::session::CachedSurface;
 use crate::session::PermissionsState;
 use crate::session::{
     display_pt, display_rect, is_step_back, marker_side, page_pt_at, AnnotColor, AnnotKind,
-    AnnotScope, AnnotationRow, MenuCommand, MenuEntry, Message, NavCmd, NoteDraft, OpenSource,
-    PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode, Ready, RecoveryState,
-    Session, SettingsPanel, SettingsSection, Signatures, StepBackAsk, Tabs, Tool, UpdateState,
-    ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W,
-    SIG_PANEL_W, THUMB_ROW,
+    AnnotScope, AnnotationRow, BookmarkNoteDraft, MenuCommand, MenuEntry, Message, NavCmd,
+    NoteDraft, OpenSource, PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode,
+    Ready, RecoveryState, Session, SettingsPanel, SettingsSection, Signatures, StepBackAsk, Tabs,
+    Tool, UpdateState, ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP,
+    DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
@@ -239,6 +239,11 @@ pub fn palette_scroll_id() -> iced::widget::Id {
     iced::widget::Id::new("tsuro-palette-list")
 }
 
+/// Campo da nota do marcador (#221): o editor abre com o foco nele.
+pub fn bookmark_note_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tsuro-bookmark-note")
+}
+
 /// Altura máxima da lista da paleta (~10 linhas); além disso, scroll.
 const PALETTE_LIST_MAX_H: f32 = 420.0;
 
@@ -364,6 +369,9 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         // centrado — só o fundo escurece e cancela no clique (como o de
         // impressão), que também captura os cliques de fora.
         note_layer(tabs, t)
+    } else if tabs.bookmark_note.is_some() {
+        // Nota do marcador (#221): cartão centrado, mesmo padrão de captura.
+        bookmark_note_layer(tabs, t)
     } else if tabs.save_warning {
         // Aviso de documento assinado (⋯ → Salvar cópia): captura tudo.
         save_warning_layer(t)
@@ -2953,6 +2961,74 @@ fn note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         });
     stack![mouse_area(dim).on_press(Message::NoteCancel), card,].into()
 }
+
+/// Nota do marcador (#221): cartão centrado com um campo de uma linha. Mesmo
+/// padrão do post-it — o fundo escurece e cancela no clique, o cartão engole o
+/// clique e o campo recebe o foco ao abrir. Esc fecha (EscapeCaptured).
+fn bookmark_note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
+    let Some(draft) = ready.bookmark_note.as_ref() else {
+        return Space::new().width(Length::Fill).into();
+    };
+    let dim = container(Space::new().width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(kiri::scrim())),
+            ..container::Style::default()
+        });
+    let card = container(mouse_area(bookmark_note_card(draft, t)).on_press(Message::PrintNop))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+    stack![mouse_area(dim).on_press(Message::BookmarkNoteCancel), card,].into()
+}
+
+fn bookmark_note_card(draft: &BookmarkNoteDraft, t: Tokens) -> Element<'_, Message> {
+    let page = draft.page.index() + 1;
+    // Sem marcador, salvar vazio não cria nada: o botão só vale com texto.
+    let can_save = draft.existed || !draft.text.trim().is_empty();
+    let input = text_input(
+        t.lang
+            .pick("Escreva uma nota curta…", "Write a short note…"),
+        &draft.text,
+    )
+    .id(bookmark_note_input_id())
+    .on_input(Message::BookmarkNoteChanged)
+    .on_submit(Message::BookmarkNoteSave)
+    .style(kiri::bar_input_style(t))
+    .padding([8, 10])
+    .size(13)
+    .width(Length::Fill);
+    container(
+        column![
+            text(t.lang.pick("NOTA DO MARCADOR", "BOOKMARK NOTE"))
+                .size(10)
+                .color(t.muted),
+            text(format!("{} {page}", t.lang.pick("Página", "Page")))
+                .size(12)
+                .color(t.muted),
+            input,
+            row![
+                Space::new().width(Length::Fill),
+                crate::ui::action::ghost(t, text(t.lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::BookmarkNoteCancel)
+                    .view(),
+                crate::ui::action::primary(t, text(t.lang.pick("Salvar", "Save")).size(13))
+                    .on_press_maybe(can_save.then_some(Message::BookmarkNoteSave))
+                    .view(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fixed(440.0))
+    .padding(16)
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
+    .into()
+}
+
 /// Mini-toolbar da seleção (issue #51): os mesmos quatro `Annotate` da topbar
 /// num segmento flutuante ancorado no trecho. Sem dim: o cartão posicionado
 /// por padding não captura clique fora dos botões. Folha sempre branca, então
