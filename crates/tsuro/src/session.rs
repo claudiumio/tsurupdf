@@ -8737,7 +8737,9 @@ impl Ready {
             destructive: false,
         }));
         // Modo foco (issue #153): documento na janela inteira, chrome por cima
-        // ao chegar no topo. A linha mostra o estado e leva a saída.
+        // ao chegar no topo. A linha nomeia o que o clique faz — entrar ou
+        // sair — e por isso não vem marcada: marcação é de escolha entre
+        // opções (as duas linhas de página acima), não de ação que alterna.
         entries.push(MenuEntry::Command(MenuCommand {
             icon: Some(if focused {
                 "fullscreen-exit"
@@ -8751,7 +8753,7 @@ impl Ready {
             }
             .to_string(),
             message: Some(Message::ToggleFocusMode),
-            selected: focused,
+            selected: false,
             destructive: false,
         }));
         entries.push(MenuEntry::Theme(pref));
@@ -13597,8 +13599,13 @@ mod tests {
                 "a altura cedida é a soma do chrome que saiu"
             );
             assert_eq!(pane_height(&session), window - focus_chrome);
+            // Piso estrutural, não mágico: o foco precisa devolver ao menos a
+            // faixa de comandos e o progresso — é o que o leitor sente sumir.
+            // O ganho exato depende da plataforma (barra unificada do macOS
+            // come o respiro dos semáforos), então a régua é a linha.
             assert!(
-                (normal_chrome - focus_chrome) >= 80.0,
+                (normal_chrome - focus_chrome)
+                    >= crate::view::command_row_height() + crate::kiri::PROGRESS_HEIGHT,
                 "ganho de leitura real numa janela de 768: {} px",
                 normal_chrome - focus_chrome
             );
@@ -13811,7 +13818,9 @@ mod tests {
         });
     }
 
-    /// O ⋯ oferece a entrada e a saída do modo, com o estado marcado.
+    /// O ⋯ oferece a entrada e a saída do modo. A linha nomeia o que o clique
+    /// faz e não vem marcada: marcação ali é de escolha entre opções, e a
+    /// saída é ação, não estado escolhido.
     #[test]
     fn the_menu_offers_the_way_into_and_out_of_focus_mode() {
         let Some(ready) = sample_ready() else {
@@ -13840,7 +13849,7 @@ mod tests {
         apply(&mut session, Message::ToggleFocusMode);
         let (label, selected) = row(&session);
         assert_eq!(label, "Sair do modo foco");
-        assert!(selected);
+        assert!(!selected, "a saída não é escolha marcada");
     }
 
     /// O ponteiro que chega à faixa do topo devolve o chrome e o que sai o

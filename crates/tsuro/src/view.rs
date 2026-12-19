@@ -526,10 +526,15 @@ fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     .into()
 }
 
-/// Altura da faixa do topo que devolve o chrome no modo foco: exatamente o que
-/// a barra desenha quando volta, para o ponteiro não precisar de pontaria.
-fn focus_band(tabs: &Tabs) -> f32 {
-    focus_top_inset() + chrome_rows(true, tabs.strip_visible()).height() + kiri::CHROME_GAP
+/// Altura do chrome que volta no modo foco — o que `focus_bar` desenha, com a
+/// moldura da janela incluída. É também a faixa do topo que devolve o chrome,
+/// então o ponteiro não precisa de pontaria: mesma moldura, mesma barra.
+fn focus_bar_height(tabs: &Tabs) -> f32 {
+    frame_top()
+        + focus_top_inset()
+        + bar_height()
+        + chrome_rows(true, tabs.strip_visible()).above
+        + kiri::CHROME_GAP
 }
 
 /// Faixa invisível do modo foco (issue #153): o ponteiro que chega ao topo da
@@ -541,7 +546,7 @@ fn focus_zone(tabs: &Tabs) -> Element<'_, Message> {
         mouse_area(
             container(Space::new().width(Length::Fill).height(Length::Fill))
                 .width(Length::Fill)
-                .height(Length::Fixed(focus_band(tabs))),
+                .height(Length::Fixed(focus_bar_height(tabs))),
         )
         .on_enter(Message::FocusBar(true))
         .on_exit(Message::FocusBar(false)),
@@ -555,13 +560,13 @@ fn focus_zone(tabs: &Tabs) -> Element<'_, Message> {
 /// O chrome do modo foco, por cima da página: barra, faixa de comandos,
 /// progresso e faixa de abas, com fundo opaco para a folha não vazar atrás. O
 /// clique no vazio da barra não cai na página.
+///
+/// O respiro da moldura entra aqui dentro, e não só na coluna do `chrome`: é o
+/// que faz a barra que volta cair no mesmo eixo da barra de sempre e do cartão
+/// do ⋯. O fundo pinta a moldura toda, então não sobra fresta de folha no topo.
 fn focus_bar<'a>(session: &'a Session, tabs: &'a Tabs, t: Tokens) -> Element<'a, Message> {
     let mut col = column![].spacing(0);
-    if kiri::Metrics::current().unified_title() {
-        col = col.push(drag_band_of(focus_top_inset()));
-    } else {
-        col = col.push(Space::new().height(Length::Fixed(focus_top_inset())));
-    }
+    col = col.push(drag_band_of(focus_top_inset()));
     col = col.push(topbar(session, t));
     col = col.push(command_row(tabs, t));
     col = col.push(progress(tabs, t));
@@ -573,6 +578,12 @@ fn focus_bar<'a>(session: &'a Session, tabs: &'a Tabs, t: Tokens) -> Element<'a,
         mouse_area(
             container(col)
                 .width(Length::Fill)
+                .padding(Padding {
+                    top: frame_top(),
+                    right: ROOT_PAD,
+                    bottom: 0.0,
+                    left: ROOT_PAD,
+                })
                 .style(move |_| container::Style {
                     background: Some(Background::Color(t.bg)),
                     ..container::Style::default()
