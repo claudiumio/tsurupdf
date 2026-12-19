@@ -564,6 +564,36 @@ mod tests {
     }
 
     #[test]
+    fn expanded_lowercase_hit_covers_the_whole_original_char() {
+        // `İ` vira `i` + marca: uma agulha que casa só o começo do minúsculo
+        // continua destacando o char original inteiro.
+        let layer = mixed_layer("a\u{130}");
+        assert_eq!(ranges_of("ai", &layer), vec![(0, 3)]);
+        let dotted = find_hits("i\u{307}", &layer);
+        assert_eq!(dotted.len(), 1);
+        assert_eq!(
+            &layer.plain[dotted[0].range.start..dotted[0].range.end],
+            "\u{130}"
+        );
+    }
+
+    #[test]
+    fn reordered_marks_keep_the_next_char_on_its_byte() {
+        // `A` + acento + ponto recompoõe na ordem das marcas: o `b` depois do
+        // cluster fica no byte 6 do plain, não no 7.
+        let plain = "xA\u{301}\u{323}b";
+        let layer = mixed_layer(plain);
+        assert_eq!(ranges_of("b", &layer), vec![(6, 7)]);
+        assert_eq!(&layer.plain[6..7], "b");
+        let cluster = find_hits("\u{1ea1}\u{301}", &layer);
+        assert_eq!(cluster.len(), 1);
+        assert_eq!(
+            &layer.plain[cluster[0].range.start..cluster[0].range.end],
+            "A\u{301}\u{323}"
+        );
+    }
+
+    #[test]
     fn fold_is_built_once_per_layer() {
         let layer = mixed_layer("AÇÃO aç");
         assert_eq!(layer.folded(), "ação aç", "o dobrado já nasce com a camada");

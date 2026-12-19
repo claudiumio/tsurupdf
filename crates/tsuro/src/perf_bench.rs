@@ -608,6 +608,80 @@ fn bench_many_docs_rss(name: &str, path: &Path, docs: usize) {
     );
 }
 
+/// Documento sintético para a busca: 2.000 páginas A4 de texto, 3.150
+/// caracteres por página, sem PDF no meio (o mesmo número em qualquer máquina).
+fn search_bench_text(accented: bool) -> String {
+    const CHARS: usize = 3_150;
+    let base = if accented {
+        "A ação do coração não é só ilusão, é razão; a ação do coração não é ilusão. "
+    } else {
+        "A acao do coracao nao e so ilusao, e razao; a acao do coracao nao e ilusao. "
+    };
+    let mut text = String::with_capacity(CHARS + base.len());
+    while text.len() < CHARS {
+        text.push_str(base);
+    }
+    let mut cut = CHARS.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text
+}
+
+fn search_bench_layer(index: u32, plain: String) -> crate::page::TextLayer {
+    let mut glyphs = Vec::with_capacity(plain.chars().count());
+    let mut x = 0.0f32;
+    let mut buf = [0u8; 4];
+    for ch in plain.chars() {
+        let piece = ch.encode_utf8(&mut buf);
+        glyphs.push(crate::page::Glyph::with_len(
+            piece.len(),
+            crate::page::Quad::from_rect(x, 0.0, x + 5.0, 10.0),
+        ));
+        x += 5.0;
+    }
+    crate::page::TextLayer::new(PageNo::from_index(index), plain, glyphs)
+}
+
+/// Uma tecla por linha: o giro que o `update` faz a cada `SearchChanged`,
+/// sobre páginas que já chegaram dobradas. `mean_ms` é o melhor de três.
+///
+/// `cargo test -p tsuro --release search_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
+fn search_bench() {
+    const PAGES: u32 = 2_000;
+    for accented in [true, false] {
+        let text = search_bench_text(accented);
+        let start = Instant::now();
+        let pages: Vec<Option<crate::page::TextLayer>> = (0..PAGES)
+            .map(|index| Some(search_bench_layer(index, text.clone())))
+            .collect();
+        let build_ms = start.elapsed().as_secs_f64() * 1e3;
+        let plain_bytes: usize = pages.iter().flatten().map(|page| page.plain.len()).sum();
+        let fold_bytes: usize = pages.iter().flatten().map(|page| page.fold_bytes()).sum();
+        let kind = if accented { "accented" } else { "ascii" };
+        println!(
+            "bench,synthetic-{kind},build,pages={PAGES},build_ms={build_ms:.1},\
+             plain_bytes={plain_bytes},fold_bytes={fold_bytes}"
+        );
+        let mut total = 0.0;
+        for query in ["a", "ac", "aç", "ação", "ação d", "ação do"] {
+            let (mut best, mut hits) = (f64::MAX, 0usize);
+            for _ in 0..3 {
+                let start = Instant::now();
+                let search = crate::search::Search::derive(query, &pages);
+                best = best.min(start.elapsed().as_secs_f64() * 1e3);
+                hits = search.hits().len();
+            }
+            total += best;
+            println!("bench,synthetic-{kind},key,query={query},mean_ms={best:.3},hits={hits}");
+        }
+        println!("bench,synthetic-{kind},typing,keys=6,total_ms={total:.1}");
+    }
+}
+
 #[test]
 #[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
 fn perf_bench() {
