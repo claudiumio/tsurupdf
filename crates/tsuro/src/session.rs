@@ -19426,6 +19426,91 @@ mod tests {
         }
     }
 
+    /// CLA-138: o teste acima cobre a rotação da vista numa página sem
+    /// `/Rotate`. Com o `/Rotate` do arquivo o clique tem de cair no glifo que
+    /// o usuário vê — e o ponto vem da tinta do bitmap renderizado, nunca de
+    /// `display_rect`, senão o teste concorda consigo mesmo.
+    #[test]
+    fn click_on_native_rotated_page_selects_the_glyph_under_the_cursor() {
+        for rotate in [0, 90, 180, 270] {
+            let path = std::env::temp_dir().join(format!(
+                "tsuro-cla138-native-{rotate}-{}.pdf",
+                std::process::id()
+            ));
+            std::fs::write(&path, crate::engine::synthetic_rotated_text_pdf(rotate))
+                .expect("pdf do teste");
+            let bytes = std::fs::read(&path).expect("ler pdf");
+            let _ = std::fs::remove_file(&path);
+            let Some(mut ready) =
+                Document::from_bytes(OpenSource::Path(path), Arc::from(bytes.as_slice())).ok()
+            else {
+                return; // sem Pdfium ao lado do binário de teste
+            };
+            let page = PageNo::first();
+            ready.viewport = Viewport {
+                width: 900.0,
+                height: 700.0,
+            };
+            ready.zoom = Zoom::Page;
+            ready.visible = page;
+            if ready
+                .pages
+                .text
+                .get(page.index() as usize)
+                .is_none_or(Option::is_none)
+            {
+                let Ok((_, text)) = ready.engine.page_data(page) else {
+                    return;
+                };
+                ready.pages.text[page.index() as usize] = Some(text);
+            }
+            let media = ready.media(page);
+            let mut session = Session::Ready(Tabs::single(ready));
+            for step in 0..4u8 {
+                if step > 0 {
+                    apply(&mut session, Message::RotateView);
+                }
+                let Session::Ready(ready) = &session else {
+                    panic!("expected Ready");
+                };
+                assert_eq!(ready.view_rotation, step);
+                let surface = ready
+                    .engine
+                    .render(page, Scale::from_factor(1.0), step)
+                    .expect("render");
+                let ink = crate::engine::ink_bounds(&surface.bitmap)
+                    .unwrap_or_else(|| panic!("/Rotate {rotate}: bitmap sem tinta"));
+                let at = [(ink.0 + ink.2) / 2.0, (ink.1 + ink.3) / 2.0];
+                let (dw, dh) = (surface.bitmap.width as f32, surface.bitmap.height as f32);
+                let page_pt = page_pt_at(at, media, step, dw, dh);
+                apply(
+                    &mut session,
+                    Message::PointerDown {
+                        page,
+                        page_pt,
+                        sheet: [0.0, 0.0],
+                    },
+                );
+                let Session::Ready(ready) = &session else {
+                    panic!("expected Ready");
+                };
+                let (sel_page, quads) = ready.selection_quads().unwrap_or_else(|| {
+                    panic!("/Rotate {rotate} vista {step}: clique na tinta não selecionou")
+                });
+                assert_eq!(sel_page, page);
+                assert!(
+                    quads.iter().any(|q| {
+                        let [qx, qy, qw, qh] = display_rect(*q, media, step, dw, dh);
+                        (qx - 1.0..=qx + qw + 1.0).contains(&at[0])
+                            && (qy - 1.0..=qy + qh + 1.0).contains(&at[1])
+                    }),
+                    "/Rotate {rotate} vista {step}: quad pintado longe do clique"
+                );
+                apply(&mut session, Message::PointerUp { page, page_pt });
+            }
+        }
+    }
+
     #[test]
     fn rotated_render_swaps_bitmap_dims() {
         let Some(ready) = sample_ready() else {
