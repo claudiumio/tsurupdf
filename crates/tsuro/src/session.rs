@@ -1242,10 +1242,12 @@ pub(crate) enum PaletteAction {
     FindAnnotsPage,
     /// Entra no escopo de marcações, todas as abas abertas (#130, F-MARC-03).
     FindAnnotsDocs,
+    /// Alterna Selecionar ↔ Marcador (tecla T, F-NAV-04).
+    ToggleTool,
 }
 
 impl PaletteAction {
-    pub(crate) const ALL: [PaletteAction; 12] = [
+    pub(crate) const ALL: [PaletteAction; 13] = [
         PaletteAction::OpenFile,
         PaletteAction::GoToPage,
         PaletteAction::ZoomIn,
@@ -1258,6 +1260,7 @@ impl PaletteAction {
         PaletteAction::ToggleBookmark,
         PaletteAction::FindAnnotsPage,
         PaletteAction::FindAnnotsDocs,
+        PaletteAction::ToggleTool,
     ];
 
     /// Escopo de marcações que a ação abre; `None` é ação comum.
@@ -1269,9 +1272,47 @@ impl PaletteAction {
         }
     }
 
-    /// Vale no Início? Lá o documento está escondido: só abrir.
-    fn on_home(self) -> bool {
-        matches!(self, PaletteAction::OpenFile)
+    /// Mensagem que a ação despacha: a mesma que o atalho de teclado produz,
+    /// então o rótulo do atalho sai do handler, não de uma segunda tabela.
+    /// `None` quando a ação não é um comando de teclado (foca um campo, abre
+    /// um escopo de busca).
+    fn message(self) -> Option<Message> {
+        Some(match self {
+            PaletteAction::OpenFile => Message::PickFile,
+            PaletteAction::GoToPage => return None,
+            PaletteAction::ZoomIn => Message::ZoomIn,
+            PaletteAction::ZoomOut => Message::ZoomOut,
+            PaletteAction::RotateView => Message::RotateView,
+            PaletteAction::OpenPrintDialog => Message::OpenPrintDialog,
+            PaletteAction::SaveCopyRequested => Message::SaveCopyRequested,
+            PaletteAction::TogglePages => Message::TogglePages,
+            PaletteAction::FocusSearch => Message::FocusSearch,
+            PaletteAction::ToggleBookmark => Message::ToggleBookmark,
+            PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => return None,
+            PaletteAction::ToggleTool => Message::ToggleTool,
+        })
+    }
+
+    /// Atalho que executa a ação fora da paleta; `None` quando não há tecla.
+    /// Zoom fica fora de `shortcut_hint` (não há item de menu para ele), mas
+    /// as teclas valem: o rótulo é o mesmo que o handler aceita.
+    fn shortcut(self) -> Option<&'static str> {
+        match self {
+            PaletteAction::ZoomIn => Some("+"),
+            PaletteAction::ZoomOut => Some("-"),
+            _ => self.message().as_ref().and_then(shortcut_hint),
+        }
+    }
+
+    /// Comando de documento: no Início não há documento na tela.
+    fn needs_document(self) -> bool {
+        !matches!(self, PaletteAction::OpenFile)
+    }
+
+    /// Condição que falta para a ação valer; `None` quando ela vale agora.
+    fn blocked(self, home: bool, lang: Lang) -> Option<&'static str> {
+        (home && self.needs_document())
+            .then(|| lang.pick("Abra um PDF primeiro", "Open a PDF first"))
     }
 }
 
@@ -1303,7 +1344,10 @@ pub(crate) enum PaletteItem {
     Action {
         id: PaletteAction,
         title: &'static str,
+        /// Atalho ou, quando bloqueada, a condição que falta para valer.
         hint: Option<&'static str>,
+        /// Fora de contexto agora: aparece para ser descoberta e não despacha.
+        blocked: bool,
     },
     DocHit {
         page: PageNo,
@@ -1351,51 +1395,50 @@ pub(crate) enum PaletteItem {
 }
 
 impl PaletteItem {
-    pub(crate) fn action(id: PaletteAction, lang: Lang) -> Self {
-        let (title, hint) = match id {
-            PaletteAction::OpenFile => (
-                lang.pick("Abrir PDF…", "Open PDF…"),
-                shortcut_hint(&Message::PickFile),
-            ),
-            PaletteAction::GoToPage => (
-                lang.pick("Ir para página…", "Go to page…"),
-                Some(lang.pick("Digite o número", "Type a number")),
-            ),
-            PaletteAction::ZoomIn => (lang.pick("Aumentar zoom", "Zoom in"), Some("+")),
-            PaletteAction::ZoomOut => (lang.pick("Diminuir zoom", "Zoom out"), Some("-")),
-            PaletteAction::RotateView => (
-                lang.pick("Girar vista (90°)", "Rotate view (90°)"),
-                Some("R"),
-            ),
-            PaletteAction::OpenPrintDialog => (
-                lang.pick("Imprimir…", "Print…"),
-                shortcut_hint(&Message::OpenPrintDialog),
-            ),
-            PaletteAction::SaveCopyRequested => (
-                lang.pick("Salvar cópia com marcações…", "Save copy with marks…"),
-                shortcut_hint(&Message::SaveCopyRequested),
-            ),
-            PaletteAction::TogglePages => (lang.pick("Painel de páginas", "Pages panel"), None),
-            PaletteAction::FocusSearch => (
-                lang.pick("Buscar no documento", "Find in document"),
-                shortcut_hint(&Message::FocusSearch),
-            ),
-            PaletteAction::ToggleBookmark => {
-                (lang.pick("Alternar marcador", "Toggle bookmark"), None)
+    /// `home`: o Início está na tela, sem documento — as ações de documento
+    /// aparecem bloqueadas, com a condição no lugar do atalho.
+    pub(crate) fn action(id: PaletteAction, lang: Lang, home: bool) -> Self {
+        let title = match id {
+            PaletteAction::OpenFile => lang.pick("Abrir PDF…", "Open PDF…"),
+            PaletteAction::GoToPage => lang.pick("Ir para página…", "Go to page…"),
+            PaletteAction::ZoomIn => lang.pick("Aumentar zoom", "Zoom in"),
+            PaletteAction::ZoomOut => lang.pick("Diminuir zoom", "Zoom out"),
+            PaletteAction::RotateView => lang.pick("Girar vista (90°)", "Rotate view (90°)"),
+            PaletteAction::OpenPrintDialog => lang.pick("Imprimir…", "Print…"),
+            PaletteAction::SaveCopyRequested => {
+                lang.pick("Salvar cópia com marcações…", "Save copy with marks…")
             }
-            PaletteAction::FindAnnotsPage => (
-                lang.pick("Marcações nesta página", "Annotations on this page"),
-                Some(lang.pick("Escopo de marcações", "Annotation scope")),
+            PaletteAction::TogglePages => lang.pick("Painel de páginas", "Pages panel"),
+            PaletteAction::FocusSearch => lang.pick("Buscar no documento", "Find in document"),
+            PaletteAction::ToggleBookmark => lang.pick("Alternar marcador", "Toggle bookmark"),
+            PaletteAction::FindAnnotsPage => {
+                lang.pick("Marcações nesta página", "Annotations on this page")
+            }
+            PaletteAction::FindAnnotsDocs => lang.pick(
+                "Marcações em todos os PDFs abertos",
+                "Annotations in all open PDFs",
             ),
-            PaletteAction::FindAnnotsDocs => (
-                lang.pick(
-                    "Marcações em todos os PDFs abertos",
-                    "Annotations in all open PDFs",
-                ),
-                Some(lang.pick("Escopo de marcações", "Annotation scope")),
-            ),
+            PaletteAction::ToggleTool => lang.pick("Alternar ferramenta", "Switch tool"),
         };
-        Self::Action { id, title, hint }
+        let blocked = id.blocked(home, lang);
+        let hint = blocked.or_else(|| id.shortcut()).or(match id {
+            PaletteAction::GoToPage => Some(lang.pick("Digite o número", "Type a number")),
+            PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => {
+                Some(lang.pick("Escopo de marcações", "Annotation scope"))
+            }
+            _ => None,
+        });
+        Self::Action {
+            id,
+            title,
+            hint,
+            blocked: blocked.is_some(),
+        }
+    }
+
+    /// Fora de contexto: descoberta sim, despacho não.
+    pub(crate) fn blocked(&self) -> bool {
+        matches!(self, Self::Action { blocked: true, .. })
     }
 
     pub(crate) fn title(&self) -> &str {
@@ -1586,11 +1629,14 @@ impl PaletteState {
             None => {
                 let mut scored: Vec<(u8, SourceRank, PaletteItem)> = PaletteAction::ALL
                     .into_iter()
-                    .filter(|id| !home || id.on_home())
-                    .map(|id| PaletteItem::action(id, lang))
+                    .map(|id| PaletteItem::action(id, lang, home))
                     .filter_map(|item| {
-                        palette_match(query, item.title())
-                            .map(|score| (score, SourceRank::Action, item))
+                        let rank = if item.blocked() {
+                            SourceRank::Unavailable
+                        } else {
+                            SourceRank::Action
+                        };
+                        palette_match(query, item.title()).map(|score| (score, rank, item))
                     })
                     .collect();
                 scored.extend(self.context.outline_scored(query));
@@ -1656,6 +1702,8 @@ enum SourceRank {
     Global,
     Recent,
     File,
+    /// Ação fora de contexto: aparece para ser descoberta, sempre por último.
+    Unavailable,
 }
 
 impl PaletteContext {
@@ -6932,7 +6980,19 @@ impl Session {
             PaletteAction::TogglePages => self.update(Message::TogglePages),
             PaletteAction::FocusSearch => self.update(Message::FocusSearch),
             PaletteAction::ToggleBookmark => self.update(Message::ToggleBookmark),
+            PaletteAction::ToggleTool => self.update(Message::ToggleTool),
             PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => Task::none(),
+        }
+    }
+
+    /// O contexto pode mudar com a paleta aberta (aba fechada, Início na
+    /// tela): ao confirmar, a disponibilidade é revalidada aqui, não no item
+    /// que a lista guardou.
+    fn action_blocked(&self, id: PaletteAction) -> Option<&'static str> {
+        match self {
+            Session::Empty(empty) => id.blocked(true, empty.lang),
+            Session::Ready(tabs) => id.blocked(tabs.home().is_some(), tabs.active().lang),
+            _ => None,
         }
     }
 
@@ -6955,7 +7015,21 @@ impl Session {
         });
         match confirmed {
             None => self.palette_close(),
-            Some((PaletteItem::Action { id, .. }, _)) => self.run_action(id),
+            Some((PaletteItem::Action { id, .. }, _)) => {
+                if self.action_blocked(id).is_some() {
+                    // Revalida: a paleta fica aberta e relê o contexto atual.
+                    let query = self
+                        .shown_palette()
+                        .map(|palette| palette.query().to_owned())
+                        .unwrap_or_default();
+                    return self
+                        .palette_query(query)
+                        .chain(iced::widget::operation::focus(
+                            crate::view::palette_input_id(),
+                        ));
+                }
+                self.run_action(id)
+            }
             Some((PaletteItem::OutlineRow { page, .. }, _)) => {
                 let _ = self.palette_close();
                 self.outline_jump(page)
@@ -13064,7 +13138,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_on_empty_screen_opens_files_without_document_actions() {
+    fn palette_on_empty_screen_opens_files_and_explains_blocked_actions() {
         let entry = |name: &str, is_dir: bool| FsEntry {
             path: PathBuf::from("/docs").join(name),
             name: name.into(),
@@ -13082,12 +13156,23 @@ mod tests {
         });
         apply(&mut session, Message::OpenPalette);
         let palette = home_palette(&session).expect("paleta aberta");
-        // Só abrir: o resto agiria num documento que não está na tela. O
-        // recente não se repete como PDF da pasta, e pastas não entram.
+        // Abrir e as fontes do Início primeiro (o recente não se repete como
+        // PDF da pasta, pastas não entram); depois as 12 ações de documento,
+        // bloqueadas e com a condição no lugar do atalho.
+        let kinds = palette_kinds(palette);
         assert_eq!(
-            palette_kinds(palette),
-            ["action Abrir PDF…", "recent atas.pdf", "file balanco.pdf"]
+            kinds[..3],
+            [
+                "action Abrir PDF…".to_string(),
+                "recent atas.pdf".to_string(),
+                "file balanco.pdf".to_string(),
+            ]
         );
+        assert_eq!(kinds.len(), 15, "abrir + 12 bloqueadas + 2 arquivos");
+        for item in &palette.items()[3..] {
+            assert!(item.blocked(), "{:?} devia estar bloqueada", item.title());
+            assert_eq!(item.subtitle(), Some("Abra um PDF primeiro"));
+        }
         apply(&mut session, Message::PaletteQuery("bal".into()));
         assert_eq!(
             palette_kinds(home_palette(&session).unwrap()),
@@ -13109,6 +13194,7 @@ mod tests {
                 return;
             };
             apply(&mut session, Message::GoHome);
+            let zoom_before = home_tabs(&session).active().zoom_step_factor();
             let open = home_tabs(&session).active().source.path().to_path_buf();
             if let Session::Ready(tabs) = &mut session {
                 tabs.home.as_mut().unwrap().recents = vec![open];
@@ -13117,12 +13203,25 @@ mod tests {
             let tabs = home_tabs(&session);
             assert!(tabs.palette().is_none(), "a paleta é a do Início");
             assert_eq!(
-                palette_kinds(home_palette(&session).unwrap()),
+                palette_kinds(home_palette(&session).unwrap())[..2],
                 ["action Abrir PDF…", "recent sumario-folio.pdf"]
             );
-            // Ações do documento continuam bloqueadas com o Início na tela.
-            apply(&mut session, Message::PaletteQuery("zoom".into()));
-            assert!(home_palette(&session).unwrap().items().is_empty());
+            // Ações do documento aparecem bloqueadas com o Início na tela:
+            // descobrir sim, despachar não.
+            apply(&mut session, Message::PaletteQuery("aumentar".into()));
+            let palette = home_palette(&session).unwrap();
+            assert_eq!(palette_kinds(palette), ["action Aumentar zoom"]);
+            assert_eq!(palette.items()[0].subtitle(), Some("Abra um PDF primeiro"));
+            apply(&mut session, Message::PaletteConfirm);
+            assert!(
+                home_palette(&session).is_some(),
+                "confirmar ação bloqueada não fecha a paleta"
+            );
+            assert_eq!(
+                home_tabs(&session).active().zoom_step_factor(),
+                zoom_before,
+                "ação bloqueada não despacha"
+            );
             // O recente já está numa aba: volta para ela, sem abrir de novo.
             apply(&mut session, Message::PaletteQuery("sumario".into()));
             apply(&mut session, Message::PaletteConfirm);
@@ -22591,6 +22690,7 @@ mod tests {
             id: PaletteAction::ZoomIn,
             title: "Aumentar zoom",
             hint: Some("Ctrl++"),
+            blocked: false,
         };
         assert_eq!(action.title(), "Aumentar zoom");
         assert_eq!(action.subtitle(), Some("Ctrl++"));
@@ -22852,11 +22952,11 @@ mod tests {
     }
 
     #[test]
-    fn catalog_all_twelve_titles() {
+    fn catalog_actions_are_all_discoverable() {
         use std::collections::HashSet;
         let titles: HashSet<&str> = PaletteAction::ALL
             .iter()
-            .map(|id| match PaletteItem::action(*id, Lang::Pt) {
+            .map(|id| match PaletteItem::action(*id, Lang::Pt, false) {
                 PaletteItem::Action { title, .. } => title,
                 other => panic!("esperava Action, veio {other:?}"),
             })
@@ -22876,41 +22976,338 @@ mod tests {
                 "Alternar marcador",
                 "Marcações nesta página",
                 "Marcações em todos os PDFs abertos",
+                "Alternar ferramenta",
             ])
         );
-        assert_eq!(PaletteAction::ALL.len(), 12);
-        for id in PaletteAction::ALL {
-            match PaletteItem::action(id, Lang::Pt) {
-                PaletteItem::Action { id: got, hint, .. } => {
-                    assert_eq!(got, id);
-                    let expect = match id {
-                        PaletteAction::OpenFile => shortcut_hint(&Message::PickFile),
-                        PaletteAction::GoToPage => Some("Digite o número"),
-                        PaletteAction::ZoomIn => Some("+"),
-                        PaletteAction::ZoomOut => Some("-"),
-                        PaletteAction::RotateView => Some("R"),
-                        PaletteAction::OpenPrintDialog => shortcut_hint(&Message::OpenPrintDialog),
-                        PaletteAction::SaveCopyRequested => {
-                            shortcut_hint(&Message::SaveCopyRequested)
-                        }
-                        PaletteAction::TogglePages => None,
-                        PaletteAction::FocusSearch => shortcut_hint(&Message::FocusSearch),
-                        PaletteAction::ToggleBookmark => None,
-                        PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => {
-                            Some("Escopo de marcações")
-                        }
-                    };
-                    assert_eq!(hint, expect, "{id:?}");
-                }
-                other => panic!("esperava Action, veio {other:?}"),
-            }
-        }
+        assert_eq!(PaletteAction::ALL.len(), 13);
+        // Toda ação registrada entra na lista — descoberta não depende de
+        // uma segunda tabela — e carrega uma segunda linha útil.
         let mut palette = PaletteState::fresh(PaletteContext::default());
         let refreshed: HashSet<&str> = palette.items().iter().map(|item| item.title()).collect();
         assert_eq!(refreshed, titles);
         palette.set_query(String::new());
         let again: HashSet<&str> = palette.items().iter().map(|item| item.title()).collect();
         assert_eq!(again, titles);
+        for id in PaletteAction::ALL {
+            for lang in [Lang::Pt, Lang::En] {
+                let item = PaletteItem::action(id, lang, false);
+                assert!(
+                    !item.title().trim().is_empty(),
+                    "{id:?} sem título em {lang:?}"
+                );
+                // Comando com tecla mostra a tecla — a mesma que o handler
+                // entrega (provado em `palette_shortcut_hints_match_keyboard_dispatch`).
+                if let Some(shortcut) = id.shortcut() {
+                    assert_eq!(item.subtitle(), Some(shortcut), "{id:?} sem o atalho real");
+                }
+            }
+        }
+    }
+
+    /// Identidade do comando para comparação: `Message` não é `PartialEq` e
+    /// o `Debug` distingue também a carga (`Nav(Next)` × `Nav(Previous)`).
+    fn command_tag(msg: &Message) -> String {
+        format!("{msg:?}")
+    }
+
+    /// Converte o rótulo da paleta ("Cmd+P", "+", "R") no evento que o
+    /// teclado entregaria nesta plataforma.
+    fn shortcut_event(hint: &str) -> (Key, iced::keyboard::Modifiers) {
+        use iced::keyboard::Modifiers;
+        let (prefix, cmd) = if cfg!(target_os = "macos") {
+            ("Cmd+", Modifiers::LOGO)
+        } else {
+            ("Ctrl+", Modifiers::CTRL)
+        };
+        match hint.strip_prefix(prefix) {
+            Some(rest) => (Key::Character(rest.to_lowercase().into()), cmd),
+            // "+" e "-" chegam sem modificador (o "+" traz Shift no teclado
+            // real, mas o handler aceita o glifo cru).
+            None => (
+                Key::Character(hint.to_lowercase().into()),
+                Modifiers::empty(),
+            ),
+        }
+    }
+
+    /// Rótulo do atalho na paleta × execução real: a tecla que o rótulo
+    /// promete é entregue ao handler de verdade, que devolve o comando da
+    /// mesma ação. Um não deriva do outro: o rótulo descreve a plataforma
+    /// corrente e o handler decide.
+    #[test]
+    fn palette_shortcut_hints_match_keyboard_dispatch() {
+        use iced::event::Status;
+        let mut proven = 0;
+        for id in PaletteAction::ALL {
+            let Some(hint) = id.shortcut() else {
+                continue;
+            };
+            let (key, modifiers) = shortcut_event(hint);
+            let dispatched = keyboard_message(key, modifiers, Status::Ignored);
+            assert_eq!(
+                dispatched.as_ref().map(command_tag),
+                id.message().as_ref().map(command_tag),
+                "{id:?}: rótulo {hint:?} não é o atalho que roda"
+            );
+            proven += 1;
+        }
+        assert!(proven >= 4, "poucos atalhos provados na paleta: {proven}");
+    }
+
+    /// Atalho e paleta são o mesmo comando: os dois caminhos chegam ao mesmo
+    /// estado do leitor (não só ao mesmo `Message`).
+    #[test]
+    fn palette_and_shortcut_reach_the_same_state() {
+        use iced::event::Status;
+        let probed = [
+            PaletteAction::ZoomIn,
+            PaletteAction::ZoomOut,
+            PaletteAction::RotateView,
+            PaletteAction::ToggleTool,
+        ];
+        isolated(|| {
+            for id in probed {
+                let Some(fresh) = sample_ready() else {
+                    return;
+                };
+                let hint = id.shortcut().expect("ação com atalho");
+                let (key, modifiers) = shortcut_event(hint);
+                let msg = keyboard_message(key, modifiers, Status::Ignored)
+                    .unwrap_or_else(|| panic!("{id:?}: {hint:?} não mapeia"));
+                let mut by_key = Session::Ready(Tabs::single(fresh));
+                apply(&mut by_key, msg);
+                let Some(fresh) = sample_ready() else {
+                    return;
+                };
+                let mut by_palette = Session::Ready(Tabs::single(fresh));
+                apply(&mut by_palette, Message::OpenPalette);
+                select_palette_action(&mut by_palette, id);
+                apply(&mut by_palette, Message::PaletteConfirm);
+                assert_eq!(
+                    palette_state(&by_key),
+                    palette_state(&by_palette),
+                    "{id:?}: paleta e {hint:?} divergem"
+                );
+            }
+            // Ação sem atalho também despacha pela paleta, e o estado muda:
+            // Painel de páginas abre, Alternar marcador cria o marcador.
+            for id in [PaletteAction::TogglePages, PaletteAction::ToggleBookmark] {
+                let Some(fresh) = sample_ready() else {
+                    return;
+                };
+                let before = palette_state(&Session::Ready(Tabs::single(fresh)));
+                let Some(fresh) = sample_ready() else {
+                    return;
+                };
+                let mut by_palette = Session::Ready(Tabs::single(fresh));
+                apply(&mut by_palette, Message::OpenPalette);
+                select_palette_action(&mut by_palette, id);
+                apply(&mut by_palette, Message::PaletteConfirm);
+                assert_ne!(palette_state(&by_palette), before, "{id:?} não despachou");
+            }
+        });
+    }
+
+    /// Estado observável que os comandos globais mexem, para comparar dois
+    /// caminhos de despacho.
+    fn palette_state(session: &Session) -> (f32, u8, String, bool, usize) {
+        match session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                (
+                    ready.zoom_step_factor(),
+                    ready.view_rotation,
+                    format!("{:?}", ready.tool),
+                    ready.pages_open,
+                    ready.bookmarks.len(),
+                )
+            }
+            other => panic!("esperava Ready, veio {other:?}"),
+        }
+    }
+
+    /// Contexto muda com a paleta aberta: o item guardado não vale mais e o
+    /// Enter revalida em vez de despachar (F-NAV-04).
+    #[test]
+    fn palette_confirm_revalidates_action_after_context_change() {
+        let mut session = Session::Empty(EmptyState::default());
+        apply(&mut session, Message::OpenPalette);
+        if let Session::Empty(empty) = &mut session {
+            let palette = empty.palette.as_mut().expect("paleta aberta");
+            // Item obsoleto injetado: na prática o retarget o marcaria como
+            // bloqueado antes do Enter.
+            palette.items.push(PaletteItem::Action {
+                id: PaletteAction::ZoomIn,
+                title: "Aumentar zoom",
+                hint: Some("+"),
+                blocked: false,
+            });
+            palette.selected = Some(palette.items.len() - 1);
+        }
+        apply(&mut session, Message::PaletteConfirm);
+        assert!(
+            matches!(&session, Session::Empty(empty) if empty.palette.is_some()),
+            "ação indisponível não despacha nem fecha a paleta"
+        );
+    }
+
+    /// Com campo de texto focado a tecla é digitação, não comando global.
+    #[test]
+    fn typing_in_a_field_does_not_run_global_commands() {
+        use iced::event::Status;
+        use iced::keyboard::Modifiers;
+        let typing = [
+            Key::Character("r".into()),
+            Key::Character("R".into()),
+            Key::Character("t".into()),
+            Key::Character("h".into()),
+            Key::Character("u".into()),
+            Key::Character("s".into()),
+            Key::Character("n".into()),
+            Key::Character("m".into()),
+            Key::Character("1".into()),
+            Key::Character("+".into()),
+            Key::Character("-".into()),
+            Key::Character(" ".into()),
+            Key::Named(Named::Backspace),
+            Key::Named(Named::Delete),
+            Key::Named(Named::Space),
+            Key::Named(Named::Home),
+            Key::Named(Named::End),
+            Key::Named(Named::PageUp),
+            Key::Named(Named::PageDown),
+            Key::Named(Named::ArrowLeft),
+            Key::Named(Named::ArrowRight),
+            Key::Named(Named::ArrowUp),
+            Key::Named(Named::ArrowDown),
+            Key::Named(Named::Enter),
+        ];
+        for key in typing {
+            for modifiers in [Modifiers::empty(), Modifiers::SHIFT] {
+                let got = keyboard_message(key.clone(), modifiers, Status::Captured);
+                assert!(
+                    got.is_none(),
+                    "{key:?} com {modifiers:?} virou {got:?} com o campo focado"
+                );
+            }
+        }
+    }
+
+    /// Teclas locais que não viram item de paleta, com a razão de cada grupo
+    /// (F-NAV-04: exceção explícita, nunca silêncio).
+    fn local_key_exemption(msg: &Message) -> bool {
+        matches!(
+            msg,
+            // Navegação do leitor: setas, PageUp/Down, Home/End, Espaço.
+            Message::Nav(_)
+                | Message::SearchNext
+                | Message::SearchPrev
+                // Marcas na seleção: H/U/S/N, cor 1–5/0, Delete, desfazer.
+                | Message::Annotate(_)
+                | Message::SetAnnotColor(_)
+                | Message::DeleteSelectedAnnot
+                | Message::AnnotUndo
+                | Message::AnnotRedo
+                // Listas (sumário/marcações) e abas: cursor e faixa próprios.
+                | Message::PanelKey(_)
+                | Message::CycleTab(_)
+                | Message::CloseTabActive
+                // Modal aberto: Esc/Enter salvam ou fecham o que está na tela.
+                | Message::EscapeCaptured
+                | Message::NoteSave
+                | Message::ClosePrintDialog
+                // Cópia e chrome já têm porta fixa (menu, toolbar, atalho do
+                // sistema); listar na paleta seria um segundo caminho.
+                | Message::CopySelection
+                | Message::CopyParagraph
+                | Message::CopyAnnotations
+                | Message::ExportAnnotations
+                | Message::ToggleSettings
+                | Message::OpenPalette
+                | Message::HistoryBack
+                | Message::HistoryForward
+        )
+    }
+
+    /// Comando novo no teclado entra na paleta — ou vira exceção declarada.
+    #[test]
+    fn every_keyboard_command_is_discoverable_or_an_explicit_exception() {
+        use iced::event::Status;
+        use iced::keyboard::Modifiers;
+        let palette: Vec<String> = PaletteAction::ALL
+            .iter()
+            .filter_map(|id| id.message())
+            .map(|msg| command_tag(&msg))
+            .collect();
+        #[cfg(target_os = "macos")]
+        let hist = Modifiers::LOGO;
+        #[cfg(not(target_os = "macos"))]
+        let hist = Modifiers::ALT;
+        let combos = [
+            Modifiers::empty(),
+            Modifiers::SHIFT,
+            Modifiers::CTRL,
+            Modifiers::LOGO,
+            Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            hist,
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        let mut probe = |key: Key, modifiers: Modifiers| {
+            if let Some(msg) = keyboard_message(key, modifiers, Status::Ignored) {
+                let tag = command_tag(&msg);
+                assert!(
+                    palette.contains(&tag) || local_key_exemption(&msg),
+                    "comando sem paleta nem exceção declarada: {tag}"
+                );
+                seen.push(tag);
+            }
+        };
+        for ch in 'a'..='z' {
+            let lower: String = ch.to_string();
+            let upper: String = ch.to_ascii_uppercase().to_string();
+            for modifiers in combos {
+                probe(Key::Character(lower.clone().into()), modifiers);
+                probe(Key::Character(upper.clone().into()), modifiers);
+            }
+        }
+        for sym in ["+", "-", "=", ","] {
+            for modifiers in combos {
+                probe(Key::Character(sym.into()), modifiers);
+            }
+        }
+        for named in [
+            Named::F3,
+            Named::ArrowLeft,
+            Named::ArrowRight,
+            Named::ArrowUp,
+            Named::ArrowDown,
+            Named::Enter,
+            Named::Escape,
+            Named::Tab,
+            Named::Delete,
+            Named::Backspace,
+            Named::Home,
+            Named::End,
+            Named::PageUp,
+            Named::PageDown,
+            Named::Space,
+        ] {
+            for modifiers in combos {
+                probe(Key::Named(named), modifiers);
+            }
+        }
+        // A isenção não pode ser isenção morta: nenhuma ação da paleta pode
+        // cair na lista de teclas locais.
+        for id in PaletteAction::ALL {
+            if let Some(msg) = id.message() {
+                assert!(
+                    !local_key_exemption(&msg),
+                    "{id:?} está na paleta e na isenção ao mesmo tempo"
+                );
+            }
+        }
+        assert!(seen.len() > 20, "poucas teclas sondadas: {}", seen.len());
     }
 
     #[test]
@@ -23781,7 +24178,7 @@ mod tests {
     #[test]
     fn palette_scroll_offset_sums_plain_and_sub_rows() {
         let items = vec![
-            PaletteItem::action(PaletteAction::TogglePages, Lang::Pt),
+            PaletteItem::action(PaletteAction::TogglePages, Lang::Pt, false),
             PaletteItem::DocHit {
                 page: PageNo::first(),
                 range: TextRange { start: 0, end: 1 },
