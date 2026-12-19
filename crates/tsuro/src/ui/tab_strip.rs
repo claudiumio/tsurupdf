@@ -57,9 +57,12 @@ pub fn content_width(widths: &[f32]) -> f32 {
 pub const VEIL: f32 = 16.0;
 
 /// Maior rolagem possível: com o véu no fim, o conteúdo termina `VEIL` antes da
-/// borda direita, e é ali que o véu cobre faixa vazia em vez de pílula.
+/// borda direita, e é ali que o véu cobre faixa vazia em vez de pílula. O respiro
+/// só existe na faixa que transborda — é a mesma condição do `tail` em
+/// [`Strip::view`] —, então conteúdo que cabe não pede rolagem nenhuma.
 fn max_offset(lead: f32, total: f32, view: f32) -> f32 {
-    (lead + total - (view - VEIL).max(1.0)).max(0.0)
+    let tail = if total > view { VEIL } else { 0.0 };
+    (lead + total + tail - view).max(0.0)
 }
 
 /// Pontas com aba fora da vista: a esquerda quando já se rolou para dentro, a
@@ -359,6 +362,20 @@ mod tests {
             edges(0.0, (VIEW - fitting) / 2.0, fitting, VIEW),
             (false, false)
         );
+    }
+
+    /// Na banda em que o conteúdo cabe por pouco (menos de dois véus de folga) o
+    /// véu não entra na conta: o respiro do fim é do conteúdo que transborda, e
+    /// sem isso o `reveal` pediria uma rolagem que o `scrollable` não dá.
+    #[test]
+    fn a_strip_that_just_fits_never_asks_for_an_unreachable_scroll() {
+        let w = (VIEW - 10.0 - 11.0 * GAP) / 12.0;
+        let widths = vec![w; 12];
+        let total = content_width(&widths);
+        assert!(total < VIEW && VIEW - total < 2.0 * VEIL, "{total}");
+        assert_eq!(max_offset(0.0, total, VIEW), 0.0);
+        assert_eq!(reveal(0.0, &widths, VIEW, 11), 0.0);
+        assert_eq!(reveal(0.0, &widths, VIEW, 0), 0.0);
     }
 
     /// Cabendo tudo a faixa não rola: o offset volta a zero mesmo pedindo a
