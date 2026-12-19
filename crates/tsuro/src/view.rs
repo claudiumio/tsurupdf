@@ -2258,7 +2258,13 @@ fn print_layer<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Elem
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::ClosePrintDialog), card,].into()
+    let mut layer = stack![mouse_area(dim).on_press(Message::ClosePrintDialog), card];
+    // O aviso do temporário mora na mesma pilha do diálogo, e por cima dele:
+    // a geometria do cartão de impressão não muda com o aviso aberto (#145).
+    if dialog.confirm_temp_file {
+        layer = layer.push(print_temp_file_layer(t));
+    }
+    layer.into()
 }
 
 fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Element<'a, Message> {
@@ -2369,6 +2375,69 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
         .padding(PRINT_CARD_PAD)
         .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
+}
+
+/// Aviso antes de gravar o temporário de «Abrir PDF» (#145): o arquivo não
+/// herda a proteção do documento e não tem descarte garantido, então a rota
+/// só grava depois da confirmação — mesmo padrão do aviso de assinado.
+fn print_temp_file_layer(t: Tokens) -> Element<'static, Message> {
+    let dim = container(Space::new().width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(kiri::scrim())),
+            ..container::Style::default()
+        });
+    let card = container(mouse_area(print_temp_file_card(t)).on_press(Message::PrintNop))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+    stack![
+        mouse_area(dim).on_press(Message::PrintOpenPdfCancelled),
+        card,
+    ]
+    .into()
+}
+
+fn print_temp_file_card(t: Tokens) -> Element<'static, Message> {
+    container(
+        column![
+            text(t.lang.pick(
+                "Arquivo temporário sem proteção",
+                "Unprotected temporary file"
+            ))
+            .size(16),
+            text(t.lang.pick(
+                "«Abrir PDF» grava a seleção num arquivo temporário do sistema e o entrega ao \
+                 visualizador. Esse arquivo não herda a proteção do documento e não é apagado \
+                 depois — apague-o quando terminar.",
+                "“Open PDF” writes the selection to a system temporary file and hands it to your \
+                 viewer. That file does not inherit the document's protection and is not \
+                 deleted afterwards. Delete it when you are done.",
+            ))
+            .size(13),
+            row![
+                Space::new().width(Length::Fill),
+                crate::ui::action::ghost(t, text(t.lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::PrintOpenPdfCancelled)
+                    .view(),
+                crate::ui::action::primary(
+                    t,
+                    text(t.lang.pick("Abrir mesmo assim", "Open anyway")).size(13)
+                )
+                .on_press(Message::PrintOpenPdf)
+                .view(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fixed(440.0))
+    .padding(16)
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
+    .into()
 }
 
 /// Prévia: folha sobre a mesa, setas e a posição dentro do que será impresso.

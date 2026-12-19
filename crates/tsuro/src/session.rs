@@ -2970,6 +2970,10 @@ pub struct PrintDialog {
     /// `busy`: é posição de varredura, nunca fração do job.
     pub sending_phase: u16,
     pub error: Option<String>,
+    /// «Abrir PDF» pediu confirmação: o temporário não herda a proteção do
+    /// documento e não é apagado depois, então o aviso vem antes de gravar
+    /// (#145). O segundo clique em «Abrir PDF» confirma.
+    pub confirm_temp_file: bool,
     lang: Lang,
 }
 
@@ -3027,6 +3031,7 @@ impl PrintDialog {
             busy: false,
             sending_phase: 0,
             error: None,
+            confirm_temp_file: false,
         }
     }
 
@@ -3812,8 +3817,11 @@ pub enum Message {
         printer: String,
         result: Result<u64, String>,
     },
-    /// Rota de fuga: abre o PDF da seleção no visualizador padrão.
+    /// Rota de fuga: abre o PDF da seleção no visualizador padrão. O primeiro
+    /// clique pede confirmação do temporário sem proteção (#145).
     PrintOpenPdf,
+    /// «Cancelar» no aviso do temporário: nada é gravado.
+    PrintOpenPdfCancelled,
     PrintPdfOpened {
         doc_gen: u64,
         result: Result<String, String>,
@@ -5843,7 +5851,6 @@ impl Session {
                 let page_count = ready.page_count();
                 let current = ready.visible;
                 let doc_gen = ready.open_gen;
-                let source = ready.source.path().to_path_buf();
                 let document = ready.print_source();
                 let pending = ready.print_marks_pending();
                 let Some(dialog) = ready.print_dialog.as_mut() else {
@@ -5868,6 +5875,11 @@ impl Session {
                         return Task::none();
                     }
                 };
+                if !dialog.confirm_temp_file {
+                    dialog.confirm_temp_file = true;
+                    return Task::none();
+                }
+                dialog.confirm_temp_file = false;
                 dialog.busy = true;
                 dialog.sending_phase = 0;
                 dialog.error = None;
@@ -5875,7 +5887,7 @@ impl Session {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             match print_selection_pdf(&document, selection) {
-                                Ok(pdf) => write_and_open_print_pdf(&pdf, &source)
+                                Ok(pdf) => write_and_open_print_pdf(&pdf)
                                     .map(|path| path.display().to_string())
                                     .map_err(|err| err.to_string()),
                                 Err(err) => Err(err.to_string()),
@@ -5886,6 +5898,14 @@ impl Session {
                     },
                     move |result| Message::PrintPdfOpened { doc_gen, result },
                 )
+            }
+            Message::PrintOpenPdfCancelled => {
+                if let Session::Ready(ready) = self {
+                    if let Some(dialog) = ready.print_dialog.as_mut() {
+                        dialog.confirm_temp_file = false;
+                    }
+                }
+                Task::none()
             }
             Message::PrintNop => Task::none(),
             // Envio em curso (issue #204): só o contador da barra avança; o
@@ -20646,12 +20666,31 @@ mod tests {
     }
 
     #[test]
+    fn open_pdf_hatch_asks_before_writing_the_temp_file() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
+        let d = dialog(&session);
+        assert!(d.confirm_temp_file);
+        assert!(!d.busy, "nada é gravado antes da confirmação");
+        apply(&mut session, Message::PrintOpenPdfCancelled);
+        let d = dialog(&session);
+        assert!(!d.confirm_temp_file);
+        assert!(!d.busy);
+        assert!(d.error.is_none());
+    }
+
+    #[test]
     fn open_pdf_hatch_keeps_dialog_open() {
         let Some(mut session) = open_dialog() else {
             return;
         };
         apply(&mut session, Message::PrintOpenPdf);
-        assert!(dialog(&session).busy);
+        apply(&mut session, Message::PrintOpenPdf);
+        let d = dialog(&session);
+        assert!(d.busy);
+        assert!(!d.confirm_temp_file, "a confirmação não fica pendurada");
         let Session::Ready(ready) = &session else {
             panic!("expected Ready, got {session:?}");
         };

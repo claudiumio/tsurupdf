@@ -5,6 +5,8 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -363,11 +365,26 @@ fn write_print_page(
 
 /// Rota de fuga do diálogo ("Abrir PDF"): grava o PDF da seleção em temp e abre
 /// no visualizador padrão, em todas as plataformas.
-pub fn write_and_open_print_pdf(bytes: &[u8], source: &Path) -> Result<PathBuf, PrintError> {
+///
+/// O temporário não pode ser apagado depois de aberto — o visualizador externo
+/// lê o arquivo no ritmo dele, e o app não tem como saber quando terminou. Por
+/// isso o diálogo avisa antes de gravar (#145); aqui o descarte só acontece
+/// quando nada chegou a ler o arquivo.
+pub fn write_and_open_print_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
+    let path = write_print_temp_pdf(bytes)?;
+    if let Err(err) = open_fallback_viewer(&path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(path)
+}
+
+/// Grava a seleção num temporário privado e sem o nome do documento (#145).
+fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
     let mut last_err = None;
     for _ in 0..8 {
-        let path = print_temp_path(source);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let path = print_temp_path();
+        match create_private_file(&path) {
             Ok(mut file) => {
                 if let Err(err) = file.write_all(bytes) {
                     let _ = std::fs::remove_file(&path);
@@ -375,7 +392,6 @@ pub fn write_and_open_print_pdf(bytes: &[u8], source: &Path) -> Result<PathBuf, 
                         "não foi possível gravar o PDF de impressão: {err}"
                     )));
                 }
-                open_fallback_viewer(&path)?;
                 return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -396,27 +412,21 @@ pub fn write_and_open_print_pdf(bytes: &[u8], source: &Path) -> Result<PathBuf, 
     )))
 }
 
-pub fn print_temp_path(source: &Path) -> PathBuf {
-    let stem = source
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("documento")
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-        .take(40)
-        .collect::<String>();
-    let stem = if stem.is_empty() {
-        "documento".to_string()
-    } else {
-        stem
-    };
+/// Cria o arquivo sem sobrescrever nada e com o modo já privado: `0600` chega
+/// junto com o arquivo, sem a janela de `chmod` em que outro processo leria.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
+/// Nome sem o documento: a pasta temp é legível por outros processos do
+/// usuário, e o nome do arquivo já contaria o que foi impresso (#145).
+fn print_temp_path() -> PathBuf {
     let seq = PRINT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "tsuro-print-{}-{}-{}.pdf",
-        stem,
-        std::process::id(),
-        seq
-    ))
+    std::env::temp_dir().join(format!("tsuro-print-{}-{}.pdf", std::process::id(), seq))
 }
 
 fn open_fallback_viewer(path: &Path) -> Result<(), PrintError> {
@@ -750,11 +760,52 @@ mod tests {
     }
 
     #[test]
-    fn print_temp_path_sanitizes_stem() {
-        let path = print_temp_path(Path::new("/tmp/Contrato (final).PDF"));
+    fn print_temp_path_keeps_no_document_name() {
+        let path = print_temp_path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap();
-        assert!(name.starts_with("tsuro-print-Contratofinal-"));
-        assert!(name.ends_with(".pdf"));
+        let parts = name
+            .trim_start_matches("tsuro-print-")
+            .trim_end_matches(".pdf")
+            .split('-')
+            .collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2, "{name}");
+        assert!(
+            parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit())),
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn print_temp_file_is_private_and_never_overwrites() {
+        let path = print_temp_path();
+        let mut file = create_private_file(&path).expect("create");
+        file.write_all(b"%PDF-1.7 keep").expect("write");
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", path.display());
+        }
+        let err = create_private_file(&path).expect_err("não sobrescreve");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 keep");
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn write_print_temp_pdf_writes_the_selection_privately() {
+        let path = write_print_temp_pdf(b"%PDF-1.7 sonda").expect("temp");
+        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 sonda");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", path.display());
+        }
+        std::fs::remove_file(&path).expect("cleanup");
     }
 
     #[test]
