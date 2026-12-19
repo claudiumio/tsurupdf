@@ -509,19 +509,30 @@ fn zenity_outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> ZenityOutc
     }
 }
 
-/// O zenity não abriu o diálogo? Só os marcadores conhecidos de falha contam:
-/// stderr não vazio não é falha (o GTK escreve avisos de módulo em toda
-/// execução, e mesmo num cancelamento normal).
+/// O zenity não abriu o diálogo? O stderr é lido por **allowlist do ruído**:
+/// só linhas conhecidas como aviso (GTK, acessibilidade) passam sem contar;
+/// qualquer outra coisa é falha, inclusive o que uma versão futura do zenity
+/// inventar escrever. `cannot open display` conta mesmo em linha de aviso:
+/// um `Gtk-Message` dizendo isso é erro, não ruído.
 #[cfg(target_os = "linux")]
 fn zenity_errored(stderr: &[u8]) -> bool {
     String::from_utf8_lossy(stderr)
         .lines()
         .map(str::trim)
-        .filter(|line| !line.starts_with("Gtk-Message") && !line.starts_with("Gtk-WARNING"))
-        .any(|line| {
-            let line = line.to_lowercase();
-            line.contains("cannot open display") || line.contains("failed to")
-        })
+        .filter(|line| !line.is_empty())
+        .any(|line| line.to_lowercase().contains("cannot open display") || !zenity_noise(line))
+}
+
+/// Aviso que o zenity (via GTK) escreve mesmo quando o diálogo abre e o
+/// usuário cancela: módulo faltando, diálogo sem pai transiente, barramento
+/// de acessibilidade ausente.
+#[cfg(target_os = "linux")]
+fn zenity_noise(line: &str) -> bool {
+    let line_lower = line.to_lowercase();
+    line.starts_with("Gtk-Message")
+        || line.starts_with("Gtk-WARNING")
+        || line_lower.contains("a11y")
+        || line_lower.contains("at-spi")
 }
 
 /// O `zenity` no lugar do portal: falha dele é "nenhum seletor", nunca um
@@ -20078,10 +20089,9 @@ mod tests {
         );
         // Cancelamento: saída 1 e nenhuma linha de falha.
         assert_eq!(zenity_outcome(Some(1), b"", b""), ZenityOutcome::Cancelled);
-        // Aviso do GTK não é falha, e as duas linhas de stderr abaixo são a
-        // saída real medida (zenity 4.0.1): no cancelamento ele escreve só um
-        // `Gtk-Message`, e é isso que os mutantes "stderr não vazio = falha" e
-        // "procura `Failed to` em qualquer linha" erram.
+        // Aviso conhecido não é falha, e as linhas abaixo são a saída real
+        // medida (zenity 4.0.1): no cancelamento ele escreve um `Gtk-Message`,
+        // e é isso que o mutante "stderr não vazio = falha" erra.
         assert_eq!(
             zenity_outcome(
                 Some(1),
@@ -20090,13 +20100,23 @@ mod tests {
             ),
             ZenityOutcome::Cancelled
         );
-        // Falha de verdade: saída 1 com marcador conhecido, saída 0 sem
-        // caminho, qualquer outro código e o processo que nem subiu.
+        // Ruído de acessibilidade também passa: só o allowlist fica de fora.
         assert_eq!(
             zenity_outcome(
                 Some(1),
                 b"",
-                b"** (zenity:1731): ERROR **: cannot open display: :99\n"
+                b"** (zenity:3851): WARNING **: AT-SPI: Could not obtain desktop path or name\n"
+            ),
+            ZenityOutcome::Cancelled
+        );
+        // Falha de verdade: marcador em linha de aviso, aviso do GTK com erro
+        // de display, stderr desconhecido, saída 0 sem caminho, outro código e
+        // o processo que nem subiu.
+        assert_eq!(
+            zenity_outcome(
+                Some(1),
+                b"",
+                b"Gtk-Message: 06:43:15.634: cannot open display: :99\n"
             ),
             ZenityOutcome::Failed
         );
@@ -20106,6 +20126,12 @@ mod tests {
                 b"",
                 b"(zenity:3851): Gtk-WARNING **: 06:43:17.377: Failed to open display\n"
             ),
+            ZenityOutcome::Failed
+        );
+        // O que uma versão futura inventar escrever não passa por ruído: sem
+        // este caso, um denylist de marcadores diria "cancelou".
+        assert_eq!(
+            zenity_outcome(Some(1), b"", b"zenity: --file-selection: broken pipe\n"),
             ZenityOutcome::Failed
         );
         assert_eq!(zenity_outcome(Some(0), b"\n", b""), ZenityOutcome::Failed);
