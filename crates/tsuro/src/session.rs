@@ -23091,6 +23091,55 @@ mod tests {
         let _ = std::fs::remove_file(&store);
     }
 
+    /// #221: a comparação de "mudou algo" usa a página do rascunho, não a
+    /// visível — o leitor pode navegar com o editor aberto, e a nota guardada
+    /// de outra página não pode fazer o editor intocado parecer sujo.
+    #[test]
+    fn untouched_note_stays_clean_after_navigating_away() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-navigated",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut entries = crate::bookmarks::read_bookmarks().unwrap();
+            for (index, note) in [(0u32, "primeira"), (1, "segunda")] {
+                entries = crate::bookmarks::set_note(
+                    entries,
+                    path.clone(),
+                    PageNo::from_index(index),
+                    Some(note.to_string()),
+                    identity,
+                );
+            }
+            crate::bookmarks::save_bookmarks(&entries).unwrap();
+            ready.visible = PageNo::first();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            {
+                let doc = active_ready(&session);
+                let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+                assert_eq!(draft.page, PageNo::first());
+                assert_eq!(draft.text, "primeira");
+            }
+            // O leitor rola para a página 2 com o editor aberto: o rascunho
+            // continua sendo o da página 1.
+            apply(&mut session, Message::Nav(NavCmd::Next));
+            assert_eq!(active_ready(&session).visible, PageNo::from_index(1));
+            apply(&mut session, Message::CloseTabActive);
+            assert!(
+                matches!(session, Session::Empty(_)),
+                "nota intocada da página 1 continua limpa com a página 2 na tela"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
     /// #221: abrir o editor e fechar sem digitar não é trabalho não salvo —
     /// nada mudou em relação ao que está no store, então o documento fecha.
     #[test]
