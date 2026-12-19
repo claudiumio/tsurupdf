@@ -22946,7 +22946,7 @@ mod tests {
             assert!(raw.starts_with("1\tRevisar o anexo\t"), "{raw:?}");
 
             // Reabrir: o marcador volta na página 2, com a nota.
-            let Some(mut reopened) = sample_ready() else {
+            let Some(reopened) = sample_ready() else {
                 return;
             };
             assert_eq!(reopened.visible, PageNo::first(), "o doc abre na 1");
