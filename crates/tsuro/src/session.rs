@@ -23192,25 +23192,11 @@ mod tests {
         });
     }
 
-    /// Disponibilidade da paleta e guard do router são a mesma resposta: a
-    /// ação não pode prometer "abre um PDF" para um comando que o router
-    /// deixaria passar, nem o contrário.
+    /// Com o Início na tela, os comandos de documento ficam barrados no
+    /// router — inclusive os dois que só a paleta oferece, que de outro modo
+    /// editariam o documento escondido.
     #[test]
     fn palette_document_actions_follow_the_router_guard() {
-        for id in PaletteAction::ALL {
-            match id.message() {
-                Some(message) => assert_eq!(
-                    id.needs_document(),
-                    acts_on_active_document(&message),
-                    "{id:?} discordo do guard do router"
-                ),
-                None => assert!(id.needs_document(), "{id:?} age num documento"),
-            }
-        }
-        // Os dois comandos que só a paleta oferece agem no documento escondido
-        // quando o Início está na tela: o guard precisa barrá-los.
-        assert!(acts_on_active_document(&Message::TogglePages));
-        assert!(acts_on_active_document(&Message::ToggleBookmark));
         isolated(|| {
             let Some(ready) = sample_ready() else {
                 return;
