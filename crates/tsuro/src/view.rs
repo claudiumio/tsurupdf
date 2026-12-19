@@ -1798,6 +1798,33 @@ pub(crate) fn status_page_text(ready: &Ready, t: Tokens) -> String {
     )
 }
 
+/// Selo da assinatura na barra de estado: a pior verificação vence, como no dot
+/// do escudo — a barra não pode dizer "válida" enquanto o painel mostra uma
+/// linha em atenção. É o texto que o modo foco não pode esconder quando carrega
+/// falha (issue #153).
+pub(crate) fn signature_badge(ready: &Ready, t: Tokens) -> (&'static str, Color) {
+    match &ready.signatures {
+        Signatures::Unreadable { .. } => (t.lang.pick("ILEGÍVEL", "UNREADABLE"), t.warn),
+        Signatures::Read(analysis) if analysis.signatures.is_empty() => {
+            (t.lang.pick("SEM ASSINATURA", "UNSIGNED"), t.muted)
+        }
+        Signatures::Read(analysis) => {
+            let worst = analysis
+                .signatures
+                .iter()
+                .flat_map(|s| sig_rows(s, t.lang).map(|r| r.severity))
+                .max()
+                .unwrap_or(CheckSeverity::Passed);
+            let label = match worst {
+                CheckSeverity::Passed => t.lang.pick("VÁLIDA", "VALID"),
+                CheckSeverity::Attention => t.lang.pick("ATENÇÃO", "ATTENTION"),
+                CheckSeverity::Failure => t.lang.pick("FALHA", "FAILURE"),
+            };
+            (label, kiri::check_color(t, worst))
+        }
+    }
+}
+
 /// Barra de estado do rodapé: onde o leitor está (página, zoom, tamanho da
 /// folha), se o arquivo está assinado e o que está selecionado. Existe porque a
 /// faixa de comandos não mostra página e zoom como texto e porque a assinatura
@@ -1823,28 +1850,7 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     ]
     .spacing(5)
     .align_y(Alignment::Center);
-    // Assinatura: a pior verificação vence, como no dot do escudo — a barra não
-    // pode dizer "válida" enquanto o painel mostra uma linha em atenção.
-    let (label, color) = match &ready.signatures {
-        Signatures::Unreadable { .. } => (t.lang.pick("ILEGÍVEL", "UNREADABLE"), t.warn),
-        Signatures::Read(analysis) if analysis.signatures.is_empty() => {
-            (t.lang.pick("SEM ASSINATURA", "UNSIGNED"), t.muted)
-        }
-        Signatures::Read(analysis) => {
-            let worst = analysis
-                .signatures
-                .iter()
-                .flat_map(|s| sig_rows(s, t.lang).map(|r| r.severity))
-                .max()
-                .unwrap_or(CheckSeverity::Passed);
-            let label = match worst {
-                CheckSeverity::Passed => t.lang.pick("VÁLIDA", "VALID"),
-                CheckSeverity::Attention => t.lang.pick("ATENÇÃO", "ATTENTION"),
-                CheckSeverity::Failure => t.lang.pick("FALHA", "FAILURE"),
-            };
-            (label, kiri::check_color(t, worst))
-        }
-    };
+    let (label, color) = signature_badge(ready, t);
     let badge = container(styled(
         label.to_string(),
         kiri::TextKind::Footnote,

@@ -13843,6 +13843,11 @@ mod tests {
     /// Assinatura alterada vira FALHA no selo: é o aviso que não pode sumir,
     /// então a barra de estado fica no modo foco — a mesma régua do selo, que
     /// já usa a pior verificação. Sem assinatura nada a avisar, a linha sai.
+    ///
+    /// A prova é pelo que o usuário vê: o selo lê "FALHA" e a janela reserva
+    /// 24 px de linha de status a mais que a do documento sem assinatura. Os
+    /// números são literais da spec (linha de status = 24 px), não recalculados
+    /// pela função que os produz.
     #[test]
     fn focus_mode_keeps_the_status_bar_for_an_altered_signature() {
         let signed = |status: tsuro_sign::SignatureStatus, byte_range: Option<[i64; 4]>| {
@@ -13875,18 +13880,35 @@ mod tests {
         fit_to_window(&mut altered, 1024.0, 768.0);
         apply(&mut altered, Message::ToggleFocusMode);
         assert!(focus_on(&altered));
-        assert!(
-            crate::view::focus_status(active_ready(&altered)),
-            "a FALHA da assinatura não pode sumir com o chrome"
-        );
 
         let mut clean = Session::Ready(Tabs::single(unsigned()));
         fit_to_window(&mut clean, 1024.0, 768.0);
         apply(&mut clean, Message::ToggleFocusMode);
-        assert!(!crate::view::focus_status(active_ready(&clean)));
+        assert!(focus_on(&clean));
+
+        // O selo diz o que o escudo diz: FALHA no alterado, sem assinatura no
+        // limpo. Literal da barra, não o que `sig_rows` devolveria.
+        let badge = |session: &Session, lang: crate::i18n::Lang| {
+            crate::view::signature_badge(
+                active_ready(session),
+                crate::kiri::Tokens::for_theme(crate::kiri::Theme::Dark, lang),
+            )
+            .0
+        };
+        assert_eq!(badge(&altered, crate::i18n::Lang::Pt), "FALHA");
+        assert_eq!(badge(&altered, crate::i18n::Lang::En), "FAILURE");
+        assert_eq!(badge(&clean, crate::i18n::Lang::Pt), "SEM ASSINATURA");
+
+        // A janela do alterado tem 24 px de chrome a mais no foco: a linha de
+        // status é 24 px, então é ela que fica, não o chrome todo.
+        assert_eq!(
+            crate::view::chrome_height(&altered) - crate::view::chrome_height(&clean),
+            24.0,
+            "a FALHA mantém a linha de status no modo foco"
+        );
         assert_eq!(
             pane_height(&clean) - pane_height(&altered),
-            crate::kiri::STATUS_HEIGHT,
+            24.0,
             "o aviso custa a linha de status, não o chrome todo"
         );
     }
