@@ -1921,10 +1921,13 @@ mod tests {
                 return; // sem Pdfium ao lado do binário de teste
             };
             let (_, text) = engine.page_data(page).expect("page data");
-            // Os três primeiros glifos em ordem de conteúdo (a mesma ordem nas
-            // quatro fixtures, porque o stream é o mesmo): nada aqui depende de
-            // qual linha o Pdfium lista primeiro com a página girada. A marca é
-            // um retângulo só, a união deles.
+            // O Pdfium não lista as linhas na mesma ordem em toda rotação: no
+            // 0 e no 180 os três primeiros glifos vêm da linha de y ≈ 760, no
+            // 90 da de y ≈ 724, no 270 voltam à de 760. Não importa qual linha
+            // entra, porque a janela cobre o bloco de texto inteiro e as duas
+            // respostas erradas caem fora dela para qualquer das linhas — o
+            // assert dos mutantes abaixo confere exatamente isso, no quad que
+            // o arquivo devolveu. A marca é um retângulo só, a união deles.
             let Some(marked) = text
                 .glyphs
                 .iter()
