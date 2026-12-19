@@ -567,12 +567,13 @@ pub(crate) const POSTIT_GAP: f32 = 6.0;
 /// Margem mínima do post-it dentro da janela (px CSS).
 pub(crate) const POSTIT_MARGIN: f32 = 8.0;
 /// Folga vertical do press que ancora a seleção (pt de página): ~uma linha de
-/// corpo de texto. Medido nos samples (pdfium chromium/8179), o corpo tem
-/// 8,0–8,7 pt e o vão branco entre caixas de linha fica em 0–1,3 pt; 12 pt é
-/// 1,4× a altura de caixa do corpo, folga de sobra para o meio do vão e pouca
-/// perto do branco de uma folha alta rolada, que é o que não deve ancorar
-/// (CLA-140). A conta é `dy` fora do retângulo do glifo, então qualquer ponto
-/// *dentro* de um glifo ancora com `dy = 0` em qualquer corpo.
+/// corpo de texto. Medido nos samples (pdfium chromium/8179), a **caixa de
+/// linha** — da base à ascendente da própria linha — tem 7,5–8,8 pt, e a
+/// maiúscula isolada ("F") 5,8 pt; os 12 pt são ~1,4× a caixa de linha, não a
+/// altura das maiúsculas, folga de sobra para o meio do vão entre linhas e
+/// pouca perto do branco de uma folha alta rolada, que é o que não deve
+/// ancorar (CLA-140). A conta é `dy` fora do retângulo do glifo, então
+/// qualquer ponto *dentro* de um glifo ancora com `dy = 0` em qualquer corpo.
 pub(crate) const SELECT_ANCHOR_PT: f32 = 12.0;
 /// Arrasto de nota só vale depois disto (px CSS): abaixo disso é clique
 /// (abre a edição), como o clique-vs-arrasto da seleção.
