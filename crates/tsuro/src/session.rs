@@ -257,7 +257,9 @@ impl OpenSource {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            FilePicker::Portal
+            // Fora do Linux o seletor é do sistema (NSOpenPanel, IFileDialog)
+            // e não depende de portal nem de zenity.
+            FilePicker::from_probe(true, true, true, false)
         }
     }
 
@@ -19936,6 +19938,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn portal_file_names_its_file_chooser_backend() {
         let gtk = "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\n\
                    Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Print\n\
