@@ -180,15 +180,80 @@ pub fn command_row_height() -> f32 {
     kiri::Metrics::current().command_row_height()
 }
 
+/// Respiro no topo do modo foco (issue #153): no macOS o conteúdo corre sob a
+/// barra de título, então a faixa dos semáforos fica livre — é ela que arrasta
+/// a janela. Nas outras plataformas a barra nativa já está acima do nosso
+/// conteúdo e o painel começa na primeira linha da janela.
+pub(crate) fn focus_top_inset() -> f32 {
+    let metrics = kiri::Metrics::current();
+    if metrics.unified_title() {
+        metrics.bar_air_top() + metrics.button
+    } else {
+        0.0
+    }
+}
+
+/// Linhas que o modo foco ainda desenha. A barra de estado só fica quando
+/// carrega um aviso de assinatura: falha ou atenção não são adorno que pode
+/// sumir com o resto do chrome.
+pub(crate) fn focus_rows(ready: &Ready) -> ChromeRows {
+    ChromeRows {
+        above: focus_top_inset(),
+        below: if focus_status(ready) {
+            kiri::STATUS_HEIGHT
+        } else {
+            0.0
+        },
+    }
+}
+
+/// A barra de estado do modo foco carrega aviso que não pode desaparecer? Vale
+/// para qualquer severidade que o selo pinte fora do verde — assinatura
+/// alterada (`Failure`), atenção e parse ilegível. É a mesma régua do selo,
+/// que já usa a pior verificação; sem assinatura não há aviso.
+pub(crate) fn focus_status(ready: &Ready) -> bool {
+    match &ready.signatures {
+        Signatures::Unreadable { .. } => true,
+        Signatures::Read(analysis) => analysis
+            .signatures
+            .iter()
+            .flat_map(|sig| sig_rows(sig, ready.lang))
+            .any(|row| row.severity != CheckSeverity::Passed),
+    }
+}
+
+/// Altura do chrome de uma janela com documento na frente, no estado atual das
+/// abas: barra, linhas, respiro e moldura. Fonte única de `chrome_height` e do
+/// delta que o painel leva quando o chrome muda sem resize.
+pub(crate) fn tabs_chrome_height(tabs: &Tabs) -> f32 {
+    if tabs.focus_hides_chrome() {
+        return frame_top() + focus_rows(tabs.active()).height() + ROOT_PAD;
+    }
+    let reader = tabs.home().is_none();
+    let strip = tabs.strip_visible();
+    panel_top(reader, strip) + chrome_rows(reader, strip).below + ROOT_PAD
+}
+
+/// Altura do chrome de uma janela com documento na frente, com ou sem faixa de
+/// abas e no modo foco pedido: o mesmo número que `chrome_height` devolve
+/// depois da troca. O modo foco tira a barra e o respiro junto com as linhas,
+/// então quem alterna precisa do total, não só de `chrome_rows`.
+pub(crate) fn reader_chrome_height(ready: &Ready, strip: bool, focus: bool) -> f32 {
+    if focus {
+        return frame_top() + focus_rows(ready).height() + ROOT_PAD;
+    }
+    panel_top(true, strip) + chrome_rows(true, strip).below + ROOT_PAD
+}
+
 /// Altura do chrome, para o estado atual da sessão: as linhas acima do painel,
 /// as de baixo e o respiro de 4 da moldura. É o que a janela tem que não é
 /// painel.
 pub fn chrome_height(session: &Session) -> f32 {
-    let (reader, strip) = match session {
-        Session::Ready(tabs) => (tabs.home().is_none(), tabs.strip_visible()),
-        _ => (false, false),
-    };
-    panel_top(reader, strip) + chrome_rows(reader, strip).below + ROOT_PAD
+    if let Session::Ready(tabs) = session {
+        return tabs_chrome_height(tabs);
+    }
+    // Carregando ou com erro não há linha de leitor: só a barra e a moldura.
+    panel_top(false, false) + ROOT_PAD
 }
 
 /// Altura da faixa de abas (issue #40), reservada só com 2+ documentos.
@@ -258,30 +323,44 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         Session::Ready(ready) => ready_body(ready, t),
     };
 
+    // Modo foco (issue #153): com documento na frente o chrome persistente sai
+    // da coluna e volta por cima da página, numa camada própria — revelá-lo não
+    // recolhe o painel, então a leitura não anda sob o ponteiro.
+    let focus = matches!(session, Session::Ready(tabs) if tabs.focus_hides_chrome());
     // Barra + faixa de comandos + progresso + respiro antes do painel: a altura
     // que a janela tem e não é painel sai de `chrome_height(session)`, aqui
     // ninguém soma à mão.
-    let mut col = column![topbar(session, t)];
+    let mut col = column![];
+    if focus {
+        // Respiro dos semáforos nativos: a página começa abaixo deles e a
+        // faixa continua arrastando a janela no macOS.
+        col = col.push(drag_band_of(focus_top_inset()));
+    } else {
+        col = col.push(topbar(session, t));
+    }
     if let Session::Ready(tabs) = session {
         // Faixa de comandos e progresso são do documento: somem com o Início
         // na tela, junto com a barra de estado do rodapé.
-        if tabs.home().is_none() {
+        if !focus && tabs.home().is_none() {
             col = col.push(command_row(tabs, t));
             col = col.push(progress(tabs, t));
         }
         // Faixa de abas (issue #40): com um documento só a janela é a de
         // sempre — sem faixa nenhuma. Com o Início por cima, a faixa é o
         // caminho de volta (mesmo com uma aba).
-        if tabs.strip_visible() {
+        if !focus && tabs.strip_visible() {
             col = col.push(tab_strip(tabs, t));
         }
     }
     // Respiro entre o chrome e o painel: a página não encosta no progresso.
-    col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
+    if !focus {
+        col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
+    }
     col = col.push(body);
-    // Barra de estado sob o painel: página, folha, assinatura e seleção.
+    // Barra de estado sob o painel: página, folha, assinatura e seleção. No
+    // modo foco ela só fica quando carrega aviso crítico.
     if let Session::Ready(tabs) = session {
-        if tabs.home().is_none() {
+        if (!focus && tabs.home().is_none()) || (focus && focus_status(tabs.active())) {
             col = col.push(status_bar(tabs, t));
         }
     }
@@ -313,6 +392,9 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     // A vista de Configurações cobre o painel e deixa a barra no lugar: ela
     // começa onde o painel começa, então o chrome acima dela não remonta.
     let settings_top = match session {
+        // No modo foco a vista começa onde o painel começa: no respiro dos
+        // semáforos, não abaixo de um chrome que não está na tela.
+        Session::Ready(tabs) if tabs.focus_hides_chrome() => frame_top() + focus_top_inset(),
         Session::Ready(tabs) => panel_top(tabs.home().is_none(), tabs.strip_visible()),
         _ => panel_top(false, false),
     };
@@ -399,7 +481,17 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     } else {
         empty()
     };
-    stack![main, hud_layer, overlay].into()
+    // Camadas do modo foco: a faixa que devolve o chrome e, por cima dela, o
+    // chrome em si. A faixa fica acima da barra para o `Stack` não tirar o
+    // hover dela quando o ponteiro está num botão da barra — a barra continua
+    // recebendo o ponteiro, que é o que mantém os botões vivos.
+    let focus_zone_layer = if focus { focus_zone(tabs) } else { empty() };
+    let focus_bar_layer = if focus && tabs.focus_bar() {
+        focus_bar(session, tabs, t)
+    } else {
+        empty()
+    };
+    stack![main, focus_bar_layer, focus_zone_layer, hud_layer, overlay].into()
 }
 
 /// HUD flutuante (Stitch §Floating Action Pill): pílula 36px centrada a 24px do
@@ -456,6 +548,88 @@ fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         bottom: 24.0,
         left: 0.0,
     })
+    .into()
+}
+
+/// Coluna do chrome que volta no modo foco: o respiro dos semáforos, a barra,
+/// a faixa de comandos, o progresso, a faixa de abas e o respiro do painel.
+/// Uma expressão só, usada pela barra e pela altura dela — duas cópias foi o
+/// que desalinhou o `41d9772`.
+fn focus_bar_column<'a>(
+    session: &'a Session,
+    tabs: &'a Tabs,
+    t: Tokens,
+) -> iced::widget::Column<'a, Message> {
+    let mut col = column![].spacing(0);
+    col = col.push(drag_band_of(focus_top_inset()));
+    col = col.push(topbar(session, t));
+    col = col.push(command_row(tabs, t));
+    col = col.push(progress(tabs, t));
+    if tabs.strip_visible() {
+        col = col.push(tab_strip(tabs, t));
+    }
+    col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)))
+}
+
+/// Altura do chrome que volta no modo foco — o que `focus_bar` desenha, com a
+/// moldura da janela incluída. É também a faixa do topo que devolve o chrome,
+/// então o ponteiro não precisa de pontaria: mesma moldura, mesma barra.
+fn focus_bar_height(tabs: &Tabs) -> f32 {
+    frame_top()
+        + focus_top_inset()
+        + bar_height()
+        + chrome_rows(true, tabs.strip_visible()).above
+        + kiri::CHROME_GAP
+}
+
+/// Faixa invisível do modo foco (issue #153): o ponteiro que chega ao topo da
+/// janela devolve o chrome e o que sai o esconde. Um `mouse_area` com só
+/// `on_enter`/`on_exit` — nenhuma mensagem por pixel, e o clique atravessa
+/// para a página, então selecionar texto no alto continua funcionando.
+fn focus_zone(tabs: &Tabs) -> Element<'_, Message> {
+    container(
+        mouse_area(
+            container(Space::new().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fixed(focus_bar_height(tabs))),
+        )
+        .on_enter(Message::FocusBar(true))
+        .on_exit(Message::FocusBar(false)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Start)
+    .into()
+}
+
+/// O chrome do modo foco, por cima da página: barra, faixa de comandos,
+/// progresso e faixa de abas, com fundo opaco para a folha não vazar atrás. O
+/// clique no vazio da barra não cai na página.
+///
+/// O respiro da moldura entra aqui dentro, e não só na coluna do `chrome`: é o
+/// que faz a barra que volta cair no mesmo eixo da barra de sempre e do cartão
+/// do ⋯. O fundo pinta a moldura toda, então não sobra fresta de folha no topo.
+fn focus_bar<'a>(session: &'a Session, tabs: &'a Tabs, t: Tokens) -> Element<'a, Message> {
+    container(
+        mouse_area(
+            container(focus_bar_column(session, tabs, t))
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: frame_top(),
+                    right: ROOT_PAD,
+                    bottom: 0.0,
+                    left: ROOT_PAD,
+                })
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(t.bg)),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::PrintNop),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Start)
     .into()
 }
 
@@ -687,6 +861,12 @@ fn settings_button(t: Tokens, open: bool) -> Element<'static, Message> {
 /// própria (`macos_window`), e nas outras plataformas quem arrasta é a barra
 /// de título nativa.
 fn drag_band() -> Element<'static, Message> {
+    drag_band_of(bar_height())
+}
+
+/// Faixa vazia que arrasta a janela, com `height` px: a barra unificada inteira
+/// e, no modo foco, o respiro que sobra dos semáforos quando o chrome sai.
+fn drag_band_of(height: f32) -> Element<'static, Message> {
     if !kiri::Metrics::current().unified_title() {
         return Space::new().width(Length::Fill).into();
     }
@@ -697,7 +877,7 @@ fn drag_band() -> Element<'static, Message> {
     mouse_area(
         container(Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
-            .height(Length::Fixed(bar_height())),
+            .height(Length::Fixed(height)),
     )
     .on_press(Message::DragWindow)
     .into()
@@ -1626,6 +1806,33 @@ pub(crate) fn status_page_text(ready: &Ready, t: Tokens) -> String {
     )
 }
 
+/// Selo da assinatura na barra de estado: a pior verificação vence, como no dot
+/// do escudo — a barra não pode dizer "válida" enquanto o painel mostra uma
+/// linha em atenção. É o texto que o modo foco não pode esconder quando carrega
+/// falha (issue #153).
+pub(crate) fn signature_badge(ready: &Ready, t: Tokens) -> (&'static str, Color) {
+    match &ready.signatures {
+        Signatures::Unreadable { .. } => (t.lang.pick("ILEGÍVEL", "UNREADABLE"), t.warn),
+        Signatures::Read(analysis) if analysis.signatures.is_empty() => {
+            (t.lang.pick("SEM ASSINATURA", "UNSIGNED"), t.muted)
+        }
+        Signatures::Read(analysis) => {
+            let worst = analysis
+                .signatures
+                .iter()
+                .flat_map(|s| sig_rows(s, t.lang).map(|r| r.severity))
+                .max()
+                .unwrap_or(CheckSeverity::Passed);
+            let label = match worst {
+                CheckSeverity::Passed => t.lang.pick("VÁLIDA", "VALID"),
+                CheckSeverity::Attention => t.lang.pick("ATENÇÃO", "ATTENTION"),
+                CheckSeverity::Failure => t.lang.pick("FALHA", "FAILURE"),
+            };
+            (label, kiri::check_color(t, worst))
+        }
+    }
+}
+
 /// Barra de estado do rodapé: onde o leitor está (página, zoom, tamanho da
 /// folha), se o arquivo está assinado e o que está selecionado. Existe porque a
 /// faixa de comandos não mostra página e zoom como texto e porque a assinatura
@@ -1651,28 +1858,7 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     ]
     .spacing(5)
     .align_y(Alignment::Center);
-    // Assinatura: a pior verificação vence, como no dot do escudo — a barra não
-    // pode dizer "válida" enquanto o painel mostra uma linha em atenção.
-    let (label, color) = match &ready.signatures {
-        Signatures::Unreadable { .. } => (t.lang.pick("ILEGÍVEL", "UNREADABLE"), t.warn),
-        Signatures::Read(analysis) if analysis.signatures.is_empty() => {
-            (t.lang.pick("SEM ASSINATURA", "UNSIGNED"), t.muted)
-        }
-        Signatures::Read(analysis) => {
-            let worst = analysis
-                .signatures
-                .iter()
-                .flat_map(|s| sig_rows(s, t.lang).map(|r| r.severity))
-                .max()
-                .unwrap_or(CheckSeverity::Passed);
-            let label = match worst {
-                CheckSeverity::Passed => t.lang.pick("VÁLIDA", "VALID"),
-                CheckSeverity::Attention => t.lang.pick("ATENÇÃO", "ATTENTION"),
-                CheckSeverity::Failure => t.lang.pick("FALHA", "FAILURE"),
-            };
-            (label, kiri::check_color(t, worst))
-        }
-    };
+    let (label, color) = signature_badge(ready, t);
     let badge = container(styled(
         label.to_string(),
         kiri::TextKind::Footnote,
@@ -2024,7 +2210,7 @@ fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
 /// rótulo e fio entre grupos, ícone Ori antes do rótulo, atalho à direita,
 /// submenu nos recentes e o tema num segmentado.
 fn overflow_menu(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
-    let entries = tabs.menu_entries(tabs.settings.theme_pref);
+    let entries = tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active());
     let cursor = tabs.menu_cursor();
     let mut items = column![].spacing(2).width(Length::Fill);
     let mut opened = false;
@@ -2212,12 +2398,19 @@ struct PrintLayout {
     preview: bool,
 }
 
-fn print_layout(viewport: Viewport, aspect: f32) -> PrintLayout {
+/// Linha «Aberto em …»: 14 px de texto mais o respiro da coluna do cartão.
+const PRINT_TEMP_ROW_H: f32 = 18.0 + PRINT_GAP;
+/// Faixa do banner de erro: ícone de 14 px, `Padding::from([8, 10])` e o fio de
+/// 1 px dos dois lados, mais o respiro da coluna.
+const PRINT_BANNER_H: f32 = 14.0 + 2.0 * 8.0 + 2.0 + PRINT_GAP;
+
+fn print_layout(viewport: Viewport, aspect: f32, chrome_extra: f32) -> PrintLayout {
     let card_w = (viewport.width - 2.0 * PRINT_MARGIN).clamp(PRINT_CARD_MIN_W, PRINT_CARD_W);
     let inner_w = card_w - 2.0 * PRINT_CARD_PAD;
     // Espaço que a janela oferece ao corpo. Não é o corpo: uma janela alta não
     // deve esticar o cartão além do conteúdo.
-    let available = (viewport.height - 2.0 * PRINT_MARGIN - PRINT_CHROME_H).max(PRINT_BODY_MIN_H);
+    let available = (viewport.height - 2.0 * PRINT_MARGIN - PRINT_CHROME_H - chrome_extra)
+        .max(PRINT_BODY_MIN_H);
     let aspect = if aspect.is_finite() {
         aspect.clamp(0.3, 3.0)
     } else {
@@ -2266,7 +2459,13 @@ fn print_layer<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Elem
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::ClosePrintDialog), card,].into()
+    let mut layer = stack![mouse_area(dim).on_press(Message::ClosePrintDialog), card];
+    // O aviso do temporário mora na mesma pilha do diálogo, e por cima dele:
+    // a geometria do cartão de impressão não muda com o aviso aberto (#145).
+    if dialog.confirm_temp_file {
+        layer = layer.push(print_temp_file_layer(t));
+    }
+    layer.into()
 }
 
 fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Element<'a, Message> {
@@ -2275,7 +2474,6 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     let pages = dialog.preview_pages(count, current);
     let at = dialog.preview.min(pages.len().saturating_sub(1));
     let media = ready.media(pages.get(at).copied().unwrap_or(current));
-    let layout = print_layout(ready.viewport(), media.width / media.height.max(0.01));
     let selection = dialog.selection(count, current);
     let range_error = selection.as_ref().err().cloned();
     // Intervalo inválido fala na linha do próprio intervalo; o banner do rodapé
@@ -2285,6 +2483,21 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     } else {
         dialog.error.clone()
     };
+    // Banner e caminho moram dentro do cartão: entram no orçamento do chrome,
+    // senão o cartão passa da janela baixa quando os dois aparecem juntos
+    // (envio falhou depois de «Abrir PDF» ter aberto).
+    let mut chrome_extra = 0.0;
+    if banner.is_some() {
+        chrome_extra += PRINT_BANNER_H;
+    }
+    if dialog.opened_temp_file.is_some() {
+        chrome_extra += PRINT_TEMP_ROW_H;
+    }
+    let layout = print_layout(
+        ready.viewport(),
+        media.width / media.height.max(0.01),
+        chrome_extra,
+    );
 
     let header = row![
         column![
@@ -2360,6 +2573,16 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     if let Some(message) = banner {
         col = col.push(print_banner(&message, t));
     }
+    // O nome do temporário não carrega o documento (#145): é esta linha que
+    // diz ao usuário qual arquivo apagar.
+    if let Some(path) = dialog.opened_temp_file.as_deref() {
+        col = col.push(styled(
+            format!("{} {path}", t.lang.pick("Aberto em", "Opened at")),
+            kiri::TextKind::Callout,
+            false,
+            t.muted,
+        ));
+    }
     // Sem impressora, intervalo inválido ou marcações a caminho o botão não
     // age: o erro fica na linha do intervalo e a rota «Abrir PDF» continua
     // aberta (com as marcações, ela também espera a mesma origem da prévia).
@@ -2377,6 +2600,71 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
         .padding(PRINT_CARD_PAD)
         .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
+}
+
+/// Aviso antes de gravar o temporário de «Abrir PDF» (#145): o arquivo não
+/// herda a proteção do documento e não tem descarte garantido, então a rota
+/// só grava depois da confirmação — mesmo padrão do aviso de assinado.
+fn print_temp_file_layer(t: Tokens) -> Element<'static, Message> {
+    let dim = container(Space::new().width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(kiri::scrim())),
+            ..container::Style::default()
+        });
+    let card = container(mouse_area(print_temp_file_card(t)).on_press(Message::PrintNop))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+    stack![
+        mouse_area(dim).on_press(Message::PrintOpenPdfCancelled),
+        card,
+    ]
+    .into()
+}
+
+fn print_temp_file_card(t: Tokens) -> Element<'static, Message> {
+    container(
+        column![
+            text(t.lang.pick(
+                "Arquivo temporário sem proteção",
+                "Unprotected temporary file"
+            ))
+            .size(16),
+            text(t.lang.pick(
+                "«Abrir PDF» grava a seleção numa pasta temporária do sistema e a entrega ao \
+                 visualizador. O arquivo não herda a proteção do documento e fica lá até ser \
+                 apagado — o caminho aparece aqui depois de abrir; apague a pasta inteira para \
+                 remover o arquivo.",
+                "“Open PDF” writes the selection to a system temporary folder and hands it to your \
+                 viewer. The file does not inherit the document's protection and stays there \
+                 until deleted — the path appears here once it opens; delete the whole folder to \
+                 remove the file.",
+            ))
+            .size(13),
+            row![
+                Space::new().width(Length::Fill),
+                crate::ui::action::ghost(t, text(t.lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::PrintOpenPdfCancelled)
+                    .view(),
+                crate::ui::action::primary(
+                    t,
+                    text(t.lang.pick("Abrir mesmo assim", "Open anyway")).size(13)
+                )
+                .on_press(Message::PrintOpenPdf)
+                .view(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fixed(440.0))
+    .padding(16)
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
+    .into()
 }
 
 /// Prévia: folha sobre a mesa, setas e a posição dentro do que será impresso.
@@ -4691,7 +4979,13 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     } else {
         for (i, item) in palette.items().iter().enumerate() {
             let selected = Some(i) == palette.selected();
-            let mut titlecol = column![text(palette_title(item)).size(13)].spacing(1);
+            // Ação fora de contexto: o nome é conteúdo e continua legível em
+            // `muted`; o glifo perde o acento e vai a `faint`, e o botão fica
+            // sem `on_press` — clicar não despacha, só Enter revalida.
+            let title_ink = if item.blocked() { t.muted } else { t.ink };
+            let glyph_ink = if item.blocked() { t.faint } else { t.accent };
+            let mut titlecol =
+                column![text(palette_title(item)).size(13).color(title_ink)].spacing(1);
             // Segunda linha só com hint; sem isso a linha fica compacta.
             if let Some(sub) = item.subtitle() {
                 let one_line = sub.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -4699,23 +4993,24 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
                     titlecol = titlecol.push(text(one_line).size(11).color(t.muted));
                 }
             }
-            rows = rows.push(
-                button(
-                    row![
-                        kiri::ori_icon(item.icon(), 16.0, t.accent),
-                        titlecol,
-                        Space::new().width(Length::Fill),
-                        text((i + 1).to_string()).size(11).color(t.muted),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-                )
+            let row = row![
+                kiri::ori_icon(item.icon(), 16.0, glyph_ink),
+                titlecol,
+                Space::new().width(Length::Fill),
+                text((i + 1).to_string()).size(11).color(title_ink),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+            let entry = button(row)
                 .width(Length::Fill)
                 .padding(Padding::from([8, 10]))
-                .style(kiri::panel_seg_style(t, selected))
-                .on_press(Message::PaletteSelect(i)),
-            );
+                .style(kiri::panel_seg_style(t, selected));
+            rows = rows.push(if item.blocked() {
+                entry
+            } else {
+                entry.on_press(Message::PaletteSelect(i))
+            });
         }
     }
     let list = container(
@@ -4730,6 +5025,10 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     let mut card = column![];
     if let Some(scope) = palette.scope() {
         card = card.push(text(scope.label(t.lang)).size(11).color(t.muted));
+    }
+    // O motivo das linhas bloqueadas vale para todas: uma linha, não doze.
+    if let Some(note) = palette.blocked_note() {
+        card = card.push(text(note).size(11).color(t.muted));
     }
     container(card.push(query).push(list).spacing(8))
         .width(Length::Fixed(560.0))
@@ -7137,12 +7436,13 @@ mod tests {
         swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge, update_badge_parts,
         update_badge_width, SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP,
         ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W,
-        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD,
-        PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP,
-        PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
-        SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP,
-        SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
-        SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
+        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_BANNER_H, PRINT_CARD_MIN_W,
+        PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W,
+        PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET,
+        PRINT_PREVIEW_MIN_W, PRINT_TEMP_ROW_H, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
+        SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H,
+        SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD,
+        SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -8062,6 +8362,7 @@ mod tests {
                 height: 900.0,
             },
             a4,
+            0.0,
         );
         assert_eq!(wide.card_w, PRINT_CARD_W);
         assert!(wide.preview);
@@ -8074,7 +8375,7 @@ mod tests {
             (900.0, 620.0),
             (760.0, 560.0),
         ] {
-            let layout = print_layout(Viewport { width, height }, a4);
+            let layout = print_layout(Viewport { width, height }, a4, 0.0);
             assert!(
                 layout.card_w <= width - 2.0 * PRINT_MARGIN,
                 "{width}x{height}: cartão {layout:?}"
@@ -8100,6 +8401,7 @@ mod tests {
                 height: 600.0,
             },
             a4,
+            0.0,
         );
         assert!(narrow.card_w >= PRINT_CARD_MIN_W);
         assert!(narrow.preview, "prévia sobrevive a 620: {narrow:?}");
@@ -8112,9 +8414,30 @@ mod tests {
                 height: 500.0,
             },
             a4,
+            0.0,
         );
         assert!(short.body_h < PRINT_CONTROLS_H, "{short:?}");
         assert!(PRINT_CHROME_H + short.body_h <= 500.0 - 2.0 * PRINT_MARGIN + 0.01);
+    }
+
+    /// Banner de erro e linha do caminho cabem no cartão até em janela baixa:
+    /// os dois aparecem juntos quando o envio falha depois de «Abrir PDF».
+    #[test]
+    fn print_layout_saves_room_for_banner_and_path() {
+        let a4 = 0.707;
+        let extra = PRINT_BANNER_H + PRINT_TEMP_ROW_H;
+        for (width, height) in [(1024.0, 500.0), (900.0, 560.0), (780.0, 620.0)] {
+            let plain = print_layout(Viewport { width, height }, a4, 0.0);
+            let busy = print_layout(Viewport { width, height }, a4, extra);
+            assert!(
+                busy.body_h <= plain.body_h,
+                "{width}x{height}: {busy:?} vs {plain:?}"
+            );
+            assert!(
+                PRINT_CHROME_H + extra + busy.body_h <= height - 2.0 * PRINT_MARGIN + 0.01,
+                "{width}x{height}: {busy:?}"
+            );
+        }
     }
 
     /// Janela alta não estica o cartão: o corpo para na coluna mais alta.
@@ -8127,6 +8450,7 @@ mod tests {
                 height: 1400.0,
             },
             a4,
+            0.0,
         );
         let normal = print_layout(
             Viewport {
@@ -8134,6 +8458,7 @@ mod tests {
                 height: 900.0,
             },
             a4,
+            0.0,
         );
         assert_eq!(tall.body_h, normal.body_h, "{tall:?} vs {normal:?}");
         assert!(tall.page_h <= PRINT_PAGE_MAX_H + 0.01, "{tall:?}");
@@ -8151,7 +8476,7 @@ mod tests {
     fn print_layout_drops_the_preview_below_the_useful_floor() {
         let a4 = 0.707;
         for (width, height) in [(1040.0, 807.0), (900.0, 620.0), (780.0, 600.0)] {
-            let layout = print_layout(Viewport { width, height }, a4);
+            let layout = print_layout(Viewport { width, height }, a4, 0.0);
             assert!(layout.preview, "{width}x{height}: {layout:?}");
             assert!(
                 layout.page_w >= PRINT_PREVIEW_MIN_W,
@@ -8159,7 +8484,7 @@ mod tests {
             );
         }
         for (width, height) in [(1024.0, 500.0), (1040.0, 540.0)] {
-            let layout = print_layout(Viewport { width, height }, a4);
+            let layout = print_layout(Viewport { width, height }, a4, 0.0);
             assert!(!layout.preview, "{width}x{height}: {layout:?}");
             assert_eq!(layout.page_w, 0.0, "{width}x{height}: {layout:?}");
             assert!(
