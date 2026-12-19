@@ -1543,7 +1543,14 @@ fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         tip(
             t,
             bar_button(t, "print", false, Message::OpenPrintDialog),
-            t.lang.pick("Imprimir (Cmd+P)", "Print (Cmd+P)"),
+            // D3: o atalho sai do `shortcut_hint` (Cmd no macOS, Ctrl no
+            // resto) — o tooltip era o único "Cmd+P" hardcoded e lia errado
+            // no Linux/Windows.
+            format!(
+                "{} ({})",
+                t.lang.pick("Imprimir", "Print"),
+                crate::session::shortcut_hint(&Message::OpenPrintDialog).unwrap_or("Ctrl+P")
+            ),
             Position::Bottom,
         ),
         tip(
@@ -4887,7 +4894,12 @@ fn home_footer(t: Tokens) -> Element<'static, Message> {
                 cap(caps[1], t.lang.pick("Buscar", "Find")),
                 cap(caps[2], t.lang.pick("Ajustes", "Settings")),
                 Space::new().width(Length::Fill),
-                cap("?", t.lang.pick("Atalhos", "Shortcuts")),
+                // D4: "? Atalhos" prometia um painel e não reagia. O clique
+                // abre a paleta de comandos, que já lista cada ação com o
+                // seu atalho (`shortcut_hint` no subtítulo) — a lista real,
+                // sem um painel novo só para o rodapé.
+                mouse_area(cap("?", t.lang.pick("Atalhos", "Shortcuts")))
+                    .on_press(Message::OpenPalette),
             ]
             .spacing(18)
             .align_y(Alignment::Center),
@@ -4902,6 +4914,11 @@ fn home_footer(t: Tokens) -> Element<'static, Message> {
 
 fn empty_browser(empty: &EmptyState, tabs_open: bool, t: Tokens) -> Element<'_, Message> {
     let mut content = column![open_bar(tabs_open, t)].spacing(14);
+    // D2: sem backend de diálogo no Linux, o aviso da tentativa fica logo
+    // abaixo da barra de abrir, onde o gesto aconteceu.
+    if let Some(notice) = &empty.open_notice {
+        content = content.push(text(notice).size(13).color(t.muted));
+    }
 
     content = content.push(home_section(
         t,

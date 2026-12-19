@@ -12,6 +12,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # O empacotamento (.deb/.rpm) só é exercitado onde existem dpkg-deb e
+  # rpmbuild: sem este job os testes de `packaging/` saem por skipIf em
+  # todo runner e o único guarda do empacotador vira manual (achado 1 da
+  # revisão TSUR-122).
+  packages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Dependências do empacotamento
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+      - name: Testes de packaging e instalador
+        run: bun test packaging scripts/install-tsuro
+
   test:
     strategy:
       fail-fast: false
