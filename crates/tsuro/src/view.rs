@@ -180,10 +180,58 @@ pub fn command_row_height() -> f32 {
     kiri::Metrics::current().command_row_height()
 }
 
+/// Respiro no topo do modo foco (issue #153): no macOS o conteúdo corre sob a
+/// barra de título, então a faixa dos semáforos fica livre — é ela que arrasta
+/// a janela. Nas outras plataformas a barra nativa já está acima do nosso
+/// conteúdo e o painel começa na primeira linha da janela.
+pub(crate) fn focus_top_inset() -> f32 {
+    let metrics = kiri::Metrics::current();
+    if metrics.unified_title() {
+        metrics.bar_air_top() + metrics.button
+    } else {
+        0.0
+    }
+}
+
+/// Linhas que o modo foco ainda desenha. A barra de estado só fica quando
+/// carrega um aviso crítico: assinatura ilegível é falha, não adorno que pode
+/// sumir com o resto do chrome.
+pub(crate) fn focus_rows(ready: &Ready) -> ChromeRows {
+    ChromeRows {
+        above: focus_top_inset(),
+        below: if focus_status(ready) {
+            kiri::STATUS_HEIGHT
+        } else {
+            0.0
+        },
+    }
+}
+
+/// A barra de estado do modo foco carrega aviso que não pode desaparecer?
+pub(crate) fn focus_status(ready: &Ready) -> bool {
+    matches!(ready.signatures, Signatures::Unreadable { .. })
+}
+
+/// Altura do chrome de uma janela com documento na frente, com ou sem faixa de
+/// abas e no modo foco pedido: o mesmo número que `chrome_height` devolve
+/// depois da troca. O modo foco tira a barra e o respiro junto com as linhas,
+/// então quem alterna precisa do total, não só de `chrome_rows`.
+pub(crate) fn reader_chrome_height(ready: &Ready, strip: bool, focus: bool) -> f32 {
+    if focus {
+        return frame_top() + focus_rows(ready).height() + ROOT_PAD;
+    }
+    panel_top(true, strip) + chrome_rows(true, strip).below + ROOT_PAD
+}
+
 /// Altura do chrome, para o estado atual da sessão: as linhas acima do painel,
 /// as de baixo e o respiro de 4 da moldura. É o que a janela tem que não é
 /// painel.
 pub fn chrome_height(session: &Session) -> f32 {
+    if let Session::Ready(tabs) = session {
+        if tabs.focus_hides_chrome() {
+            return frame_top() + focus_rows(tabs.active()).height() + ROOT_PAD;
+        }
+    }
     let (reader, strip) = match session {
         Session::Ready(tabs) => (tabs.home().is_none(), tabs.strip_visible()),
         _ => (false, false),
@@ -253,30 +301,44 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         Session::Ready(ready) => ready_body(ready, t),
     };
 
+    // Modo foco (issue #153): com documento na frente o chrome persistente sai
+    // da coluna e volta por cima da página, numa camada própria — revelá-lo não
+    // recolhe o painel, então a leitura não anda sob o ponteiro.
+    let focus = matches!(session, Session::Ready(tabs) if tabs.focus_hides_chrome());
     // Barra + faixa de comandos + progresso + respiro antes do painel: a altura
     // que a janela tem e não é painel sai de `chrome_height(session)`, aqui
     // ninguém soma à mão.
-    let mut col = column![topbar(session, t)];
+    let mut col = column![];
+    if focus {
+        // Respiro dos semáforos nativos: a página começa abaixo deles e a
+        // faixa continua arrastando a janela no macOS.
+        col = col.push(drag_band_of(focus_top_inset()));
+    } else {
+        col = col.push(topbar(session, t));
+    }
     if let Session::Ready(tabs) = session {
         // Faixa de comandos e progresso são do documento: somem com o Início
         // na tela, junto com a barra de estado do rodapé.
-        if tabs.home().is_none() {
+        if !focus && tabs.home().is_none() {
             col = col.push(command_row(tabs, t));
             col = col.push(progress(tabs, t));
         }
         // Faixa de abas (issue #40): com um documento só a janela é a de
         // sempre — sem faixa nenhuma. Com o Início por cima, a faixa é o
         // caminho de volta (mesmo com uma aba).
-        if tabs.strip_visible() {
+        if !focus && tabs.strip_visible() {
             col = col.push(tab_strip(tabs, t));
         }
     }
     // Respiro entre o chrome e o painel: a página não encosta no progresso.
-    col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
+    if !focus {
+        col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
+    }
     col = col.push(body);
-    // Barra de estado sob o painel: página, folha, assinatura e seleção.
+    // Barra de estado sob o painel: página, folha, assinatura e seleção. No
+    // modo foco ela só fica quando carrega aviso crítico.
     if let Session::Ready(tabs) = session {
-        if tabs.home().is_none() {
+        if (!focus && tabs.home().is_none()) || (focus && focus_status(tabs.active())) {
             col = col.push(status_bar(tabs, t));
         }
     }
@@ -308,6 +370,9 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     // A vista de Configurações cobre o painel e deixa a barra no lugar: ela
     // começa onde o painel começa, então o chrome acima dela não remonta.
     let settings_top = match session {
+        // No modo foco a vista começa onde o painel começa: no respiro dos
+        // semáforos, não abaixo de um chrome que não está na tela.
+        Session::Ready(tabs) if tabs.focus_hides_chrome() => frame_top() + focus_top_inset(),
         Session::Ready(tabs) => panel_top(tabs.home().is_none(), tabs.strip_visible()),
         _ => panel_top(false, false),
     };
@@ -391,7 +456,17 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     } else {
         empty()
     };
-    stack![main, hud_layer, overlay].into()
+    // Camadas do modo foco: a faixa que devolve o chrome e, por cima dela, o
+    // chrome em si. A faixa fica acima da barra para o `Stack` não tirar o
+    // hover dela quando o ponteiro está num botão da barra — a barra continua
+    // recebendo o ponteiro, que é o que mantém os botões vivos.
+    let focus_zone_layer = if focus { focus_zone(tabs) } else { empty() };
+    let focus_bar_layer = if focus && tabs.focus_bar() {
+        focus_bar(session, tabs, t)
+    } else {
+        empty()
+    };
+    stack![main, focus_bar_layer, focus_zone_layer, hud_layer, overlay].into()
 }
 
 /// HUD flutuante (Stitch §Floating Action Pill): pílula 36px centrada a 24px do
@@ -448,6 +523,66 @@ fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         bottom: 24.0,
         left: 0.0,
     })
+    .into()
+}
+
+/// Altura da faixa do topo que devolve o chrome no modo foco: exatamente o que
+/// a barra desenha quando volta, para o ponteiro não precisar de pontaria.
+fn focus_band(tabs: &Tabs) -> f32 {
+    focus_top_inset() + chrome_rows(true, tabs.strip_visible()).height() + kiri::CHROME_GAP
+}
+
+/// Faixa invisível do modo foco (issue #153): o ponteiro que chega ao topo da
+/// janela devolve o chrome e o que sai o esconde. Um `mouse_area` com só
+/// `on_enter`/`on_exit` — nenhuma mensagem por pixel, e o clique atravessa
+/// para a página, então selecionar texto no alto continua funcionando.
+fn focus_zone(tabs: &Tabs) -> Element<'_, Message> {
+    container(
+        mouse_area(
+            container(Space::new().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fixed(focus_band(tabs))),
+        )
+        .on_enter(Message::FocusBar(true))
+        .on_exit(Message::FocusBar(false)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Start)
+    .into()
+}
+
+/// O chrome do modo foco, por cima da página: barra, faixa de comandos,
+/// progresso e faixa de abas, com fundo opaco para a folha não vazar atrás. O
+/// clique no vazio da barra não cai na página.
+fn focus_bar<'a>(session: &'a Session, tabs: &'a Tabs, t: Tokens) -> Element<'a, Message> {
+    let mut col = column![].spacing(0);
+    if kiri::Metrics::current().unified_title() {
+        col = col.push(drag_band_of(focus_top_inset()));
+    } else {
+        col = col.push(Space::new().height(Length::Fixed(focus_top_inset())));
+    }
+    col = col.push(topbar(session, t));
+    col = col.push(command_row(tabs, t));
+    col = col.push(progress(tabs, t));
+    if tabs.strip_visible() {
+        col = col.push(tab_strip(tabs, t));
+    }
+    col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
+    container(
+        mouse_area(
+            container(col)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(t.bg)),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::PrintNop),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Start)
     .into()
 }
 
@@ -679,6 +814,12 @@ fn settings_button(t: Tokens, open: bool) -> Element<'static, Message> {
 /// própria (`macos_window`), e nas outras plataformas quem arrasta é a barra
 /// de título nativa.
 fn drag_band() -> Element<'static, Message> {
+    drag_band_of(bar_height())
+}
+
+/// Faixa vazia que arrasta a janela, com `height` px: a barra unificada inteira
+/// e, no modo foco, o respiro que sobra dos semáforos quando o chrome sai.
+fn drag_band_of(height: f32) -> Element<'static, Message> {
     if !kiri::Metrics::current().unified_title() {
         return Space::new().width(Length::Fill).into();
     }
@@ -689,7 +830,7 @@ fn drag_band() -> Element<'static, Message> {
     mouse_area(
         container(Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
-            .height(Length::Fixed(bar_height())),
+            .height(Length::Fixed(height)),
     )
     .on_press(Message::DragWindow)
     .into()
@@ -2016,7 +2157,7 @@ fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
 /// rótulo e fio entre grupos, ícone Ori antes do rótulo, atalho à direita,
 /// submenu nos recentes e o tema num segmentado.
 fn overflow_menu(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
-    let entries = tabs.menu_entries(tabs.settings.theme_pref);
+    let entries = tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active());
     let cursor = tabs.menu_cursor();
     let mut items = column![].spacing(2).width(Length::Fill);
     let mut opened = false;
