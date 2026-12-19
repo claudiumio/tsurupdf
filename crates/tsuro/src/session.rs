@@ -204,8 +204,9 @@ impl OpenSource {
     /// No Linux o rfd tenta o portal xdg e cai para o `zenity`; sem nenhum
     /// dos dois backends o futuro resolve `None` igual a um cancelamento —
     /// aí o gesto do usuário sumia em silêncio (D2 do teste como usuário).
-    /// `file_dialog_available` fecha essa brecha antes de abrir: sem
-    /// backend, o chamador mostra o aviso em vez de abrir o seletor.
+    /// `file_picker` fecha essa brecha antes de abrir: sem backend, o
+    /// chamador mostra o aviso, e com o portal sem backend o zenity entra no
+    /// lugar dele (o rfd não cobre esse caso: ver `file_picker`).
     pub fn pick_file_async() -> impl Future<Output = Option<Self>> + Send {
         let picking = rfd::AsyncFileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -217,27 +218,55 @@ impl OpenSource {
         }
     }
 
-    /// Há backend de diálogo de arquivo neste ambiente? Fora do Linux o
-    /// seletor é do sistema e sempre existe. No Linux o rfd precisa do
-    /// portal xdg (sessão D-Bus) ou do binário `zenity` no PATH; sem
-    /// nenhum dos dois, abrir o seletor resolve `None` — cancelamento e
-    /// indisponibilidade indistinguíveis, que era o silêncio do D2.
-    pub fn file_dialog_available() -> bool {
+    /// Seletor pelo `zenity`, para quando o portal está no ar mas o backend
+    /// dele não (`file_picker`). Os argumentos são os do fallback do rfd. O
+    /// diálogo fica aberto por minutos, então roda em thread própria: prender
+    /// o executor do iced ali pararia os tiques da sessão.
+    #[cfg(target_os = "linux")]
+    pub fn pick_file_zenity() -> impl Future<Output = Option<Self>> + Send {
+        let (done, wait) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let picked = std::process::Command::new("zenity")
+                .args([
+                    "--no-markup",
+                    "--file-selection",
+                    "--file-filter",
+                    "PDF | *.pdf",
+                ])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()));
+            let picked = picked.filter(|path| !path.as_os_str().is_empty());
+            let _ = done.send(picked);
+        });
+        async move { wait.await.ok().flatten().map(OpenSource::Path) }
+    }
+
+    /// Quem abre o seletor neste ambiente. Fora do Linux o seletor é do
+    /// sistema e o portal não entra na conta.
+    pub fn file_picker() -> FilePicker {
         #[cfg(target_os = "linux")]
         {
             let tem_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
             let tem_portal = Self::portal_desktop_present();
-            let tem_zenity = std::env::var_os("PATH")
-                .map(|p| std::env::split_paths(&p).any(|dir| dir.join("zenity").is_file()))
-                .unwrap_or(false);
-            Self::file_dialog_available_from(tem_bus, tem_portal, tem_zenity)
+            let tem_impl = Self::file_chooser_impl_present();
+            FilePicker::from_probe(tem_bus, tem_portal, tem_impl, Self::zenity_present())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            true
+            FilePicker::Portal
         }
+    }
+
+    /// `zenity` no PATH (o único backend de diálogo que o Tsuru chama direto).
+    #[cfg(target_os = "linux")]
+    fn zenity_present() -> bool {
+        std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).any(|dir| dir.join("zenity").is_file()))
+            .unwrap_or(false)
     }
 
     /// O `xdg-desktop-portal` se anuncia por um arquivo de serviço D-Bus, e é
@@ -245,23 +274,70 @@ impl OpenSource {
     /// não basta. Só build Linux.
     #[cfg(target_os = "linux")]
     fn portal_desktop_present() -> bool {
-        let service = "dbus-1/services/org.freedesktop.portal.Desktop.service";
-        let mut dirs = vec![std::path::PathBuf::from("/usr/share")];
-        if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
-            dirs.extend(std::env::split_paths(&data_dirs));
-        }
-        dirs.iter().any(|dir| dir.join(service).is_file())
+        let service = "org.freedesktop.portal.Desktop.service";
+        Self::dbus_service_dirs()
+            .iter()
+            .any(|dir| dir.join(service).is_file())
     }
 
-    /// Decisão pura de `file_dialog_available` (testável sem mexer no
-    /// ambiente do processo): `zenity` no PATH, ou sessão D-Bus com o portal
-    /// de desktop instalado.
-    pub(crate) fn file_dialog_available_from(
-        tem_bus: bool,
-        tem_portal: bool,
-        tem_zenity: bool,
-    ) -> bool {
-        tem_zenity || (tem_bus && tem_portal)
+    /// Algum backend de `FileChooser` do portal está instalado? O frontend
+    /// vivo sem backend nenhum é o que engolia o `Ctrl+O` (TSUR-164): ele
+    /// aceita o pedido, responde erro 2 em milissegundos e o rfd achat isso
+    /// em `None`, sem tentar o zenity. Só build Linux.
+    #[cfg(target_os = "linux")]
+    fn file_chooser_impl_present() -> bool {
+        let dirs = Self::dbus_service_dirs();
+        Self::portal_files()
+            .iter()
+            .filter_map(|text| portal_impl_name(text))
+            .any(|name| {
+                let service = format!("{name}.service");
+                dirs.iter().any(|dir| dir.join(&service).is_file())
+            })
+    }
+
+    /// Conteúdo dos `.portal` que o frontend carrega. A versão que este repo
+    /// encontra em campo lê um diretório só (`xdg-desktop-portal 1.18`,
+    /// `portal-impl.c`), com `XDG_DESKTOP_PORTAL_DIR` para os testes dele.
+    #[cfg(target_os = "linux")]
+    fn portal_files() -> Vec<String> {
+        let dir = std::env::var_os("XDG_DESKTOP_PORTAL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/share/xdg-desktop-portal/portals"));
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "portal"))
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .collect()
+    }
+
+    /// Onde o dbus-daemon procura `.service`: `XDG_DATA_HOME`, cada
+    /// `XDG_DATA_DIRS` (o default é `/usr/local/share:/usr/share`) e
+    /// `/usr/share`, que o portal do Ubuntu sempre usa.
+    #[cfg(target_os = "linux")]
+    fn dbus_service_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(home) = std::env::var_os("XDG_DATA_HOME") {
+            dirs.push(PathBuf::from(home).join("dbus-1/services"));
+        }
+        match std::env::var_os("XDG_DATA_DIRS") {
+            Some(value) => {
+                dirs.extend(std::env::split_paths(&value).map(|dir| dir.join("dbus-1/services")))
+            }
+            None => dirs.extend([
+                PathBuf::from("/usr/local/share/dbus-1/services"),
+                PathBuf::from("/usr/share/dbus-1/services"),
+            ]),
+        }
+        let system = PathBuf::from("/usr/share/dbus-1/services");
+        if !dirs.contains(&system) {
+            dirs.push(system);
+        }
+        dirs
     }
 
     /// Aviso de que não há seletor de arquivo neste ambiente (D2).
@@ -271,6 +347,72 @@ impl OpenSource {
             "No file picker available (install zenity or use an environment with an xdg portal).",
         )
         .to_string()
+    }
+}
+
+/// Quem abre o seletor de arquivo neste ambiente. O `None` do rfd não separa
+/// cancelamento de falha, então a escolha é feita antes de abrir: só com o
+/// portal sem backend instalado (`FilePicker::Zenity`) o zenity entra no
+/// lugar dele, e aí o `None` volta a significar só cancelamento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePicker {
+    /// Portal xdg pelo rfd (que ainda tem o fallback zenity dele para o
+    /// caso em que o próprio pedido não sai).
+    Portal,
+    /// Zenity direto: portal no ar, backend do `FileChooser` fora.
+    Zenity,
+    /// Nada: o aviso D2 no lugar do seletor.
+    Missing,
+}
+
+impl FilePicker {
+    /// Decisão pura de `OpenSource::file_picker` (testável sem mexer no
+    /// ambiente do processo).
+    pub(crate) fn from_probe(
+        tem_bus: bool,
+        tem_portal: bool,
+        tem_impl: bool,
+        tem_zenity: bool,
+    ) -> Self {
+        if tem_bus && tem_portal && tem_impl {
+            FilePicker::Portal
+        } else if tem_zenity {
+            FilePicker::Zenity
+        } else {
+            FilePicker::Missing
+        }
+    }
+}
+
+/// Nome D-Bus do backend de um `.portal` que declara `FileChooser`. A pergunta
+/// aqui é só "esse backend existe no sistema?", então `UseIn` e `portals.conf`
+/// ficam de fora: contar um backend de outro desktop erra para o lado de
+/// manter o portal, nunca de trocar um seletor que funciona.
+#[cfg(target_os = "linux")]
+fn portal_impl_name(text: &str) -> Option<String> {
+    let mut section = "";
+    let mut name = None;
+    let mut file_chooser = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(heading) = line.strip_prefix('[') {
+            section = heading;
+            continue;
+        }
+        if section != "portal]" {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("DBusName=") {
+            name = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("Interfaces=") {
+            file_chooser = value
+                .split(';')
+                .any(|iface| iface.trim() == "org.freedesktop.impl.portal.FileChooser");
+        }
+    }
+    if file_chooser {
+        name
+    } else {
+        None
     }
 }
 
@@ -4157,10 +4299,11 @@ impl Session {
         }
         match message {
             Message::PickFile => {
-                // D2: sem backend de diálogo (Linux sem portal/zenity) o
-                // seletor resolve `None` e o gesto sumia. Aviso visível no
-                // canal que cada estado já renderiza, em vez do futuro.
-                if !OpenSource::file_dialog_available() {
+                // O seletor é escolhido antes de abrir: sem backend nenhum
+                // (D2) o gesto sumia, e com o portal sem backend o `None`
+                // do rfd era indistinguível de cancelamento (TSUR-164).
+                let picker = OpenSource::file_picker();
+                if picker == FilePicker::Missing {
                     let notice = OpenSource::no_file_dialog_message(self.lang());
                     self.picker_unavailable(notice);
                     return Task::none();
@@ -4177,7 +4320,14 @@ impl Session {
                     Session::Failed { warning, .. } => *warning = None,
                     Session::Loading { .. } => {}
                 }
-                Task::future(OpenSource::pick_file_async()).map(Message::PickedFile)
+                #[cfg(target_os = "linux")]
+                let pick = match picker {
+                    FilePicker::Zenity => Task::future(OpenSource::pick_file_zenity()),
+                    _ => Task::future(OpenSource::pick_file_async()),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let pick = Task::future(OpenSource::pick_file_async());
+                pick.map(Message::PickedFile)
             }
             Message::PickedFile(picked) => match picked {
                 None => Task::none(),
@@ -19764,17 +19914,46 @@ mod tests {
 
     #[test]
     fn no_file_dialog_backend_means_no_picker() {
-        // D2: zenity no PATH, ou bus com o portal instalado. Bus sem portal e
-        // sem zenity é o Arch mínimo: o ashpd falha e o fallback zenity dá
-        // spawn fail, então o seletor nem abre — o aviso ocupa o silêncio.
-        assert!(!OpenSource::file_dialog_available_from(false, false, false));
-        assert!(!OpenSource::file_dialog_available_from(true, false, false));
-        assert!(!OpenSource::file_dialog_available_from(false, true, false));
-        assert!(OpenSource::file_dialog_available_from(false, true, true));
-        assert!(OpenSource::file_dialog_available_from(true, true, false));
-        assert!(OpenSource::file_dialog_available_from(true, false, true));
-        assert!(OpenSource::file_dialog_available_from(false, false, true));
-        assert!(OpenSource::file_dialog_available_from(true, true, true));
+        use FilePicker::{Missing, Portal, Zenity};
+        let picker = FilePicker::from_probe;
+        // Portal xdg: bus, frontend e backend de FileChooser instalados. O
+        // zenity no PATH não muda nada — o portal é o seletor nativo.
+        assert_eq!(picker(true, true, true, false), Portal);
+        assert_eq!(picker(true, true, true, true), Portal);
+        // Frontend vivo sem backend (TSUR-164): o rfd devolveria `None` em
+        // milissegundos, igual a cancelamento, e não tentaria o zenity. Com
+        // zenity instalado ele é quem abre; sem ele, o aviso ocupa o silêncio.
+        assert_eq!(picker(true, true, false, true), Zenity);
+        assert_eq!(picker(true, true, false, false), Missing);
+        // Sem bus ou sem o portal instalado, o rfd também resolveria `None`
+        // (Arch mínimo): zenity se houver.
+        assert_eq!(picker(false, false, false, true), Zenity);
+        assert_eq!(picker(false, true, true, true), Zenity);
+        assert_eq!(picker(true, false, true, true), Zenity);
+        assert_eq!(picker(false, true, false, false), Missing);
+        assert_eq!(picker(true, false, false, false), Missing);
+        assert_eq!(picker(false, false, false, false), Missing);
+    }
+
+    #[test]
+    fn portal_file_names_its_file_chooser_backend() {
+        let gtk = "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\n\
+                   Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Print\n\
+                   UseIn=gnome\n";
+        assert_eq!(
+            portal_impl_name(gtk).as_deref(),
+            Some("org.freedesktop.impl.portal.desktop.gtk")
+        );
+        // Backend sem FileChooser não conta como seletor.
+        let email_only = "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.kde\n\
+                          Interfaces=org.freedesktop.impl.portal.Email\n";
+        assert_eq!(portal_impl_name(email_only), None);
+        // Sem DBusName não é backend do portal.
+        let nameless = "[portal]\nInterfaces=org.freedesktop.impl.portal.FileChooser\n";
+        assert_eq!(portal_impl_name(nameless), None);
+        // O `[preferred]` de um portals.conf não é um `.portal` de backend.
+        let conf = "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk\n";
+        assert_eq!(portal_impl_name(conf), None);
     }
 
     #[test]
