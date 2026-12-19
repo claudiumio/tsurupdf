@@ -2159,6 +2159,10 @@ pub struct Tabs {
     /// Maior geração de uma aba que já saiu da faixa. Guardada para que fechar a
     /// aba de maior geração não faça a próxima reusá-la: respostas velhas casariam.
     retired_gen: u64,
+    /// Rolagem horizontal da faixa de abas em px. A faixa rola quando as abas
+    /// não cabem; guardar o número faz o "trazer a ativa" andar o que falta em
+    /// vez de saltar para o começo.
+    strip_offset: f32,
     /// Arquivos da linha de comando ainda por abrir (L32): uma aba cada, na
     /// ordem. Some quando a fila esvazia.
     queued: Vec<OpenSource>,
@@ -2190,6 +2194,7 @@ impl Tabs {
             home: None,
             hud: HudState::default(),
             retired_gen: 0,
+            strip_offset: 0.0,
             queued: Vec::new(),
         }
     }
@@ -2229,6 +2234,12 @@ impl Tabs {
 
     pub fn active_index(&self) -> usize {
         self.active
+    }
+
+    /// Rolagem horizontal da faixa em px: a vista desenha o véu das pontas por
+    /// ela, e `strip_follow` parte dela para andar o mínimo.
+    pub(crate) fn strip_offset(&self) -> f32 {
+        self.strip_offset
     }
 
     /// Abas na ordem da faixa (a ativa inclusa).
@@ -2507,6 +2518,24 @@ impl Tabs {
             self.active = index;
             self.retarget_palette();
         }
+    }
+
+    /// Rola a faixa até a aba ativa quando ela sai da vista — abrir, trocar,
+    /// fechar e redimensionar passam por aqui. Sem largura de janela ainda
+    /// (primeiro quadro), `reveal` devolve zero e não há o que rolar; o resize
+    /// traz o número e chama de novo.
+    fn strip_follow(&mut self) -> Task<Message> {
+        let widths = crate::view::tab_widths(self);
+        let view = crate::view::strip_available(self.active().viewport().width);
+        let offset = crate::ui::tab_strip::reveal(self.strip_offset, &widths, view, self.active);
+        if (offset - self.strip_offset).abs() < 0.5 {
+            return Task::none();
+        }
+        self.strip_offset = offset;
+        operation::scroll_to(
+            crate::ui::tab_strip::scroll_id(),
+            operation::AbsoluteOffset { x: offset, y: 0.0 },
+        )
     }
 
     /// Ctrl+Tab (e Ctrl+Shift+Tab) dão a volta na faixa.
@@ -3894,6 +3923,8 @@ pub enum Message {
         x: f32,
         y: f32,
     },
+    /// Rolagem horizontal da faixa de abas (px), vinda do `scrollable` dela.
+    TabsScrolled(f32),
     /// ⋯ → Modo de página: página única ou rolagem contínua.
     SetViewMode(ViewMode),
     BrowseTo(Option<PathBuf>),
@@ -4185,7 +4216,7 @@ impl Session {
                 let applied = self.apply_open(gen, result);
                 // Modo contínuo restaurado: a primeira vista já fica na página.
                 let follow = match self {
-                    Session::Ready(ready) => nav_follow(ready),
+                    Session::Ready(tabs) => Task::batch([nav_follow(tabs), tabs.strip_follow()]),
                     _ => Task::none(),
                 };
                 // O documento pode ficar pronto depois do primeiro resize (a
@@ -4681,7 +4712,8 @@ impl Session {
                     // Toda aba vê a mesma janela: as inativas não recebem evento.
                     tabs.set_viewport(Viewport { width, height });
                     tabs.bump_render_gen();
-                    nav_follow(tabs)
+                    // A janela nova muda quantas abas cabem: a ativa volta à vista.
+                    Task::batch([nav_follow(tabs), tabs.strip_follow()])
                 } else {
                     Task::none()
                 };
@@ -6137,6 +6169,12 @@ impl Session {
                 }
                 self.schedule_work()
             }
+            Message::TabsScrolled(x) => {
+                if let Session::Ready(tabs) = self {
+                    tabs.strip_offset = x;
+                }
+                Task::none()
+            }
             Message::HistoryBack => {
                 if let Session::Ready(ready) = self {
                     ready.history_go(false);
@@ -6910,9 +6948,9 @@ impl Session {
     }
 
     /// `nav_follow` do documento ativo (sem aba aberta é `Task::none`).
-    fn nav_follow_active(&self) -> Task<Message> {
+    fn nav_follow_active(&mut self) -> Task<Message> {
         match self {
-            Session::Ready(tabs) => nav_follow(tabs),
+            Session::Ready(tabs) => Task::batch([nav_follow(tabs), tabs.strip_follow()]),
             _ => Task::none(),
         }
     }
@@ -11769,6 +11807,14 @@ mod tests {
     fn active_ready(session: &Session) -> &Ready {
         match session {
             Session::Ready(tabs) => tabs.active(),
+            other => panic!("esperava Ready, veio {other:?}"),
+        }
+    }
+
+    /// As abas abertas (a faixa e a rolagem dela).
+    fn tabs_ref(session: &Session) -> &Tabs {
+        match session {
+            Session::Ready(tabs) => tabs,
             other => panic!("esperava Ready, veio {other:?}"),
         }
     }
@@ -24676,6 +24722,105 @@ mod tests {
             },
         );
         gen
+    }
+
+    /// T1 (#319): a faixa de abas tem de seguir a aba ativa em cada gesto que
+    /// troca de documento — trocar, fechar, abrir e redimensionar. O offset é
+    /// comparado com o `reveal` exato em cada passo, não só com "cabe na vista":
+    /// tirar `strip_follow` de qualquer um dos `Task::batch` deixa o número
+    /// parado e derruba este teste. (O review do #319 pegou a primeira versão
+    /// passando porque `Tabs::push` já deixava a última aba ativa.)
+    #[test]
+    fn the_strip_follows_the_active_tab_on_switch_close_open_and_resize() {
+        recovery_case("strip-follow", |doc, _| {
+            let Some(base) = sample_ready() else {
+                return;
+            };
+            // Nomes distintos dão larguras distintas: a faixa é medida pílula a
+            // pílula, não por um número único.
+            let named = |n: usize| {
+                let mut ready = base.clone();
+                ready.source =
+                    OpenSource::Path(std::path::PathBuf::from(format!("doc-{n:02}.pdf")));
+                ready
+            };
+            let mut tabs = Tabs::single(named(1));
+            for n in 2..=20 {
+                tabs.push(named(n));
+            }
+            let mut session = Session::Ready(tabs);
+            apply(
+                &mut session,
+                Message::WindowMetrics {
+                    width: 1440.0,
+                    height: 900.0,
+                    id: window::Id::unique(),
+                },
+            );
+
+            // A vista interna da janela de 1440, e o offset que o `reveal` pede
+            // para a ativa a partir de onde a faixa está agora.
+            let expected = |session: &Session, view: f32| {
+                let tabs = tabs_ref(session);
+                let widths = crate::view::tab_widths(tabs);
+                crate::ui::tab_strip::reveal(
+                    tabs.strip_offset(),
+                    &widths,
+                    view,
+                    tabs.active_index(),
+                )
+            };
+            let settled = |session: &Session, view: f32, step: &str| {
+                let tabs = tabs_ref(session);
+                assert!(
+                    (tabs.strip_offset() - expected(session, view)).abs() < 0.01,
+                    "{step}: offset {} != reveal {}",
+                    tabs.strip_offset(),
+                    expected(session, view)
+                );
+            };
+
+            // Começa na primeira aba, com a faixa em zero (senão o `SelectTab(19)`
+            // seguinte seria no-op e não provaria nada).
+            apply(&mut session, Message::SelectTab(0));
+            let view = crate::view::strip_available(1440.0);
+            assert_eq!(tabs_ref(&session).strip_offset(), 0.0, "primeira aba");
+
+            // Trocar para a última de 20: a faixa anda e a ativa fica inteira.
+            apply(&mut session, Message::SelectTab(19));
+            let scrolled = tabs_ref(&session).strip_offset();
+            assert!(scrolled > 0.0, "20 abas teriam de fazer a faixa rolar");
+            settled(&session, view, "trocar");
+
+            // Fechar a aba que estava à esquerda dela.
+            let before = tabs_ref(&session).strip_offset();
+            apply(&mut session, Message::CloseTab(18));
+            assert_eq!(tabs_ref(&session).len(), 19);
+            let after = tabs_ref(&session).strip_offset();
+            assert!(
+                (after - before).abs() > 0.01,
+                "fechar 19 abas muda o `reveal`: o offset não pode ficar parado"
+            );
+            settled(&session, view, "fechar");
+
+            // A janela encolhe: menos faixa cabe, e a ativa tem de voltar à vista.
+            apply(
+                &mut session,
+                Message::WindowMetrics {
+                    width: 900.0,
+                    height: 900.0,
+                    id: window::Id::unique(),
+                },
+            );
+            let narrow = crate::view::strip_available(900.0);
+            settled(&session, narrow, "redimensionar");
+
+            // Abrir um documento: a aba nova entra no fim e a faixa vai atrás.
+            let opened = tabs_ref(&session).len();
+            open_tab(&mut session, doc);
+            assert_eq!(tabs_ref(&session).len(), opened + 1);
+            settled(&session, narrow, "abrir");
+        });
     }
 
     #[test]

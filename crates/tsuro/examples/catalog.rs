@@ -673,17 +673,55 @@ fn strip_section(t: Tokens) -> Element<'static, Msg> {
         .preview(surface)
         .view()
     };
+    // Larguras de exemplo: aqui a bancada só mostra o desenho, e a medida real
+    // de cada pílula vem de `view::tab_width` no app.
+    let width = 170.0;
     let strip = tsuro::ui::tab_strip::strip(t)
-        .push(pill("guia-folio.pdf", tsuro::ui::tab::Surface::Active))
-        .push(pill("sumario-folio.pdf", tsuro::ui::tab::Surface::Rest))
-        .push(pill("contrato-assinado.pdf", tsuro::ui::tab::Surface::Rest))
-        .view();
+        .push(
+            pill("guia-folio.pdf", tsuro::ui::tab::Surface::Active),
+            width,
+        )
+        .push(
+            pill("sumario-folio.pdf", tsuro::ui::tab::Surface::Rest),
+            width,
+        )
+        .push(
+            pill("contrato-assinado.pdf", tsuro::ui::tab::Surface::Rest),
+            width,
+        )
+        .view(600.0, 0.0);
+    // A faixa que não cabe, no mesmo estado que o app abre: rolagem em zero e a
+    // ativa no fim. É onde o corte e o véu da ponta direita aparecem.
+    const NAMES: [&str; 7] = [
+        "guia-folio.pdf",
+        "sumario-folio.pdf",
+        "contrato-assinado.pdf",
+        "guia-2.pdf",
+        "sumario-2.pdf",
+        "contrato-2.pdf",
+        "guia-3.pdf",
+    ];
+    let mut many = tsuro::ui::tab_strip::strip(t);
+    for i in 0..14 {
+        let active = i == 13;
+        let name: &'static str = NAMES[i % NAMES.len()];
+        let surface = if active {
+            tsuro::ui::tab::Surface::Active
+        } else {
+            tsuro::ui::tab::Surface::Rest
+        };
+        many = many.push(pill(name, surface), width);
+    }
+    let many = many.view(600.0, 0.0);
     section(
         t,
         "Faixa de abas · pílula 26 + 4 de respiro, gap 4",
-        column![fit_cell(t, "três abas · a ativa em 600", strip)]
-            .spacing(10)
-            .into(),
+        column![
+            fit_cell(t, "três abas · a ativa em 600", strip),
+            fit_cell(t, "quatorze abas · véu na ponta", many)
+        ]
+        .spacing(10)
+        .into(),
     )
 }
 
