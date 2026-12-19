@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -184,9 +185,10 @@ impl Glyph {
 pub(crate) struct Folded {
     /// `None` = o `plain` já é o dobrado (ASCII minúsculo, sem cópia).
     text: Option<String>,
-    /// Char do dobrado cujo recorte no `plain` não é o próprio char: acento
-    /// composto (`e` + marca vira `é`) e minúsculo que expande (`İ` vira `i` +
-    /// marca). Fora deles os dois textos andam juntos byte a byte.
+    /// Cluster do dobrado cujo recorte no `plain` não é o próprio cluster:
+    /// acento composto (`e` + marca vira `é`), minúsculo que expande (`İ` vira
+    /// `i` + marca) e marca reordenada. Fora deles os dois textos andam juntos
+    /// byte a byte. Um recorte por cluster, não por char.
     chars: Vec<Span>,
 }
 
@@ -216,18 +218,33 @@ impl Folded {
         let mut cursor = plain;
         while !rest.is_empty() {
             let plain_at = plain.len() - cursor.len();
-            // Do menor recorte do `plain` cujo NFC abre o resto composto. Um
-            // char no caso comum; a marca reordenada (`A` + acento + ponto)
-            // pode exigir dois ou três, e `nfc_prefix_len` devolve quantos
-            // chars do resto o recorte já cobre — casar um char por vez erraria
-            // a ordem e jogaria o char seguinte para o byte errado.
+            // Do menor recorte do `plain` cujo NFC abre o resto composto. O
+            // char base sozinho vale primeiro — marca que não compõe (`X` +
+            // acento) fica com o recorte de um byte, então um casamento no `x`
+            // não puxa a marca junto. Se o base não abre, o cluster inteiro
+            // (base + marcas seguintes) entra numa passada só: uma run de
+            // marcas longa custava O(k²), porque o iterador NFC relê a run a
+            // cada largura candidata, e a extração roda na worker do Pdfium.
             let mut width = 0usize;
             let mut covered = 0usize;
-            for raw in cursor.chars() {
-                width += raw.len_utf8();
+            let base = cursor.chars().next().map_or(0, char::len_utf8);
+            if base > 0 {
+                covered = nfc_prefix_len(&cursor[..base], rest);
+                width = if covered > 0 { base } else { 0 };
+            }
+            if covered == 0 {
+                width = cluster_end(cursor);
                 covered = nfc_prefix_len(&cursor[..width], rest);
-                if covered > 0 {
-                    break;
+            }
+            // Composto que atravessa a fronteira do cluster (jamo consoante e
+            // vogal, que têm classe zero): alarga um char por vez, como antes.
+            if covered == 0 {
+                for raw in cursor[width..].chars() {
+                    width += raw.len_utf8();
+                    covered = nfc_prefix_len(&cursor[..width], rest);
+                    if covered > 0 {
+                        break;
+                    }
                 }
             }
             // NFC bem formado sempre cobre ao menos um char; o corte é só
@@ -237,26 +254,28 @@ impl Folded {
             }
             cursor = &cursor[width.min(cursor.len())..];
             let plain_end = plain_at + width;
-            // Um recorte que cobre mais de um char composto, ou que sai de um
-            // único char com mais bytes, precisa do mapa: dentro dele cada
-            // char do dobrado aponta para o recorte inteiro.
-            let whole = covered == 1;
+            // Cluster que não vira os mesmos bytes precisa do mapa: os chars do
+            // dobrado que saem dele apontam para o recorte inteiro. Um recorte
+            // por cluster, não por char — 20.000 marcas numa run guardam um
+            // recorte, e não 160 KB de mapa por página.
+            let fold_start = text.len();
             for &ch in &rest[..covered] {
                 lowers.clear();
                 lowers.extend(ch.to_lowercase());
-                let alone = whole && lowers.chars().count() == 1 && lowers.len() == width;
-                for lower in lowers.chars() {
-                    let fold_start = text.len() as u32;
-                    text.push(lower);
-                    if !alone {
-                        chars.push(Span {
-                            fold_start,
-                            fold_end: text.len() as u32,
-                            plain_start: plain_at as u32,
-                            plain_end: plain_end as u32,
-                        });
-                    }
-                }
+                text.push_str(&lowers);
+            }
+            let fold_end = text.len();
+            // Recorte só quando o recorte dobrado não é a minúscula no lugar:
+            // `A` vira `a` nos mesmos bytes (identidade, nada de mapa), `ç`
+            // idem, mas `İ` cresce, `e` + marca compõe e a marca reordenada
+            // troca de posição — esses precisam do mapa.
+            if !lowers_in_place(&plain[plain_at..plain_end], &text[fold_start..fold_end]) {
+                chars.push(Span {
+                    fold_start: fold_start as u32,
+                    fold_end: fold_end as u32,
+                    plain_start: plain_at as u32,
+                    plain_end: plain_end as u32,
+                });
             }
             rest = &rest[covered..];
         }
@@ -311,6 +330,33 @@ impl Folded {
     pub(crate) fn bytes(&self) -> usize {
         self.text.as_ref().map_or(0, String::len) + self.chars.len() * 16
     }
+}
+
+/// O recorte dobrado é a minúscula do recorte do `plain` char a char, nos
+/// mesmos bytes? Então a correspondência de offsets é a identidade e o mapa não
+/// precisa de recorte.
+fn lowers_in_place(plain: &str, folded: &str) -> bool {
+    let mut lower_chars = folded.chars();
+    plain.chars().all(|ch| {
+        lower_chars.next().is_some_and(|lower| {
+            let mut to_lower = ch.to_lowercase();
+            let one = to_lower.next() == Some(lower) && to_lower.next().is_none();
+            one && lower.len_utf8() == ch.len_utf8()
+        })
+    }) && lower_chars.next().is_none()
+}
+
+/// Bytes do cluster no começo de `text`: o char base e as marcas combinantes
+/// que o seguem. Página que abre com marca conta a marca como base.
+fn cluster_end(text: &str) -> usize {
+    let mut end = 0usize;
+    for ch in text.chars() {
+        if end > 0 && canonical_combining_class(ch) == 0 {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    end
 }
 
 /// Quantos chars do começo de `rest` o NFC de `piece` cobre (0 = não abre).
@@ -643,5 +689,58 @@ mod tests {
         assert_eq!(folded.start(4), 1, "a marca é do mesmo recorte");
         assert_eq!(folded.start(6), 6, "o `b` começa no byte 6 do plain");
         assert_eq!(folded.end(plain, 7), 7);
+    }
+
+    #[test]
+    fn folded_keeps_a_mark_that_does_not_compose_apart() {
+        // `X` + acento não compõem: casar um `x` na página cobre o `X`, não a
+        // marca, e o `b` continua no byte dele.
+        let plain = "X\u{301}b";
+        let folded = Folded::of(plain);
+        assert_eq!(folded.text(plain), "x\u{301}b");
+        assert_eq!(folded.start(0), 0);
+        assert_eq!(folded.end(plain, 1), 1, "o `x` vale o `X` sozinho");
+        assert_eq!(folded.start(1), 1);
+        assert_eq!(folded.end(plain, 3), 3);
+        assert_eq!(folded.start(3), 3, "o `b` segue no byte 3");
+        assert_eq!(folded.end(plain, 4), 4);
+    }
+
+    #[test]
+    fn folded_takes_a_long_mark_run_in_one_pass() {
+        // Run de marcas adversarial: a ordem canônica faz o iterador NFC ler a
+        // run inteira antes de emitir o primeiro char, então testar cada
+        // largura candidata custava O(k²) — 2 s numa run de 20.000 marcas,
+        // dentro da worker do Pdfium. O cluster entra numa passada só.
+        let mut plain = String::from("A");
+        for _ in 0..10_000 {
+            plain.push('\u{301}');
+            plain.push('\u{323}');
+        }
+        plain.push('b');
+        let start = std::time::Instant::now();
+        let folded = Folded::of(&plain);
+        let elapsed = start.elapsed();
+        let text = folded.text(&plain);
+        assert!(text.starts_with('\u{1ea1}'), "a run vira `ạ` e as marcas");
+        assert!(
+            text.ends_with('b'),
+            "o `b` depois da run continua no dobrado"
+        );
+        assert_eq!(
+            text.chars().count(),
+            plain.chars().count() - 1,
+            "a composição junta o `A` com o ponto da run"
+        );
+        assert_eq!(
+            folded.start(text.len() - 1),
+            plain.len() - 1,
+            "o `b` segue no byte dele"
+        );
+        assert_eq!(folded.end(&plain, text.len()), plain.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "20.000 marcas levaram {elapsed:?}"
+        );
     }
 }

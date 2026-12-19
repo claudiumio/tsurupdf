@@ -682,6 +682,54 @@ fn search_bench() {
     }
 }
 
+/// O custo que a dobra paga na extração, **sem busca**: uma passada por
+/// página, dentro da worker do Pdfium, então o pior caso bloqueia render.
+/// `cluster` é a página adversarial: um cluster só, base + k marcas que a
+/// ordem canônica reordena — NFC precisa ler a run inteira antes do primeiro
+/// char, e a dobra antiga testava cada largura candidata (O(k²)).
+///
+/// `cargo test -p tsuro --release fold_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
+fn fold_bench() {
+    let mut cases: Vec<(String, String)> = vec![
+        ("page".to_string(), search_bench_text(true)),
+        ("large".to_string(), search_bench_text(true).repeat(64)),
+        ("jamo".to_string(), "\u{1100}\u{1161}".repeat(5_000)),
+    ];
+    for k in [1_000usize, 5_000, 20_000, 50_000] {
+        let mut text = String::from("Ação ");
+        for _ in 0..k {
+            text.push('\u{301}');
+        }
+        for _ in 0..k {
+            text.push('\u{323}');
+        }
+        text.push('b');
+        cases.push((format!("cluster-k{k}"), text));
+    }
+    for (kind, plain) in cases {
+        let mut best = f64::MAX;
+        let mut fold_bytes = 0usize;
+        let rounds = if kind.starts_with("cluster-k50000") {
+            1
+        } else {
+            3
+        };
+        for _ in 0..rounds {
+            let start = Instant::now();
+            let layer = search_bench_layer(0, plain.clone());
+            best = best.min(start.elapsed().as_secs_f64() * 1e3);
+            fold_bytes = layer.fold_bytes();
+        }
+        println!(
+            "bench,fold,kind={kind},chars={},plain_bytes={},fold_bytes={fold_bytes},fold_ms={best:.3}",
+            plain.chars().count(),
+            plain.len()
+        );
+    }
+}
+
 #[test]
 #[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
 fn perf_bench() {
