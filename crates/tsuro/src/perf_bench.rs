@@ -564,6 +564,41 @@ fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
     line(name, "session_visible_behind_8x_full", stats(&behind));
 }
 
+/// Modo foco (issue #153): o custo que ele mexe é o da *montagem da vista* — o
+/// chrome sai e volta numa camada sobre a página —, não o do render do Pdfium:
+/// no ajuste à largura a escala da folha não depende da altura útil, então o
+/// bimtap de cada página continua valendo. Mede a montagem normal contra a do
+/// modo foco no mesmo documento e a área útil que a página ganha.
+fn bench_focus_mode(name: &str, path: &Path) {
+    let (width, height) = (1024.0f32, 768.0f32);
+    let Some(mut session) = crate::session::bench::window_session(path, width, height) else {
+        println!("bench,{name},focus_view,UNAVAILABLE_PDFIUM");
+        return;
+    };
+    let normal_chrome = crate::view::chrome_height(&session);
+    let build = |session: &crate::session::Session| -> Stats {
+        let mut samples = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            let view = session.view();
+            std::hint::black_box(&view);
+            samples.push(start.elapsed());
+        }
+        stats(&samples)
+    };
+    let normal = build(&session);
+    let _ = session.update(crate::session::Message::ToggleFocusMode);
+    let focus = build(&session);
+    let focus_chrome = crate::view::chrome_height(&session);
+    let gain = normal_chrome - focus_chrome;
+    println!(
+        "bench,{name},focus_view,window={width:.0}x{height:.0},normal_us={:.1},focus_us={:.1},chrome_px={normal_chrome:.0},focus_chrome_px={focus_chrome:.0},pane_gain_px={gain:.0},pane_gain_pct={:.1}",
+        normal.mean * 1e3,
+        focus.mean * 1e3,
+        100.0 * gain / height,
+    );
+}
+
 /// RSS com N abas abertas, cada uma segurando 3 páginas na escala de leitura —
 /// o estado que o app mantém para abas em segundo plano. `accounted` é o que os
 /// dois caches de superfície somam; o resto do RSS é parse do Pdfium e bytes
@@ -625,6 +660,7 @@ fn perf_bench() {
             bench_high_zoom(&name, &engine);
             bench_session_frame(&name, &path, &engine);
         }
+        bench_focus_mode(&name, &path);
         drop(engine);
         bench_thumbnail(&name, &path);
         if name == "guia-folio.pdf" {

@@ -181,6 +181,41 @@ impl HudState {
     }
 }
 
+/// Modo foco (F-AMB-02, issue #153): a barra, a faixa de comandos, o
+/// progresso, a faixa de abas e a barra de estado saem, e o painel ganha a
+/// altura delas. O chrome volta por cima da página — sem recolher o painel —
+/// quando o ponteiro chega à faixa do topo; Esc sai do modo. É da janela, não
+/// da aba: trocar de documento no modo foco não devolve o chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FocusMode {
+    active: bool,
+    /// O chrome está por cima agora (só vale com `active`).
+    bar: bool,
+}
+
+impl FocusMode {
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+
+    fn bar(&self) -> bool {
+        self.bar
+    }
+
+    fn set(&mut self, active: bool) {
+        self.active = active;
+        // A próxima leitura começa com a página limpa dos dois lados.
+        self.bar = false;
+    }
+
+    /// Cursor entrou/saiu da faixa do topo onde o chrome mora.
+    fn reveal(&mut self, shown: bool) {
+        if self.active {
+            self.bar = shown;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum OpenSource {
     Path(PathBuf),
@@ -2130,6 +2165,8 @@ pub struct Tabs {
     home: Option<EmptyState>,
     /// HUD flutuante: visível ao mover o mouse, some parado.
     pub(crate) hud: HudState,
+    /// Modo foco da janela (issue #153); nasce desligado em toda sessão.
+    focus: FocusMode,
     /// Maior geração de uma aba que já saiu da faixa. Guardada para que fechar a
     /// aba de maior geração não faça a próxima reusá-la: respostas velhas casariam.
     retired_gen: u64,
@@ -2160,8 +2197,35 @@ impl Tabs {
             shift_held: false,
             home: None,
             hud: HudState::default(),
+            focus: FocusMode::default(),
             retired_gen: 0,
         }
+    }
+
+    /// Modo foco ligado (issue #153), mesmo com o Início por cima.
+    pub(crate) fn focus_active(&self) -> bool {
+        self.focus.active()
+    }
+
+    /// Modo foco ligado com documento na frente: o chrome persistente sai da
+    /// coluna. Com o Início por cima ele não vale — o Início é navegação, e a
+    /// faixa de abas é o caminho de volta.
+    pub(crate) fn focus_hides_chrome(&self) -> bool {
+        self.focus.active() && self.home.is_none()
+    }
+
+    /// O chrome do modo foco está na tela: o ponteiro na faixa do topo, ou uma
+    /// sobreposição que mora nele (o ⋯ aberto não pode perder o botão que o
+    /// abriu).
+    pub(crate) fn focus_bar(&self) -> bool {
+        self.focus.bar() || self.overflow_open || self.dots_focus
+    }
+
+    fn set_focus(&mut self, active: bool) {
+        self.focus.set(active);
+        // O item do ⋯ que alterna fecha o próprio menu.
+        self.overflow_open = false;
+        self.menu_at = None;
     }
 
     /// Início por cima das abas (`None` = documento ativo na tela).
@@ -2429,7 +2493,7 @@ impl Tabs {
     /// não passa por evento de resize.
     fn push(&mut self, mut ready: Ready) {
         ready.viewport = self.active().viewport;
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         self.pending = None;
         self.open_error = None;
         self.home = None;
@@ -2455,7 +2519,7 @@ impl Tabs {
     /// motor dele). O foco vai para a vizinha da direita — ou para a última,
     /// quando a fechada era a do fim. A última aba é do chamador.
     fn remove(&mut self, index: usize) -> Ready {
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         let gone = self.docs.remove(index);
         self.retired_gen = self.retired_gen.max(gone.open_gen);
         if index < self.active {
@@ -2472,7 +2536,11 @@ impl Tabs {
             self.set_home(None);
         }
         if index < self.docs.len() && index != self.active {
+            // No modo foco a aba ativa decide se a barra de estado fica (aviso
+            // de assinatura): trocar de aba ajusta o painel, não espera resize.
+            let before = self.chrome_total();
             self.active = index;
+            self.sync_chrome(before);
             self.retarget_palette();
         }
     }
@@ -2483,7 +2551,9 @@ impl Tabs {
         let len = self.docs.len() as i32;
         let next = (self.active as i32 + step).rem_euclid(len) as usize;
         if next != self.active {
+            let before = self.chrome_total();
             self.active = next;
+            self.sync_chrome(before);
             self.retarget_palette();
         }
     }
@@ -2491,28 +2561,36 @@ impl Tabs {
     /// Troca o Início (por cima das abas ou saindo dele). A faixa de abas
     /// depende disso além da contagem, então o painel se ajusta aqui.
     fn set_home(&mut self, home: Option<EmptyState>) {
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         self.home = home;
         self.sync_chrome(before);
     }
 
-    /// Linhas do chrome que o estado desenha: as do leitor (comando e estado),
-    /// o progresso e a faixa de abas.
-    fn chrome_rows(&self) -> f32 {
-        crate::view::chrome_rows(self.home.is_none(), self.strip_visible()).height()
+    /// Altura total do chrome no estado atual: barra, linhas, respiro e
+    /// moldura. É o delta que o painel leva, não `chrome_rows` — com o modo
+    /// foco ligado a barra também entra e sai, e os ~50 px dela ficariam fora.
+    fn chrome_total(&self) -> f32 {
+        crate::view::tabs_chrome_height(self)
     }
 
-    /// O painel perde a altura das linhas que entram e ganha a das que saem,
+    /// O painel perde a altura do chrome que entra e ganha a do que sai,
     /// quando isso muda sem resize: 2+ abas, o Início por cima, documento na
-    /// frente. O delta sai do chrome inteiro, não só da faixa, senão o
-    /// progresso de 6 px fica de fora.
+    /// frente, aba ativa com aviso de assinatura. O delta sai do chrome
+    /// inteiro, não só das linhas, senão a barra e o progresso ficam de fora.
     fn sync_chrome(&mut self, before: f32) {
-        let delta = self.chrome_rows() - before;
+        self.shift_pane(before - self.chrome_total());
+    }
+
+    /// Move a altura útil de todas as abas por `delta` (positivo = o painel
+    /// ganhou), nunca abaixo de 1 px. O modo foco mexe por esta porta porque a
+    /// barra e o respiro também entram e saem com ele — não são só as linhas
+    /// de `chrome_rows`.
+    fn shift_pane(&mut self, delta: f32) {
         if delta == 0.0 {
             return;
         }
         for doc in &mut self.docs {
-            doc.viewport.height = (doc.viewport.height - delta).max(1.0);
+            doc.viewport.height = (doc.viewport.height + delta).max(1.0);
         }
     }
 }
@@ -3560,6 +3638,12 @@ pub enum Message {
     HudTick,
     /// Cursor entrou/saiu da pílula do HUD.
     HudHover(bool),
+    /// Modo foco (issue #153): entra ou sai (`F` no documento, item do ⋯ e
+    /// Esc na cascata).
+    ToggleFocusMode,
+    /// Cursor entrou (`true`)/saiu (`false`) da faixa do topo onde o chrome do
+    /// modo foco volta por cima da página.
+    FocusBar(bool),
     /// Tique da ação transitória Voltar: os tiques acabam e ela some.
     BackHintTick,
     /// Cursor entrou/saiu da pílula Voltar; sobre ela, ela não some.
@@ -4413,6 +4497,16 @@ impl Session {
                 }
                 Task::none()
             }
+            Message::ToggleFocusMode => {
+                let active = matches!(self, Session::Ready(tabs) if !tabs.focus.active());
+                self.set_focus(active)
+            }
+            Message::FocusBar(shown) => {
+                if let Session::Ready(tabs) = self {
+                    tabs.focus.reveal(shown);
+                }
+                Task::none()
+            }
             Message::BackHintTick => {
                 if let Session::Ready(ready) = self {
                     ready.back_hint_tick();
@@ -4522,11 +4616,21 @@ impl Session {
             Message::FocusSearch => {
                 // O modal de impressão captura a interação: o atalho não pode
                 // focar o campo de busca atrás dele (#CLA-70).
-                if matches!(self, Session::Ready(_)) && !self.modal_open() {
-                    iced::widget::operation::focus(crate::view::search_input_id())
-                } else {
-                    Task::none()
+                if !matches!(self, Session::Ready(_)) || self.modal_open() {
+                    return Task::none();
                 }
+                // A busca mora na barra: no modo foco o teclado sai do modo
+                // antes de focar o campo (#153). Barra por cima com o campo
+                // focado seria um controle que some com o foco dentro dele.
+                let leave_focus = matches!(self, Session::Ready(tabs) if tabs.focus_hides_chrome());
+                Task::batch([
+                    if leave_focus {
+                        self.set_focus(false)
+                    } else {
+                        Task::none()
+                    },
+                    iced::widget::operation::focus(crate::view::search_input_id()),
+                ])
             }
             Message::ToggleBookmark => {
                 let _ = self.palette_close();
@@ -5476,59 +5580,69 @@ impl Session {
                 if let Session::Empty(home) = self {
                     home.about_open = false;
                 }
-                if let Session::Ready(ready) = self {
-                    if ready.close_ask.is_some() {
-                        ready.close_ask = None;
+                if let Session::Ready(tabs) = self {
+                    if tabs.close_ask.is_some() {
+                        tabs.close_ask = None;
                         return Task::none();
                     }
                     // Retomada por conteúdo (#140): Esc é "Começar do início".
-                    if ready.position_offer.take().is_some() {
+                    if tabs.position_offer.take().is_some() {
                         return Task::none();
                     }
                     // Início por cima das abas: Esc volta ao documento ativo.
-                    if ready.home.is_some() {
-                        ready.set_home(None);
+                    if tabs.home.is_some() {
+                        tabs.set_home(None);
                         return Task::none();
                     }
                     // Esc com rascunho de nota aberto também o fecha: o
                     // popover de nota não tem subscription própria e a
                     // função pura de teclas não vê estado (Esc → este
                     // diálogo); a guarda de foco é o `status` do iced.
-                    ready.note_draft = None;
+                    tabs.note_draft = None;
                     // Idem para o arrasto de nota e para o aviso de
                     // documento assinado.
-                    ready.note_drag = None;
-                    ready.save_warning = false;
+                    tabs.note_drag = None;
+                    tabs.save_warning = false;
                     // Esc sai do Marcador antes da busca: quem está marcando
                     // em um gesto precisa de uma saída de um toque, ou
                     // continua marcando sem querer (issue #274). O diálogo de
                     // impressão já saiu no topo do handler: aqui não há modal.
-                    if matches!(ready.tool, Tool::Mark { .. }) {
-                        ready.tool = Tool::Select;
+                    if matches!(tabs.tool, Tool::Mark { .. }) {
+                        tabs.tool = Tool::Select;
                         return Task::none();
                     }
-                    if ready.overflow_open {
+                    let closed_menu = tabs.overflow_open;
+                    if tabs.overflow_open {
                         // Esc fecha o ⋯ e devolve o foco ao botão que o abriu.
-                        ready.menu_at = None;
-                        ready.dots_focus = true;
+                        tabs.menu_at = None;
+                        tabs.dots_focus = true;
                     }
-                    ready.overflow_open = false;
-                    ready.about_open = false;
+                    tabs.overflow_open = false;
+                    tabs.about_open = false;
                     // Esc limpa a busca ativa antes de mexer na seleção: é o
                     // que o pill "Limpar (Esc)" das marcações promete, e vale
                     // também para a busca do documento.
-                    if !ready.annot_query.trim().is_empty() {
-                        ready.annot_query.clear();
-                        ready.annot_cursor = None;
+                    if !tabs.annot_query.trim().is_empty() {
+                        tabs.annot_query.clear();
+                        tabs.annot_cursor = None;
                         return Task::none();
                     }
-                    if !ready.search.query().trim().is_empty() {
-                        ready.set_query(String::new());
+                    if !tabs.search.query().trim().is_empty() {
+                        tabs.set_query(String::new());
                         return self.schedule_work();
                     }
+                    // Modo foco (issue #153): sem sobreposição na frente, Esc
+                    // devolve o chrome inteiro. Vem antes de despejar a
+                    // seleção: sair do modo é reversível e a seleção viva não
+                    // pode ser o preço da volta. O Esc que fechou o ⋯ para
+                    // aqui: o teclado estava no chrome, e o próximo Esc decide
+                    // o modo.
+                    if !closed_menu && tabs.focus_hides_chrome() {
+                        return self.set_focus(false);
+                    }
                     // Esc sem modal: desseleciona (padrão dos leitores).
-                    ready.selection = None;
-                    ready.press_anchor = None;
+                    tabs.selection = None;
+                    tabs.press_anchor = None;
                 }
                 Task::none()
             }
@@ -6362,6 +6476,34 @@ impl Session {
         }
     }
 
+    /// Liga/desliga o modo foco (issue #153). O painel ganha a altura do chrome
+    /// que sai (ou perde, na volta) e a âncora de leitura sobrevive: o topo da
+    /// página visível continua onde estava, na escala da nova altura útil.
+    fn set_focus(&mut self, active: bool) -> Task<Message> {
+        let Session::Ready(tabs) = self else {
+            return Task::none();
+        };
+        if tabs.home().is_some() || tabs.focus.active() == active {
+            return Task::none();
+        }
+        let before = crate::view::reader_chrome_height(
+            tabs.active(),
+            tabs.strip_visible(),
+            tabs.focus_hides_chrome(),
+        );
+        let anchor = tabs.active().reading_fraction();
+        tabs.set_focus(active);
+        let after = crate::view::reader_chrome_height(
+            tabs.active(),
+            tabs.strip_visible(),
+            tabs.focus_hides_chrome(),
+        );
+        tabs.shift_pane(before - after);
+        tabs.active_mut().restore_fraction(anchor);
+        let follow = history_follow(tabs.active());
+        Task::batch([self.schedule_work(), follow])
+    }
+
     /// Início com abas abertas: recentes e pastas por cima, as abas ficam.
     /// Sem abas (carregando/erro) não há o que preservar: a casinha fecha.
     fn go_home(&mut self) -> Task<Message> {
@@ -7148,7 +7290,9 @@ impl Session {
     /// Sem cursor ainda, a primeira seta entra pela ponta de onde veio.
     fn menu_step(&mut self, forward: bool) -> Task<Message> {
         let rows = match self {
-            Session::Ready(tabs) => Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref)),
+            Session::Ready(tabs) => {
+                Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active()))
+            }
             _ => Vec::new(),
         };
         let Session::Ready(tabs) = self else {
@@ -7177,7 +7321,7 @@ impl Session {
         let Session::Ready(tabs) = self else {
             return Task::none();
         };
-        let entries = tabs.menu_entries(tabs.settings.theme_pref);
+        let entries = tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active());
         let rows = Ready::menu_rows(&entries);
         if rows.is_empty() {
             return Task::none();
@@ -7209,7 +7353,7 @@ impl Session {
             Session::Ready(tabs) => tabs
                 .menu_cursor()
                 .and_then(|index| {
-                    tabs.menu_entries(tabs.settings.theme_pref)
+                    tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
                         .into_iter()
                         .nth(index)
                 })
@@ -7989,6 +8133,9 @@ pub(crate) fn keyboard_message(
         // "Tool", ao lado do R de rotate — letra única, sem modificador, e o
         // Esc volta sem passar por ela.
         Key::Character("t" | "T") => Some(Message::ToggleTool),
+        // F alterna o modo foco (issue #153, F-AMB-02). Letra única como R e T;
+        // ⌘/Ctrl+F continua sendo a busca, tratada antes da guarda.
+        Key::Character("f" | "F") => Some(Message::ToggleFocusMode),
         // H/U/S marcam a seleção (o handler ignora sem seleção com texto).
         Key::Character("h" | "H") => Some(Message::Annotate(AnnotKind::Highlight)),
         Key::Character("u" | "U") => Some(Message::Annotate(AnnotKind::Underline)),
@@ -8330,6 +8477,7 @@ pub(crate) fn shortcut_hint(msg: &Message) -> Option<&'static str> {
         }),
         Message::RotateView => Some("R"),
         Message::ToggleTool => Some("T"),
+        Message::ToggleFocusMode => Some("F"),
         Message::CopyAnnotations => Some("M"),
         Message::CopySelection => Some(if cfg!(target_os = "macos") {
             "Cmd+C"
@@ -8449,7 +8597,7 @@ impl MenuEntry {
 impl Ready {
     /// Linhas do menu ⋯ na ordem da tela: Arquivo, Editar (só com o que editar),
     /// Ver, Ir (só com histórico) e Ajuda.
-    pub(crate) fn menu_entries(&self, pref: ThemePref) -> Vec<MenuEntry> {
+    pub(crate) fn menu_entries(&self, pref: ThemePref, focused: bool) -> Vec<MenuEntry> {
         let lang = self.lang;
         let cmd = |icon: &'static str, label: &'static str, message: Message| {
             MenuEntry::Command(MenuCommand {
@@ -8589,6 +8737,26 @@ impl Ready {
                 .to_string(),
             message: Some(Message::SetViewMode(ViewMode::Continuous)),
             selected: !single,
+            destructive: false,
+        }));
+        // Modo foco (issue #153): documento na janela inteira, chrome por cima
+        // ao chegar no topo. A linha nomeia o que o clique faz — entrar ou
+        // sair — e por isso não vem marcada: marcação é de escolha entre
+        // opções (as duas linhas de página acima), não de ação que alterna.
+        entries.push(MenuEntry::Command(MenuCommand {
+            icon: Some(if focused {
+                "fullscreen-exit"
+            } else {
+                "reading"
+            }),
+            label: if focused {
+                lang.pick("Sair do modo foco", "Leave focus mode")
+            } else {
+                lang.pick("Modo foco", "Focus mode")
+            }
+            .to_string(),
+            message: Some(Message::ToggleFocusMode),
+            selected: false,
             destructive: false,
         }));
         entries.push(MenuEntry::Theme(pref));
@@ -9180,6 +9348,29 @@ impl Ready {
             y += self.doc_cell_height(p, self.sheet_width(p));
         }
         y
+    }
+
+    /// Âncora de leitura na coluna contínua: a fração da célula da página
+    /// visível que está no topo do painel. É o que `Zoom::Page` precisa para
+    /// não pular quando a altura útil muda (`restore_fraction`), porque a
+    /// escala — e com ela a altura de toda folha — depende dessa altura.
+    fn reading_fraction(&self) -> Option<f32> {
+        if self.view_mode != ViewMode::Continuous || self.pages.total == 0 {
+            return None;
+        }
+        let cell = self.doc_cell_height(self.visible, self.sheet_width(self.visible));
+        (cell > 0.0)
+            .then(|| ((self.doc_scroll_y - self.page_offset(self.visible)) / cell).clamp(0.0, 1.0))
+    }
+
+    /// Devolve a rolagem que põe `fraction` da página visível no topo, na
+    /// geometria da altura útil de agora. `None` (página única) não rola.
+    fn restore_fraction(&mut self, fraction: Option<f32>) {
+        if let Some(fraction) = fraction {
+            let cell = self.doc_cell_height(self.visible, self.sheet_width(self.visible));
+            self.doc_scroll_y = self.page_offset(self.visible) + fraction * cell;
+        }
+        self.bump_render_gen();
     }
 
     /// Primeira página cujo intervalo contém `y` (clamp no fim). O vão antes
@@ -11169,6 +11360,24 @@ pub(crate) mod bench {
             bytes: bytes_out,
             mean_ms: total / n as f64,
         })
+    }
+
+    /// Sessão de uma janela `width`×`height` com documento na frente, ajuste à
+    /// largura e a altura útil já descontada o chrome: o estado em que a
+    /// bancada do modo foco (issue #153) mede a montagem da vista.
+    pub(crate) fn window_session(path: &Path, width: f32, height: f32) -> Option<super::Session> {
+        let ready = layout_ready(path, crate::page::Viewport { width, height })?;
+        let mut tabs = Tabs::single(ready);
+        tabs.active_mut().zoom = super::Zoom::Width;
+        let mut session = super::Session::Ready(tabs);
+        let chrome = crate::view::chrome_height(&session);
+        if let super::Session::Ready(tabs) = &mut session {
+            tabs.set_viewport(crate::page::Viewport {
+                width,
+                height: height - chrome,
+            });
+        }
+        Some(session)
     }
 
     /// Bytes RGBA segurados pelos dois caches de superfície de todas as abas.
@@ -13306,6 +13515,595 @@ mod tests {
         apply(&mut session, Message::HudHover(false));
         apply(&mut session, Message::HudTick);
         assert!(!hud(&session).visible());
+    }
+
+    /// Modo foco (issue #153) ligado com documento na frente.
+    fn focus_on(session: &Session) -> bool {
+        match session {
+            Session::Ready(tabs) => tabs.focus_hides_chrome(),
+            _ => panic!("sem abas"),
+        }
+    }
+
+    /// O chrome do modo foco está na tela (ponteiro no topo ou ⋯ aberto).
+    fn focus_bar_shown(session: &Session) -> bool {
+        match session {
+            Session::Ready(tabs) => tabs.focus_bar(),
+            _ => panic!("sem abas"),
+        }
+    }
+
+    fn pane_height(session: &Session) -> f32 {
+        match session {
+            Session::Ready(tabs) => tabs.active().viewport.height,
+            _ => panic!("sem abas"),
+        }
+    }
+
+    /// Janela redimensionada sem evento: é o que o `WindowMetrics` faz entre a
+    /// altura da janela e o chrome, aqui sem depender de um `window::Id`.
+    fn fit_to_window(session: &mut Session, width: f32, height: f32) {
+        let chrome = crate::view::chrome_height(session);
+        if let Session::Ready(tabs) = session {
+            tabs.set_viewport(Viewport {
+                width,
+                height: (height - chrome).max(1.0),
+            });
+        }
+    }
+
+    /// Põe a rolagem do contínuo em `fraction` da célula da página visível.
+    fn scroll_to_fraction(session: &mut Session, fraction: f32) {
+        let Session::Ready(tabs) = session else {
+            panic!("sem abas")
+        };
+        let ready = tabs.active_mut();
+        let page = ready.visible;
+        let cell = ready.doc_cell_height(page, ready.sheet_width(page));
+        ready.doc_scroll_y = ready.page_offset(page) + fraction * cell;
+    }
+
+    /// O ganho de altura útil do modo foco, medido do chrome da plataforma
+    /// corrente: barra, comandos, progresso, respiro e barra de estado, menos
+    /// o respiro dos semáforos que o macOS mantém para arrastar a janela.
+    fn focus_gain(strip: bool) -> f32 {
+        crate::view::bar_height()
+            + crate::view::command_row_height()
+            + crate::kiri::PROGRESS_HEIGHT
+            + crate::kiri::CHROME_GAP
+            + crate::kiri::STATUS_HEIGHT
+            + if strip {
+                crate::view::tab_strip_height()
+            } else {
+                0.0
+            }
+            - crate::view::focus_top_inset()
+    }
+
+    /// O modo foco devolve ao painel a altura inteira do chrome e nada muda no
+    /// documento; sair devolve o chrome na medida de antes.
+    #[test]
+    fn focus_mode_gives_the_panel_the_chrome_height() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            let (width, window) = (1024.0, 768.0);
+            fit_to_window(&mut session, width, window);
+            let normal_chrome = crate::view::chrome_height(&session);
+            assert_eq!(pane_height(&session), window - normal_chrome);
+
+            apply(&mut session, Message::ToggleFocusMode);
+            let focus_chrome = crate::view::chrome_height(&session);
+            assert_eq!(
+                normal_chrome - focus_chrome,
+                focus_gain(false),
+                "a altura cedida é a soma do chrome que saiu"
+            );
+            assert_eq!(pane_height(&session), window - focus_chrome);
+            // Piso estrutural, não mágico: o foco precisa devolver ao menos a
+            // faixa de comandos e o progresso — é o que o leitor sente sumir.
+            // O ganho exato depende da plataforma (barra unificada do macOS
+            // come o respiro dos semáforos), então a régua é a linha.
+            assert!(
+                (normal_chrome - focus_chrome)
+                    >= crate::view::command_row_height() + crate::kiri::PROGRESS_HEIGHT,
+                "ganho de leitura real numa janela de 768: {} px",
+                normal_chrome - focus_chrome
+            );
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(crate::view::chrome_height(&session), normal_chrome);
+            assert_eq!(pane_height(&session), window - normal_chrome);
+        });
+    }
+
+    /// A barra volta por cima da página, não no lugar dela: revelar com o
+    /// ponteiro no topo não reflui o painel, então a página fica exatamente
+    /// onde estava (a evidência visual mediu zero pixel diferente abaixo dela).
+    #[test]
+    fn revealing_the_bar_does_not_move_the_panel() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        fit_to_window(&mut session, 1024.0, 768.0);
+        apply(&mut session, Message::ToggleFocusMode);
+        let tall = pane_height(&session);
+
+        apply(&mut session, Message::FocusBar(true));
+        assert!(focus_bar_shown(&session));
+        assert_eq!(pane_height(&session), tall, "revelar não reflui");
+
+        apply(&mut session, Message::FocusBar(false));
+        assert!(!focus_bar_shown(&session));
+        assert_eq!(pane_height(&session), tall, "esconder também não");
+    }
+
+    /// Entrar e sair do modo foco não move a leitura: no ajuste à largura a
+    /// geometria da folha não depende da altura, então a rolagem é a mesma e
+    /// nem um render novo é preciso.
+    #[test]
+    fn focus_mode_keeps_the_reading_anchor_in_width_zoom() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            fit_to_window(&mut session, 1024.0, 768.0);
+            scroll_to_fraction(&mut session, 0.42);
+            let scroll = active_ready(&session).doc_scroll_y;
+            let scale = active_ready(&session).page_scale(PageNo::first());
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(active_ready(&session).doc_scroll_y, scroll);
+            assert_eq!(active_ready(&session).page_scale(PageNo::first()), scale);
+            assert_eq!(active_ready(&session).visible, PageNo::first());
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(active_ready(&session).doc_scroll_y, scroll);
+            assert_eq!(active_ready(&session).page_scale(PageNo::first()), scale);
+        });
+    }
+
+    /// No ajuste à página a escala cresce com a altura útil: a âncora é a
+    /// fração da folha, não o offset cru, senão a leitura pularia ao entrar.
+    #[test]
+    fn focus_mode_keeps_the_reading_fraction_in_page_zoom() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            if let Session::Ready(tabs) = &mut session {
+                tabs.active_mut().zoom = Zoom::Page;
+                // Janela baixa: o ajuste à página fica preso na altura, que é
+                // justamente a que o modo foco devolve.
+                tabs.set_viewport(Viewport {
+                    width: 1024.0,
+                    height: 200.0,
+                });
+            }
+            scroll_to_fraction(&mut session, 0.5);
+            let before = active_ready(&session).reading_fraction().expect("contínuo");
+            let scale = active_ready(&session).page_scale(PageNo::first());
+
+            apply(&mut session, Message::ToggleFocusMode);
+            let after = active_ready(&session).reading_fraction().expect("contínuo");
+            assert!(
+                (before - after).abs() < 1e-3,
+                "a fração da página no topo sobrevive: {before} → {after}"
+            );
+            assert!(
+                active_ready(&session).page_scale(PageNo::first()).factor() > scale.factor(),
+                "com mais altura o ajuste à página cresce"
+            );
+            assert_eq!(active_ready(&session).visible, PageNo::first());
+        });
+    }
+
+    /// Esc no modo foco: sobreposições fecham primeiro, e a seleção viva
+    /// sobrevive à volta do chrome — sair do modo vem antes de desselecionar.
+    #[test]
+    fn escape_leaves_focus_mode_after_the_overlays_and_before_the_selection() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        drag_a_to_c(&mut session);
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(focus_on(&session));
+        assert!(active_ready(&session).selection.is_some());
+
+        // O cartão de impressão é a sobreposição prioritária: Esc fecha ele e
+        // o modo fica.
+        apply(&mut session, Message::OpenPrintDialog);
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(focus_on(&session), "o cartão saiu e o modo ficou");
+        assert!(active_ready(&session).selection.is_some());
+
+        // Sem sobreposição, o Esc devolve o chrome sem despejar a seleção.
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!focus_on(&session), "Esc devolve o chrome");
+        assert!(
+            active_ready(&session).selection.is_some(),
+            "a seleção sobrevive à volta do chrome"
+        );
+    }
+
+    /// O Esc que fecha o ⋯ é do menu, não do modo: o teclado estava no chrome e
+    /// o botão que abriu o menu devolve o foco. O Esc seguinte é que decide.
+    #[test]
+    fn the_escape_that_closes_the_dots_keeps_focus_mode() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        apply(&mut session, Message::ToggleFocusMode);
+        apply(&mut session, Message::ToggleOverflow);
+        assert!(
+            focus_bar_shown(&session),
+            "o ⋯ aberto mantém a barra na tela"
+        );
+
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(focus_on(&session), "fechar o ⋯ não devolve o chrome");
+        assert!(active_ready(&session).dots_focus);
+
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!focus_on(&session), "o Esc seguinte sai do modo");
+    }
+
+    /// O rascunho de nota não é sobreposição: o mesmo Esc que fecha o post-it
+    /// devolve o chrome, igual ao Esc que desseleciona. O diálogo modal é a
+    /// única parada antes do modo.
+    #[test]
+    fn escape_closes_the_note_and_gives_the_chrome_back_together() {
+        let mut ready = tool_ready();
+        ready.note_draft = Some(dummy_draft_with("texto"));
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleFocusMode);
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(active_ready(&session).note_draft.is_none());
+        assert!(
+            !focus_on(&session),
+            "o Esc que fecha o rascunho devolve o chrome"
+        );
+    }
+
+    /// Com o modo foco ligado, abrir o Início troca o chrome de foco pelo do
+    /// leitor inteiro — barra e respiro voltam para a coluna. O painel tem que
+    /// acompanhar o total, não só as linhas: é o que `chrome_total` garante.
+    #[test]
+    fn the_panel_follows_the_whole_chrome_when_home_opens_in_focus_mode() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            let window = 768.0;
+            fit_to_window(&mut session, 1024.0, window);
+            apply(&mut session, Message::ToggleFocusMode);
+            assert!(focus_on(&session));
+
+            apply(&mut session, Message::GoHome);
+            assert_eq!(
+                pane_height(&session),
+                window - crate::view::chrome_height(&session),
+                "o Início traz a barra de volta e o painel paga por ela"
+            );
+
+            apply(&mut session, Message::SelectTab(0));
+            assert_eq!(
+                pane_height(&session),
+                window - crate::view::chrome_height(&session),
+                "e o caminho de volta também acerta"
+            );
+        });
+    }
+
+    /// No modo foco a aba ativa decide se a linha de status crítica fica:
+    /// trocar de aba ajusta o painel na hora, sem esperar resize.
+    #[test]
+    fn switching_to_a_tab_with_a_signature_warning_resizes_the_panel() {
+        let signed = || {
+            let mut ready = tool_ready();
+            let mut sig = one_signature();
+            sig.status = tsuro_sign::SignatureStatus::DocumentModified;
+            sig.byte_range = Some([0, 100, 900, 100]);
+            sig.digest_algorithm = Some("SHA-256".into());
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: vec![sig],
+            });
+            ready
+        };
+        let mut clean = tool_ready();
+        clean.signatures = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: Vec::new(),
+        });
+
+        let mut tabs = Tabs::single(clean);
+        tabs.set_viewport(Viewport {
+            width: 1024.0,
+            height: 600.0,
+        });
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::ToggleFocusMode);
+        let clean_height = pane_height(&session);
+
+        // A aba com aviso entra pela mesma porta do app, e vira a ativa.
+        let Session::Ready(mut tabs) = session else {
+            panic!("sem abas")
+        };
+        tabs.push(signed());
+        let session = Session::Ready(tabs);
+        assert_eq!(
+            pane_height(&session),
+            clean_height - crate::kiri::STATUS_HEIGHT,
+            "a linha de aviso sai do painel, não da janela"
+        );
+    }
+
+    /// Assinatura alterada vira FALHA no selo: é o aviso que não pode sumir,
+    /// então a barra de estado fica no modo foco — a mesma régua do selo, que
+    /// já usa a pior verificação. Sem assinatura nada a avisar, a linha sai.
+    ///
+    /// A prova é pelo que o usuário vê: o selo lê "FALHA" e a janela reserva
+    /// 24 px de linha de status a mais que a do documento sem assinatura. Os
+    /// números são literais da spec (linha de status = 24 px), não recalculados
+    /// pela função que os produz.
+    #[test]
+    fn focus_mode_keeps_the_status_bar_for_an_altered_signature() {
+        let signed = |status: tsuro_sign::SignatureStatus, byte_range: Option<[i64; 4]>| {
+            let mut ready = tool_ready();
+            let mut sig = one_signature();
+            sig.status = status;
+            sig.byte_range = byte_range;
+            sig.digest_algorithm = Some("SHA-256".into());
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: vec![sig],
+            });
+            ready
+        };
+        let unsigned = || {
+            let mut ready = tool_ready();
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: Vec::new(),
+            });
+            ready
+        };
+
+        let mut altered = Session::Ready(Tabs::single(signed(
+            tsuro_sign::SignatureStatus::DocumentModified,
+            Some([0, 100, 900, 100]),
+        )));
+        fit_to_window(&mut altered, 1024.0, 768.0);
+        apply(&mut altered, Message::ToggleFocusMode);
+        assert!(focus_on(&altered));
+
+        let mut clean = Session::Ready(Tabs::single(unsigned()));
+        fit_to_window(&mut clean, 1024.0, 768.0);
+        apply(&mut clean, Message::ToggleFocusMode);
+        assert!(focus_on(&clean));
+
+        // O selo diz o que o escudo diz: FALHA no alterado, sem assinatura no
+        // limpo. Literal da barra, não o que `sig_rows` devolveria.
+        let badge = |session: &Session, lang: crate::i18n::Lang| {
+            crate::view::signature_badge(
+                active_ready(session),
+                crate::kiri::Tokens::for_theme(crate::kiri::Theme::Dark, lang),
+            )
+            .0
+        };
+        assert_eq!(badge(&altered, crate::i18n::Lang::Pt), "FALHA");
+        assert_eq!(badge(&altered, crate::i18n::Lang::En), "FAILURE");
+        assert_eq!(badge(&clean, crate::i18n::Lang::Pt), "SEM ASSINATURA");
+
+        // A janela do alterado tem 24 px de chrome a mais no foco: a linha de
+        // status é 24 px, então é ela que fica, não o chrome todo.
+        assert_eq!(
+            crate::view::chrome_height(&altered) - crate::view::chrome_height(&clean),
+            24.0,
+            "a FALHA mantém a linha de status no modo foco"
+        );
+        assert_eq!(
+            pane_height(&clean) - pane_height(&altered),
+            24.0,
+            "o aviso custa a linha de status, não o chrome todo"
+        );
+    }
+
+    /// A busca mora na barra: no modo foco o atalho sai do modo antes de focar
+    /// o campo. Barra por cima com o campo focado seria um controle que some
+    /// embaixo do foco.
+    #[test]
+    fn focus_search_leaves_focus_mode_before_focusing_the_field() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(focus_on(&session));
+        apply(&mut session, Message::FocusSearch);
+        assert!(!focus_on(&session));
+    }
+
+    /// O modo foco é da janela: trocar de aba (ou girar a vista) não devolve o
+    /// chrome, e todas as abas veem a mesma janela.
+    #[test]
+    fn focus_mode_is_the_windows_and_survives_a_tab_switch() {
+        isolated(|| {
+            let Some(first) = sample_ready() else {
+                return;
+            };
+            let Some(second) = sample_ready() else {
+                return;
+            };
+            let mut tabs = Tabs::single(first);
+            tabs.push(second);
+            tabs.set_viewport(Viewport {
+                width: 1024.0,
+                height: 600.0,
+            });
+            let mut session = Session::Ready(tabs);
+            let normal_chrome = crate::view::chrome_height(&session);
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(
+                normal_chrome - crate::view::chrome_height(&session),
+                focus_gain(true),
+                "a faixa de abas também cede a altura"
+            );
+            let Session::Ready(tabs) = &session else {
+                panic!("sem abas")
+            };
+            let heights: Vec<f32> = tabs.docs().iter().map(|doc| doc.viewport.height).collect();
+            assert!(
+                heights.iter().all(|h| (h - heights[0]).abs() < 0.01),
+                "a janela é uma só para todas as abas: {heights:?}"
+            );
+
+            apply(&mut session, Message::CycleTab(1));
+            assert_eq!(
+                active_ready(&session).viewport.height,
+                600.0 + focus_gain(true)
+            );
+            assert!(focus_on(&session), "trocar de aba não devolve o chrome");
+            apply(&mut session, Message::RotateView);
+            assert!(focus_on(&session), "girar a vista não devolve o chrome");
+        });
+    }
+
+    /// O ⋯ oferece a entrada e a saída do modo. A linha nomeia o que o clique
+    /// faz e não vem marcada: marcação ali é de escolha entre opções, e a
+    /// saída é ação, não estado escolhido.
+    #[test]
+    fn the_menu_offers_the_way_into_and_out_of_focus_mode() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        let row = |session: &Session| {
+            let Session::Ready(tabs) = session else {
+                panic!("sem abas")
+            };
+            tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
+                .into_iter()
+                .find_map(|entry| match entry {
+                    MenuEntry::Command(cmd)
+                        if matches!(cmd.message, Some(Message::ToggleFocusMode)) =>
+                    {
+                        Some((cmd.label, cmd.selected))
+                    }
+                    _ => None,
+                })
+                .expect("linha do modo foco no ⋯")
+        };
+        let (label, selected) = row(&session);
+        assert_eq!(label, "Modo foco");
+        assert!(!selected);
+        apply(&mut session, Message::ToggleFocusMode);
+        let (label, selected) = row(&session);
+        assert_eq!(label, "Sair do modo foco");
+        assert!(!selected, "a saída não é escolha marcada");
+    }
+
+    /// O ponteiro que chega à faixa do topo devolve o chrome e o que sai o
+    /// esconde — e fora do modo a faixa não faz nada.
+    #[test]
+    fn the_pointer_at_the_top_brings_the_chrome_and_takes_it_away() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::FocusBar(true));
+        assert!(!focus_bar_shown(&session), "fora do modo a faixa é inerte");
+
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(!focus_bar_shown(&session), "entra com a página limpa");
+        apply(&mut session, Message::FocusBar(true));
+        assert!(focus_bar_shown(&session));
+        apply(&mut session, Message::FocusBar(false));
+        assert!(!focus_bar_shown(&session));
+    }
+
+    /// O ⋯ aberto mora na barra: o chrome fica enquanto o menu está na frente,
+    /// e o Esc que fecha o menu não leva o modo junto — o teclado estava no
+    /// chrome, não na página.
+    #[test]
+    fn the_chrome_stays_while_the_menu_is_open() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleFocusMode);
+        apply(&mut session, Message::FocusBar(false));
+        assert!(!focus_bar_shown(&session));
+        apply(&mut session, Message::ToggleOverflow);
+        assert!(focus_bar_shown(&session), "o ⋯ está aberto");
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!active_ready(&session).overflow_open, "Esc fechou o ⋯");
+        assert!(focus_on(&session), "o Esc do ⋯ não leva o modo junto");
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!focus_on(&session), "o Esc seguinte devolve o chrome");
+    }
+
+    /// Sem preferência persistida, a sessão nova abre no modo normal.
+    #[test]
+    fn a_new_session_opens_in_the_normal_mode() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let session = Session::Ready(Tabs::single(ready));
+        assert!(!focus_on(&session));
+        let Session::Ready(tabs) = &session else {
+            panic!("sem abas")
+        };
+        assert!(!tabs.focus_active());
+    }
+
+    /// A barra de estado carrega aviso crítico (assinatura ilegível): no modo
+    /// foco ela fica, porque falha não é adorno que some com o chrome.
+    #[test]
+    fn focus_mode_keeps_the_status_bar_for_a_critical_warning() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let quiet = {
+            let mut session = Session::Ready(Tabs::single(ready.clone()));
+            apply(&mut session, Message::ToggleFocusMode);
+            crate::view::chrome_height(&session)
+        };
+        ready.signatures = Signatures::unreadable("xref ilegível".into(), b"/ByteRange");
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleFocusMode);
+        assert_eq!(
+            crate::view::chrome_height(&session),
+            quiet + crate::kiri::STATUS_HEIGHT,
+            "o aviso crítico desce para o rodapé e não desaparece"
+        );
+    }
+
+    /// Janela pequena demais para o chrome: entrar e sair não trava o painel
+    /// nem o foco — a altura útil fica no piso de 1 px e a saída vale sempre.
+    #[test]
+    fn focus_mode_survives_a_window_too_small_for_the_chrome() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        if let Session::Ready(tabs) = &mut session {
+            tabs.set_viewport(Viewport {
+                width: 320.0,
+                height: 40.0,
+            });
+        }
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(focus_on(&session));
+        assert!(pane_height(&session) >= 1.0);
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(
+            !focus_on(&session),
+            "a saída não depende de geometria válida"
+        );
+        assert!(pane_height(&session) >= 1.0);
     }
 
     /// Forma da árvore de widgets: só a contagem de filhos, recursiva.
@@ -20171,7 +20969,9 @@ mod tests {
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::ToggleOverflow);
         let entries = match &session {
-            Session::Ready(tabs) => tabs.menu_entries(tabs.settings.theme_pref),
+            Session::Ready(tabs) => {
+                tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
+            }
             other => panic!("esperava Ready, veio {other:?}"),
         };
         // Abre pelo grupo do Arquivo e cada linha viva tem ação.
@@ -20209,7 +21009,9 @@ mod tests {
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::ToggleOverflow);
         let rows = match &session {
-            Session::Ready(tabs) => Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref)),
+            Session::Ready(tabs) => {
+                Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active()))
+            }
             other => panic!("esperava Ready, veio {other:?}"),
         };
         // A primeira seta cai na primeira linha viva, não no cabeçalho.
@@ -20278,7 +21080,9 @@ mod tests {
             .menu_cursor()
             .expect("cursor no rótulo");
         let lives = match &session {
-            Session::Ready(tabs) => tabs.menu_entries(tabs.settings.theme_pref),
+            Session::Ready(tabs) => {
+                tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
+            }
             other => panic!("esperava Ready, veio {other:?}"),
         };
         match &lives[cursor] {
