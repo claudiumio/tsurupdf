@@ -269,26 +269,26 @@ impl OpenSource {
             let tem_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
-            let impls = Self::file_chooser_impls();
             let (tem_portal, tem_impl) = match Self::bus_names() {
-                Some(names) => (
-                    names.contains("org.freedesktop.portal.Desktop"),
+                Some(names) => {
+                    // Registrado é vivo; declarado só vale se a ativação
+                    // provar que sobe. O frontend entra na mesma regra: o
+                    // portal só existe no bus depois do primeiro pedido, e
+                    // exigir o nome registrado recusaria um portal saudável.
+                    let vivo = |name: &str| names.contains(name) || Self::gdbus_start_service(name);
+                    let impls = Self::file_chooser_impls();
                     // Todos, não algum: se um dos backends declarados sumiu,
                     // não dá para saber qual o portal vai escolher — e o
                     // escolhido morto responde erro 2, que o rfd achat em
                     // `None` (TSUR-164). Sem presunção, o zenity assume.
-                    // Registrado é vivo; declarado só sobe se a ativação
-                    // provar que ele existe e responde.
-                    !impls.is_empty()
-                        && impls
-                            .iter()
-                            .all(|name| names.contains(name) || Self::gdbus_start_service(name)),
-                ),
-                // Sem `gdbus`, a resposta sai dos arquivos de serviço.
-                None => (
-                    Self::portal_desktop_present(),
-                    Self::file_chooser_impl_present(),
-                ),
+                    (
+                        vivo("org.freedesktop.portal.Desktop"),
+                        !impls.is_empty() && impls.iter().all(|name| vivo(name)),
+                    )
+                }
+                // Sem `gdbus` não há como provar nada, e inferir por arquivo
+                // já errou para o lado do silêncio: quem desempata é o zenity.
+                None => (false, false),
             };
             FilePicker::from_probe(tem_bus, tem_portal, tem_impl, Self::zenity_present())
         }
@@ -306,17 +306,6 @@ impl OpenSource {
         std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).any(|dir| dir.join("zenity").is_file()))
             .unwrap_or(false)
-    }
-
-    /// O `xdg-desktop-portal` se anuncia por um arquivo de serviço D-Bus, e é
-    /// ele que o `ashpd` do rfd procura: bus sem portal (sway/Hyprland mínimo)
-    /// não basta. Só build Linux.
-    #[cfg(target_os = "linux")]
-    fn portal_desktop_present() -> bool {
-        let service = "org.freedesktop.portal.Desktop.service";
-        Self::dbus_service_dirs()
-            .iter()
-            .any(|dir| dir.join(service).is_file())
     }
 
     /// Nomes de backend `FileChooser` declarados pelos `.portal` que o
@@ -356,21 +345,6 @@ impl OpenSource {
         })
     }
 
-    /// Algum backend de `FileChooser` do portal está instalado? Caminho sem
-    /// `gdbus`: o frontend vivo sem backend nenhum é o que engolia o `Ctrl+O`
-    /// (TSUR-164). Só build Linux.
-    #[cfg(target_os = "linux")]
-    fn file_chooser_impl_present() -> bool {
-        let dirs = Self::dbus_service_dirs();
-        Self::portal_files()
-            .iter()
-            .filter_map(|text| portal_impl_name(text))
-            .any(|name| {
-                let service = format!("{name}.service");
-                dirs.iter().any(|dir| dir.join(&service).is_file())
-            })
-    }
-
     /// Conteúdo dos `.portal` que o frontend carrega. A versão que este repo
     /// encontra em campo lê um diretório só (`xdg-desktop-portal 1.18`,
     /// `portal-impl.c`), com `XDG_DESKTOP_PORTAL_DIR` para os testes dele.
@@ -388,31 +362,6 @@ impl OpenSource {
             .filter(|path| path.extension().is_some_and(|ext| ext == "portal"))
             .filter_map(|path| std::fs::read_to_string(path).ok())
             .collect()
-    }
-
-    /// Onde o dbus-daemon procura `.service`: `XDG_DATA_HOME`, cada
-    /// `XDG_DATA_DIRS` (o default é `/usr/local/share:/usr/share`) e
-    /// `/usr/share`, que o portal do Ubuntu sempre usa.
-    #[cfg(target_os = "linux")]
-    fn dbus_service_dirs() -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        if let Some(home) = std::env::var_os("XDG_DATA_HOME") {
-            dirs.push(PathBuf::from(home).join("dbus-1/services"));
-        }
-        match std::env::var_os("XDG_DATA_DIRS") {
-            Some(value) => {
-                dirs.extend(std::env::split_paths(&value).map(|dir| dir.join("dbus-1/services")))
-            }
-            None => dirs.extend([
-                PathBuf::from("/usr/local/share/dbus-1/services"),
-                PathBuf::from("/usr/share/dbus-1/services"),
-            ]),
-        }
-        let system = PathBuf::from("/usr/share/dbus-1/services");
-        if !dirs.contains(&system) {
-            dirs.push(system);
-        }
-        dirs
     }
 
     /// Aviso de que não há seletor de arquivo neste ambiente (D2).
@@ -546,16 +495,33 @@ pub enum ZenityOutcome {
 }
 
 /// Separa escolha, cancelamento e falha do `zenity`. `code` é o do processo
-/// (`None` quando não subiu ou foi morto): o zenity sai 1 e fica quieto no
-/// cancelamento, mas também sai 1 quando erra — aí ele escreve no stderr.
+/// (`None` quando não subiu ou foi morto): o zenity sai 1 no cancelamento e
+/// também sai 1 quando erra, então o código sozinho não separa os dois.
 #[cfg(target_os = "linux")]
 fn zenity_outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> ZenityOutcome {
     let path = PathBuf::from(String::from_utf8_lossy(stdout).trim());
     match code {
         Some(0) if !path.as_os_str().is_empty() => ZenityOutcome::Picked(path),
-        Some(1) if path.as_os_str().is_empty() && stderr.is_empty() => ZenityOutcome::Cancelled,
+        Some(1) if path.as_os_str().is_empty() && !zenity_errored(stderr) => {
+            ZenityOutcome::Cancelled
+        }
         _ => ZenityOutcome::Failed,
     }
+}
+
+/// O zenity não abriu o diálogo? Só os marcadores conhecidos de falha contam:
+/// stderr não vazio não é falha (o GTK escreve avisos de módulo em toda
+/// execução, e mesmo num cancelamento normal).
+#[cfg(target_os = "linux")]
+fn zenity_errored(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("Gtk-Message") && !line.starts_with("Gtk-WARNING"))
+        .any(|line| {
+            let line = line.to_lowercase();
+            line.contains("cannot open display") || line.contains("failed to")
+        })
 }
 
 /// O `zenity` no lugar do portal: falha dele é "nenhum seletor", nunca um
@@ -20110,16 +20076,35 @@ mod tests {
             zenity_outcome(Some(0), b"/tmp/contrato.pdf\n", b""),
             ZenityOutcome::Picked(PathBuf::from("/tmp/contrato.pdf"))
         );
-        // Cancelamento: saída 1, nada em stdout, nada em stderr.
+        // Cancelamento: saída 1 e nenhuma linha de falha.
         assert_eq!(zenity_outcome(Some(1), b"", b""), ZenityOutcome::Cancelled);
-        // Falha que o mutante antigo chamava de cancelamento: saída 1 com
-        // erro escrito, saída 0 sem caminho, qualquer outro código e o
-        // processo que nem subiu. Todos pedem aviso.
+        // Aviso do GTK não é falha, e as duas linhas de stderr abaixo são a
+        // saída real medida (zenity 4.0.1): no cancelamento ele escreve só um
+        // `Gtk-Message`, e é isso que os mutantes "stderr não vazio = falha" e
+        // "procura `Failed to` em qualquer linha" erram.
         assert_eq!(
             zenity_outcome(
                 Some(1),
                 b"",
-                b"** (zenity:1731): ERROR **: cannot open display\n"
+                b"Gtk-Message: 06:43:15.634: GtkDialog mapped without a transient parent. This is discouraged.\n"
+            ),
+            ZenityOutcome::Cancelled
+        );
+        // Falha de verdade: saída 1 com marcador conhecido, saída 0 sem
+        // caminho, qualquer outro código e o processo que nem subiu.
+        assert_eq!(
+            zenity_outcome(
+                Some(1),
+                b"",
+                b"** (zenity:1731): ERROR **: cannot open display: :99\n"
+            ),
+            ZenityOutcome::Failed
+        );
+        assert_eq!(
+            zenity_outcome(
+                Some(1),
+                b"",
+                b"(zenity:3851): Gtk-WARNING **: 06:43:17.377: Failed to open display\n"
             ),
             ZenityOutcome::Failed
         );
