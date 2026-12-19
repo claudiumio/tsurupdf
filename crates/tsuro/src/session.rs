@@ -253,7 +253,7 @@ impl OpenSource {
                 ])
                 .output()
             {
-                Ok(out) => zenity_outcome(out.status.code(), &out.stdout, &out.stderr),
+                Ok(out) => zenity_outcome(out.status.code(), &out.stdout),
                 Err(_) => ZenityOutcome::Failed,
             };
             let _ = done.send(outcome);
@@ -290,7 +290,7 @@ impl OpenSource {
                 // já errou para o lado do silêncio: quem desempata é o zenity.
                 None => (false, false),
             };
-            FilePicker::from_probe(tem_bus, tem_portal, tem_impl, Self::zenity_present())
+            FilePicker::from_probe(tem_bus, tem_portal, tem_impl, Self::zenity_usable())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -306,6 +306,16 @@ impl OpenSource {
         std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).any(|dir| dir.join("zenity").is_file()))
             .unwrap_or(false)
+    }
+
+    /// `zenity` serve aqui? Binário no PATH não basta: sem `DISPLAY` nem
+    /// `WAYLAND_DISPLAY` ele sai 1 sem abrir nada, e pela classificação isso
+    /// seria cancelamento. A pré-checagem responde antes de abrir.
+    #[cfg(target_os = "linux")]
+    fn zenity_usable() -> bool {
+        let display = std::env::var_os("DISPLAY");
+        let wayland = std::env::var_os("WAYLAND_DISPLAY");
+        Self::zenity_present() && has_display(display.as_deref(), wayland.as_deref())
     }
 
     /// Nomes de backend `FileChooser` declarados pelos `.portal` que o
@@ -457,6 +467,16 @@ fn parse_bus_names(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split('\'').skip(1).step_by(2).map(str::to_string)
 }
 
+/// Há onde desenhar um diálogo? `DISPLAY` (X11) ou `WAYLAND_DISPLAY`, não
+/// vazios. Variável posta e vazia vale como ausente.
+#[cfg(target_os = "linux")]
+fn has_display(display: Option<&std::ffi::OsStr>, wayland: Option<&std::ffi::OsStr>) -> bool {
+    [display, wayland]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty())
+}
+
 /// Prazo de cada pergunta ao bus. Um backend que trava no arranque não pode
 /// segurar o `Ctrl+O`: estourado o prazo, a ativação falha e o zenity abre.
 #[cfg(target_os = "linux")]
@@ -494,45 +514,19 @@ pub enum ZenityOutcome {
     Failed,
 }
 
-/// Separa escolha, cancelamento e falha do `zenity`. `code` é o do processo
-/// (`None` quando não subiu ou foi morto): o zenity sai 1 no cancelamento e
-/// também sai 1 quando erra, então o código sozinho não separa os dois.
+/// Separa escolha, cancelamento e falha do `zenity` lendo **só o código de
+/// saída e o stdout**. O stderr fica de fora de propósito: o texto que o
+/// toolkit escreve (`Gtk-Message`, avisos de acessibilidade, o prefixo
+/// `(zenity:pid):`) não é contrato e não separa falha de cancelamento. `code`
+/// é `None` quando o processo não subiu ou foi morto.
 #[cfg(target_os = "linux")]
-fn zenity_outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> ZenityOutcome {
+fn zenity_outcome(code: Option<i32>, stdout: &[u8]) -> ZenityOutcome {
     let path = PathBuf::from(String::from_utf8_lossy(stdout).trim());
     match code {
         Some(0) if !path.as_os_str().is_empty() => ZenityOutcome::Picked(path),
-        Some(1) if path.as_os_str().is_empty() && !zenity_errored(stderr) => {
-            ZenityOutcome::Cancelled
-        }
+        Some(1) if path.as_os_str().is_empty() => ZenityOutcome::Cancelled,
         _ => ZenityOutcome::Failed,
     }
-}
-
-/// O zenity não abriu o diálogo? O stderr é lido por **allowlist do ruído**:
-/// só linhas conhecidas como aviso (GTK, acessibilidade) passam sem contar;
-/// qualquer outra coisa é falha, inclusive o que uma versão futura do zenity
-/// inventar escrever. `cannot open display` conta mesmo em linha de aviso:
-/// um `Gtk-Message` dizendo isso é erro, não ruído.
-#[cfg(target_os = "linux")]
-fn zenity_errored(stderr: &[u8]) -> bool {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| line.to_lowercase().contains("cannot open display") || !zenity_noise(line))
-}
-
-/// Aviso que o zenity (via GTK) escreve mesmo quando o diálogo abre e o
-/// usuário cancela: módulo faltando, diálogo sem pai transiente, barramento
-/// de acessibilidade ausente.
-#[cfg(target_os = "linux")]
-fn zenity_noise(line: &str) -> bool {
-    let line_lower = line.to_lowercase();
-    line.starts_with("Gtk-Message")
-        || line.starts_with("Gtk-WARNING")
-        || line_lower.contains("a11y")
-        || line_lower.contains("at-spi")
 }
 
 /// O `zenity` no lugar do portal: falha dele é "nenhum seletor", nunca um
@@ -20081,66 +20075,57 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn zenity_cancel_is_the_only_quiet_one() {
+    fn zenity_reads_only_the_exit_code_and_stdout() {
         // Escolha: saída 0 com caminho.
         assert_eq!(
-            zenity_outcome(Some(0), b"/tmp/contrato.pdf\n", b""),
+            zenity_outcome(Some(0), b"/tmp/contrato.pdf\n"),
             ZenityOutcome::Picked(PathBuf::from("/tmp/contrato.pdf"))
         );
-        // Cancelamento: saída 1 e nenhuma linha de falha.
-        assert_eq!(zenity_outcome(Some(1), b"", b""), ZenityOutcome::Cancelled);
-        // Aviso conhecido não é falha, e as linhas abaixo são a saída real
-        // medida (zenity 4.0.1): no cancelamento ele escreve um `Gtk-Message`,
-        // e é isso que o mutante "stderr não vazio = falha" erra.
+        // Cancelamento: saída 1 com stdout vazio. O stderr não entra na conta —
+        // no cancelamento real (medido, zenity 4.0.1) ele escreve
+        // `Gtk-Message: … GtkDialog mapped without a transient parent`.
+        assert_eq!(zenity_outcome(Some(1), b""), ZenityOutcome::Cancelled);
+        // Mensagem desconhecida no stdout não é caminho: falha com aviso.
         assert_eq!(
-            zenity_outcome(
-                Some(1),
-                b"",
-                b"Gtk-Message: 06:43:15.634: GtkDialog mapped without a transient parent. This is discouraged.\n"
-            ),
-            ZenityOutcome::Cancelled
-        );
-        // Ruído de acessibilidade também passa: só o allowlist fica de fora.
-        assert_eq!(
-            zenity_outcome(
-                Some(1),
-                b"",
-                b"** (zenity:3851): WARNING **: AT-SPI: Could not obtain desktop path or name\n"
-            ),
-            ZenityOutcome::Cancelled
-        );
-        // Falha de verdade: marcador em linha de aviso, aviso do GTK com erro
-        // de display, stderr desconhecido, saída 0 sem caminho, outro código e
-        // o processo que nem subiu.
-        assert_eq!(
-            zenity_outcome(
-                Some(1),
-                b"",
-                b"Gtk-Message: 06:43:15.634: cannot open display: :99\n"
-            ),
+            zenity_outcome(Some(1), b"zenity: --file-selection: broken pipe\n"),
             ZenityOutcome::Failed
         );
+        // Saída 0 sem caminho, outro código e o processo que nem subiu.
+        assert_eq!(zenity_outcome(Some(0), b"\n"), ZenityOutcome::Failed);
+        assert_eq!(zenity_outcome(Some(0), b""), ZenityOutcome::Failed);
+        assert_eq!(zenity_outcome(Some(2), b""), ZenityOutcome::Failed);
+        assert_eq!(zenity_outcome(None, b""), ZenityOutcome::Failed);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn zenity_without_a_display_is_no_picker() {
+        use std::ffi::OsStr;
+        // Variável posta e vazia conta como ausente.
+        assert!(!has_display(None, None));
+        assert!(!has_display(Some(OsStr::new("")), Some(OsStr::new(""))));
+        assert!(has_display(Some(OsStr::new(":0")), None));
+        assert!(has_display(None, Some(OsStr::new("wayland-0"))));
+        // Sem display a pré-checagem reprova e a decisão é a de "sem zenity":
+        // aviso, sem abrir um diálogo que sairia 1 e passaria por cancelamento.
         assert_eq!(
-            zenity_outcome(
-                Some(1),
-                b"",
-                b"(zenity:3851): Gtk-WARNING **: 06:43:17.377: Failed to open display\n"
-            ),
-            ZenityOutcome::Failed
+            FilePicker::from_probe(true, true, false, false),
+            FilePicker::Missing
         );
-        // O que uma versão futura inventar escrever não passa por ruído: sem
-        // este caso, um denylist de marcadores diria "cancelou".
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn no_session_bus_falls_back_to_zenity() {
+        // Bus mudo não prova nada: com zenity utilizável é ele; sem, aviso.
         assert_eq!(
-            zenity_outcome(Some(1), b"", b"zenity: --file-selection: broken pipe\n"),
-            ZenityOutcome::Failed
+            FilePicker::from_probe(false, false, false, true),
+            FilePicker::Zenity
         );
-        assert_eq!(zenity_outcome(Some(0), b"\n", b""), ZenityOutcome::Failed);
         assert_eq!(
-            zenity_outcome(Some(1), b"/tmp/a.pdf\n", b""),
-            ZenityOutcome::Failed
+            FilePicker::from_probe(false, false, false, false),
+            FilePicker::Missing
         );
-        assert_eq!(zenity_outcome(Some(2), b"", b""), ZenityOutcome::Failed);
-        assert_eq!(zenity_outcome(None, b"", b""), ZenityOutcome::Failed);
     }
 
     #[test]
