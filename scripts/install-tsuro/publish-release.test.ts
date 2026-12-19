@@ -22,6 +22,7 @@ const dmg = "TsuruPDF-0.9.0-aarch64-apple-darwin.dmg";
 const oldDmg = "TsuroPDF-0.9.0-aarch64-apple-darwin.dmg";
 const exe = "TsuruPDF-0.9.0-x86_64-pc-windows-msvc-setup.exe";
 const oldExe = "TsuroPDF-0.9.0-x86_64-pc-windows-msvc-setup.exe";
+const tarball = "TsuruPDF-0.9.0-x86_64-unknown-linux-gnu.tar.xz";
 const signed = new TextEncoder().encode("instalador assinado");
 
 type Fixture = {
@@ -54,6 +55,7 @@ function fixture(withNote = true): Fixture {
   writeFileSync(join(artifacts, dmg), "dmg novo");
   writeFileSync(join(artifacts, oldDmg), "dmg antigo");
   writeFileSync(join(artifacts, exe), signed);
+  writeFileSync(join(artifacts, tarball), "tarball linux");
 
   const ghLog = join(root, "gh.log");
   const notesCopy = join(root, "notes.md");
@@ -101,24 +103,36 @@ function publish(f: Fixture, extra: Record<string, string> = {}) {
 }
 
 describe("publish da release", () => {
-  test.skipIf(!hasBash)("publica quatro assets e quatro linhas no SHA256SUMS", () => {
+  test.skipIf(!hasBash)("publica cinco assets e cinco linhas no SHA256SUMS", () => {
     const f = fixture();
     try {
       const run = publish(f);
       expect(run.exitCode).toBe(0);
 
       const files = readdirSync(f.out).sort();
-      expect(files).toEqual(["SHA256SUMS", oldDmg, oldExe, dmg, exe]);
+      expect(files).toEqual(["SHA256SUMS", oldDmg, oldExe, dmg, exe, tarball]);
       // A ponte do Windows é byte-idêntica; o par do macOS tem hash próprio.
       expect(sha256Hex(readFileSync(join(f.out, oldExe)))).toBe(sha256Hex(signed));
       const sums = readFileSync(join(f.out, "SHA256SUMS"), "utf8").trim().split("\n");
-      expect(sums).toHaveLength(4);
+      expect(sums).toHaveLength(5);
       expect(sums.some((line) => line.includes(oldExe))).toBe(true);
       expect(readFileSync(f.ghLog, "utf8")).toContain("release create v0.9.0");
       // Instalador não assinado: a nota não pode dizer que o editor aparece.
       const notes = readFileSync(f.notesCopy, "utf8");
       expect(notes).toContain("SmartScreen");
       expect(notes).not.toContain("SignPath Foundation");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasBash)("sem o tarball Linux o publish falha antes de criar a release", () => {
+    const f = fixture();
+    try {
+      rmSync(join(f.artifacts, tarball));
+      const run = publish(f);
+      expect(run.exitCode).not.toBe(0);
+      expect(readFileSync(f.ghLog, "utf8")).not.toContain("release create");
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }
@@ -144,7 +158,7 @@ describe("publish da release", () => {
         "::error::falta docs/releases/v0.9.0.md — a nota da release é escrita no repositório.",
       );
       // Os assets já estão montados, mas `gh release create` não chegou a rodar.
-      expect(readdirSync(f.out).sort()).toEqual(["SHA256SUMS", oldDmg, oldExe, dmg, exe]);
+      expect(readdirSync(f.out).sort()).toEqual(["SHA256SUMS", oldDmg, oldExe, dmg, exe, tarball]);
       expect(readFileSync(f.ghLog, "utf8")).not.toContain("release create");
     } finally {
       rmSync(f.root, { recursive: true, force: true });
