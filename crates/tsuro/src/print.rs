@@ -10,6 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
@@ -24,6 +25,11 @@ pub const MAX_COPIES: u32 = 99;
 static PRINT_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Nome fixo dentro da pasta privada: fora dela nada é exposto.
 const PRINT_TEMP_FILE: &str = "selecao.pdf";
+/// Pastas de impressão que **esta** instância criou. Só elas podem ser
+/// removidas, e só quando estritamente vazias — o usuário apagou o PDF e
+/// deixou a pasta. Varrer o temp alheio e apagar PDF em uso ficam fora por
+/// construção: a lista é nossa, não um `read_dir` do sistema.
+static PRINT_TEMP_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -387,11 +393,13 @@ pub fn write_and_open_print_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
 /// entrar nem roubar o caminho — quem chegar primeiro só faz o app tentar o
 /// próximo número.
 fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
+    prune_empty_print_dirs();
     let mut last_err = None;
     for _ in 0..8 {
         let dir = print_temp_dir();
         match create_private_dir(&dir) {
             Ok(()) => {
+                remember_print_dir(&dir);
                 let path = dir.join(PRINT_TEMP_FILE);
                 let written = create_private_file(&path).and_then(|mut file| file.write_all(bytes));
                 match written {
@@ -420,6 +428,28 @@ fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
             .map(|err| err.to_string())
             .unwrap_or_else(|| "pasta temporária em uso".into())
     )))
+}
+
+fn remember_print_dir(dir: &Path) {
+    let mut dirs = PRINT_TEMP_DIRS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    dirs.push(dir.to_path_buf());
+}
+
+/// Fecha a conta das impressões anteriores desta instância: pasta conhecida e
+/// estritamente vazia sai; com o PDF (ou qualquer coisa) dentro, fica — o
+/// visualizador pode ainda estar lendo.
+fn prune_empty_print_dirs() {
+    let mut dirs = PRINT_TEMP_DIRS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    dirs.retain(|dir| {
+        let empty = std::fs::read_dir(dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        !(empty && std::fs::remove_dir(dir).is_ok())
+    });
 }
 
 /// Pasta exclusiva com o modo privado já na criação (`0700` no unix), o mesmo
@@ -836,6 +866,42 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 keep");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_known_folder_left_empty_is_removed_on_the_next_print() {
+        let first = write_print_temp_pdf(b"%PDF-1.7 um").expect("temp");
+        let first_dir = first.parent().expect("parent").to_path_buf();
+        // O usuário apagou o PDF e deixou a pasta: a próxima impressão fecha a conta.
+        std::fs::remove_file(&first).expect("apaga o PDF");
+        let second = write_print_temp_pdf(b"%PDF-1.7 dois").expect("temp");
+        assert!(!first_dir.exists(), "{}", first_dir.display());
+        std::fs::remove_dir_all(second.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_known_folder_still_holding_the_pdf_is_kept() {
+        let first = write_print_temp_pdf(b"%PDF-1.7 um").expect("temp");
+        let first_dir = first.parent().expect("parent").to_path_buf();
+        // O visualizador pode ainda estar lendo: nada é apagado debaixo dele.
+        let second = write_print_temp_pdf(b"%PDF-1.7 dois").expect("temp");
+        assert!(first.exists(), "{}", first.display());
+        std::fs::remove_dir_all(&first_dir).expect("cleanup");
+        std::fs::remove_dir_all(second.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_foreign_folder_is_never_pruned() {
+        let foreign = std::env::temp_dir().join(format!(
+            "tsuro-print-{}-{}",
+            std::process::id() + 1,
+            PRINT_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&foreign).expect("foreign dir");
+        let ours = write_print_temp_pdf(b"%PDF-1.7").expect("temp");
+        assert!(foreign.exists(), "varredura alheia não acontece");
+        std::fs::remove_dir(&foreign).expect("cleanup");
+        std::fs::remove_dir_all(ours.parent().expect("parent")).expect("cleanup");
     }
 
     #[test]
