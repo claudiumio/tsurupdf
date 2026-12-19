@@ -23194,6 +23194,13 @@ mod tests {
         let path = ready.source.path().to_path_buf();
         let page = ready.visible;
         ready.annotations.push(unsaved_mark());
+        // Documento assinado: o Salvar para no aviso de assinatura, antes do
+        // diálogo de arquivo (que não abre fora de uma janela real).
+        ready.signatures = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: vec![one_signature()],
+        });
         let store = std::env::temp_dir().join(format!(
             "tsuro-bookmarks-note-{}-markup",
             std::process::id()
@@ -23218,7 +23225,8 @@ mod tests {
             assert_eq!(found[0].page, page);
             match &session {
                 Session::Ready(tabs) => {
-                    assert!(tabs.marks_dirty(), "a marcação ainda espera o diálogo");
+                    assert!(tabs.marks_dirty(), "a marcação ainda espera o Salvar");
+                    assert!(tabs.save_warning, "o aviso de assinatura segura o Salvar");
                     assert_eq!(tabs.close_ask, Some(CloseTarget::Document));
                     assert!(tabs.bookmark_note.is_none(), "a nota já foi gravada");
                 }
