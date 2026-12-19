@@ -566,9 +566,13 @@ pub(crate) fn page_pt_at(
 pub(crate) const POSTIT_GAP: f32 = 6.0;
 /// Margem mínima do post-it dentro da janela (px CSS).
 pub(crate) const POSTIT_MARGIN: f32 = 8.0;
-/// Folga vertical do press que ancora a seleção (pt de página): cobre o vão
-/// entre linhas de um corpo de texto comum, e o branco além dela — a maior
-/// parte de uma folha alta rolada — não ancora nada (CLA-140).
+/// Folga vertical do press que ancora a seleção (pt de página): ~uma linha de
+/// corpo de texto. Medido nos samples (pdfium chromium/8179), o corpo tem
+/// 8,0–8,7 pt e o vão branco entre caixas de linha fica em 0–1,3 pt; 12 pt é
+/// 1,4× a altura de caixa do corpo, folga de sobra para o meio do vão e pouca
+/// perto do branco de uma folha alta rolada, que é o que não deve ancorar
+/// (CLA-140). A conta é `dy` fora do retângulo do glifo, então qualquer ponto
+/// *dentro* de um glifo ancora com `dy = 0` em qualquer corpo.
 pub(crate) const SELECT_ANCHOR_PT: f32 = 12.0;
 /// Arrasto de nota só vale depois disto (px CSS): abaixo disso é clique
 /// (abre a edição), como o clique-vs-arrasto da seleção.
@@ -17626,8 +17630,9 @@ mod tests {
     }
 
     /// Folha alta rolada: o que a tela mostra é branco abaixo da última linha,
-    /// e arrastar ali selecionava a linha do topo (18 caracteres no CLA-140).
-    /// O branco longe do texto não ancora — nem o press, nem o arrasto.
+    /// e arrastar ali selecionava a linha do topo (os 18 caracteres do achado
+    /// separado do CLA-138, corrigido no CLA-140). O branco longe do texto não
+    /// ancora — nem o press, nem o arrasto.
     #[test]
     fn drag_in_blank_below_the_text_selects_nothing() {
         let Some(mut ready) = sample_ready() else {
