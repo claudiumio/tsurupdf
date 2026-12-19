@@ -35,8 +35,14 @@ if [ "$TAGGED" != "$GITHUB_SHA" ]; then
   exit 1
 fi
 
-find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' \) -exec cp {} "$OUT/" \;
-test "$(find "$OUT" -type f | wc -l)" -ge 2
+find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' -o -name '*.deb' -o -name '*.rpm' \) -exec cp {} "$OUT/" \;
+# A release sai com os três sistemas ou não sai: um .dmg duplicado não pode
+# mascarar um tarball Linux faltando (mesmas asserções do publish-nightly.sh).
+test "$(find "$OUT" -name '*.dmg' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.exe' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.tar.xz' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.deb' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.rpm' | wc -l)" -ge 1
 
 # Ponte do rename (uma release só): o updater de 0.8.x pede o asset com o nome
 # compilado e acha o checksum por nome de arquivo, então a cópia com o nome
@@ -86,6 +92,10 @@ Instalação:
   Na primeira abertura: clique com o botão direito em TsuruPDF → Abrir (assinatura ad-hoc, sem Apple Developer Program).
 - Windows x64: \`TsuruPDF-*-x86_64-pc-windows-msvc-setup.exe\` — instala em %LOCALAPPDATA%\\Programs\\TsuruPDF, sem admin.
   ${WIN_NOTE}
+- Linux x86_64: \`TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz\` — extraia e rode \`TsuruPDF\` da pasta (a libpdfium vai junto); sem sudo via \`bun run install:tsuro -- --install\`.
+  Precisa de glibc 2.35 ou mais novo (Debian 12, Ubuntu 22.04 em diante); musl e NixOS são recusados pelo instalador.
+  Pacotes \`.deb\`/\`.rpm\` (Debian/Ubuntu, Fedora/openSUSE, Arch/Omarchy) e o que foi verificado em contêiner: \`packaging/README.md\`.
+  SteamOS/Steam Deck e sistemas imutáveis: passo manual no README (extrair em \`~/.local/share\` e escrever o \`.desktop\`), sem Bun.
 
 SHA-256 em \`SHA256SUMS\`. Instalador terminal: \`bun run install:tsuro -- --install\`.
 Code signing policy: https://github.com/${GITHUB_REPOSITORY}/blob/$TAG/docs/code-signing.md

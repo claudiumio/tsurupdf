@@ -56,7 +56,7 @@ The short way, with [Bun](https://bun.sh/):
 bun run install:tsuro -- --install
 ```
 
-It queries the latest [GitHub Release](https://github.com/claudiumio/tsuro-pdf/releases), downloads the artifact for your OS, and verifies the SHA-256. Without `--install` it only downloads. `--check` reports whether a newer version exists; `--version v0.6.0` pins a tag. If there is no release for your OS yet, the script prints the clone path and exits with code 1.
+It queries the latest [GitHub Release](https://github.com/claudiumio/tsuro-pdf/releases), downloads the artifact for your OS, and verifies the SHA-256. Without `--install` it only downloads. `--check` reports the installed version and whether a newer one exists (exit 0 when something is installed, even before a release carries an artifact for your OS); `--version v0.6.0` pins a tag. On Linux, `--force` installs the per-user copy even when a distro package is present, and `--allow-unverified` accepts an artifact the release published without a SHA-256. If there is no release for your OS yet, the script prints the clone path and exits with code 1.
 
 The app also checks on launch (Settings → About shows the state) and can install from there: on macOS the bundle is swapped in place and reopened; on Windows the NSIS installer runs silently after the app closes and reopens it.
 
@@ -65,9 +65,32 @@ Or grab the file from the release page:
 - **Mac Apple Silicon** — `TsuruPDF-{version}-aarch64-apple-darwin.dmg`. Open the DMG and drag TsuruPDF to Applications.
 - **Windows x64** — `TsuruPDF-{version}-x86_64-pc-windows-msvc-setup.exe`. Installs to `%LOCALAPPDATA%\Programs\TsuruPDF`, no admin needed. `/S` is the silent install.
 
+- **Linux x86_64** — `TsuruPDF-{version}-x86_64-unknown-linux-gnu.tar.xz`. Extract it and run `TsuruPDF` from the folder (the Pdfium library ships inside), or install per-user with no sudo: `bun run install:tsuro -- --install`. Runtime libraries the binary needs: `libcups.so.2` (printing, linked directly) and, on X11, `libxkbcommon-x11-0`. It runs on glibc 2.35 or newer (Debian 12, Ubuntu 22.04 and later); musl (Alpine) and NixOS are refused by the installer rather than installed broken. On Arch / Omarchy (Wayland), use the package in [`packaging/arch/`](packaging/arch) instead — see that folder's README for the current command (it is preparatory until the first release ships the Linux tarball).
+
+**First Linux release: 1.0.** The next stable tag publishes Linux for the first time, as this tarball and as `.deb`/`.rpm` packages — the distro matrix, dependencies and what was verified in containers live in [packaging/README.md](packaging/README.md).
+
+**SteamOS, Steam Deck and immutable systems.** `/usr` is read-only there, so neither pacman nor the AUR is the path, and the per-user installer above needs Bun. Do it by hand, all inside home, no sudo:
+
+```bash
+mkdir -p ~/.local/share/tsurupdf ~/.local/share/applications \
+  ~/.local/share/icons/hicolor/512x512/apps
+tar -xJf TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz -C ~/.local/share/tsurupdf
+version=$(ls ~/.local/share/tsurupdf)
+cp "$HOME/.local/share/tsurupdf/$version/tsurupdf.png" \
+  ~/.local/share/icons/hicolor/512x512/apps/tsurupdf.png
+sed "s|^Exec=TsuruPDF %F$|Exec=\"$HOME/.local/share/tsurupdf/$version/TsuruPDF\" %F|" \
+  "$HOME/.local/share/tsurupdf/$version/tsurupdf.desktop" >~/.local/share/applications/tsurupdf.desktop
+printf 'X-TsuruPDF-Version=%s\n' "${version#TsuruPDF-}" \
+  >>~/.local/share/applications/tsurupdf.desktop
+```
+
+
+The `X-TsuruPDF-Version` line is what `bun run install:tsuro -- --check` reads to answer "is there a newer version"; without it the entry is installed but the check reports it as unreadable.
+
+
 **Coming from TsuroPDF.** The name changed to TsuruPDF, and whoever comes from 0.8.x updates on their own in this release: the release ships both names, and the old updater downloads, verifies the checksum and installs. On macOS the app keeps the old folder (`TsuroPDF.app`) until you drag the new one from the DMG; on Windows the installer removes the old install, fixes the shortcut and reopens TsuruPDF by itself. Theme, recents, bookmarks, and reading positions are carried over automatically.
 
-No builds for Intel Macs or Linux yet.
+No build for Intel Macs yet.
 
 **First launch on macOS.** Signing is ad-hoc (no Apple Developer Program). Gatekeeper will warn: right-click TsuruPDF → Open.
 
