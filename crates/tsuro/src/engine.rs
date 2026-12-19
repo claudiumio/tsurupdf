@@ -8,7 +8,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::labels::PageLabels;
 use crate::page::{
     Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
-    PixelRect, Quad, Scale, TextLayer,
+    PixelRect, Quad, Scale, TextLayer, TextRead,
 };
 use crate::session::{AnnotKind, Annotation};
 
@@ -37,6 +37,19 @@ const ANNOT_NOTE_SIDE: f32 = 12.0;
 const MAX_RENDER_SIDE: u32 = 16_384;
 /// Teto de pixels RGBA (bytes = este valor × 4). 64M ≈ 256 MiB; A4 a 8× ≈ 32M.
 const MAX_RENDER_PIXELS: u32 = 64_000_000;
+
+/// Objetos de texto por página acima dos quais a página fica fora da busca.
+/// O `text page` do Pdfium é tudo ou nada e, medido no stream denso do
+/// CLA-126, custa ~126 B por caractere. Página legítima, mesmo densa, fica em
+/// centenas de objetos; o teto deixa passar ~500 mil caracteres.
+const MAX_TEXT_OBJECTS: usize = 10_000;
+
+/// Caracteres de uma página que ficam retidos, entre `plain` e glifos de 20 B:
+/// 200 mil ≈ 4 MB, contra os ~200 KB de uma página de texto de verdade.
+/// Acima daqui a página continua legível e com o começo pesquisável, mas o
+/// texto além do corte **não é pesquisável** — é a "busca parcial" que o
+/// contador anuncia.
+const MAX_PAGE_TEXT_CHARS: usize = 200_000;
 
 // Todos os documentos abertos vivem numa única worker thread do processo, e
 // cada operação é uma ida-e-volta leve pelo canal. Uma thread só (e um
@@ -147,7 +160,7 @@ enum Request {
     PageData {
         doc_id: u64,
         page: PageNo,
-        reply: mpsc::Sender<Result<(MediaBox, TextLayer), EngineError>>,
+        reply: mpsc::Sender<Result<(MediaBox, TextLayer, TextRead), EngineError>>,
     },
     /// Prévia do topo da 1ª página de um arquivo no disco (cartões do Início).
     /// O Pdfium lê do arquivo só o que precisa e o documento não fica aberto.
@@ -454,7 +467,9 @@ impl PdfiumEngine {
     }
 
     // Media + texto numa única ida à worker (antes eram dois reloads).
-    pub fn page_data(&self, page: PageNo) -> Result<(MediaBox, TextLayer), EngineError> {
+    /// Media, texto e quanto do texto foi lido (página inteira, pulada pelo
+    /// teto de objetos ou cortada no teto de caracteres).
+    pub fn page_data(&self, page: PageNo) -> Result<(MediaBox, TextLayer, TextRead), EngineError> {
         self.call(|reply| Request::PageData {
             doc_id: self.doc_id,
             page,
@@ -618,21 +633,21 @@ impl PageEngine for PdfiumEngine {
     }
 
     fn text_layer(&self, page: PageNo) -> Result<TextLayer, EngineError> {
-        self.page_data(page).map(|(_, text)| text)
+        self.page_data(page).map(|(_, text, _)| text)
     }
 }
 
 fn page_data_from_doc(
     document: &PdfDocument<'_>,
     page: PageNo,
-) -> Result<(MediaBox, TextLayer), EngineError> {
+) -> Result<(MediaBox, TextLayer, TextRead), EngineError> {
     let pdf_page = document
         .pages()
         .get(page_index(page)?)
         .map_err(|e| EngineError(e.to_string()))?;
     let media = media_of(&pdf_page);
-    let text = text_layer_from_page(&pdf_page, page)?;
-    Ok((media, text))
+    let (text, read) = text_layer_from_page(&pdf_page, page)?;
+    Ok((media, text, read))
 }
 
 /// `FPDF_GetPageSizeByIndexF` lê só o dicionário da página: carregar cada
@@ -1322,26 +1337,38 @@ fn frameworks_lib_path(exe: &Path) -> PathBuf {
         .join(Pdfium::pdfium_platform_library_name())
 }
 
-fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer, EngineError> {
+fn text_layer_from_page(
+    page: &PdfPage<'_>,
+    page_no: PageNo,
+) -> Result<(TextLayer, TextRead), EngineError> {
+    // Antes de pedir o texto: o `text page` do Pdfium é tudo ou nada e custa
+    // ~126 B por caractere. Numa página gerada por máquina (stream denso, ~480
+    // mil objetos de texto) montá-lo mede 2,9 GB de pico (CLA-126), e o
+    // trabalho todo cai na worker, que segura os renders. Acima do teto a
+    // página lê e pagina normalmente, mas **não é pesquisável**: a busca não
+    // tem texto dela, então um termo que só existe ali não aparece. O
+    // `TextRead::Skipped` é o que faz o contador da busca anunciar o buraco.
+    if text_objects(page) > MAX_TEXT_OBJECTS {
+        return Ok((empty_layer(page_no), TextRead::Skipped));
+    }
     let text = match page.text() {
         Ok(text) => text,
-        Err(_) => {
-            return Ok(TextLayer {
-                page: page_no,
-                plain: String::new(),
-                glyphs: Vec::new(),
-            });
-        }
+        // Falha do Pdfium não é teto: não há página a marcar como parcial.
+        Err(_) => return Ok((empty_layer(page_no), TextRead::Whole)),
     };
     let chars = text.chars();
-    let count = chars.len();
+    // `count` é a contagem do Pdfium (barata); o teto corta a página que passa
+    // dele sem ler nem reter o resto. A página entre os dois tetos continua
+    // pesquisável só até o corte: `TextRead::Capped` diz isso na tela.
+    let found = chars.len();
+    let count = found.min(MAX_PAGE_TEXT_CHARS);
     // Capacidade pela contagem de caracteres: subdimensiona em página com
     // acento, mas a realocação que sobra custa 0,11 µs por página, contra
     // 8 µs de uma passada que meça os bytes antes.
     let mut plain = String::with_capacity(count);
     let mut glyphs = Vec::with_capacity(count);
     let mut buf = [0u8; 4];
-    for ch in chars.iter() {
+    for ch in chars.iter().take(count) {
         // ASCII não tem o que normalizar; o não-ASCII mantém o NFC do
         // comportamento antigo, mas sem alocar `String` por glifo.
         let len = match ch.unicode_char() {
@@ -1358,11 +1385,40 @@ fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer
     glyphs.shrink_to_fit();
     // Sem segunda NFC no `plain` (#79): compor aqui encolheria os bytes
     // contra os clusters e o quad do hit cairia no glifo errado em NFD.
-    Ok(TextLayer {
+    Ok((
+        TextLayer {
+            page: page_no,
+            plain,
+            glyphs,
+        },
+        if found > MAX_PAGE_TEXT_CHARS {
+            TextRead::Capped
+        } else {
+            TextRead::Whole
+        },
+    ))
+}
+
+/// Objetos de texto da página sem carregar o `text page`: a lista de objetos
+/// já existe no load da página, então a contagem não tem I/O — 76 ms em 480
+/// mil objetos.
+///
+/// shortcut: conta objetos, não caracteres; um objeto com milhões de
+/// caracteres ainda chega no `text page`. Suba para medir bytes quando
+/// aparecer PDF com poucos objetos e muito texto.
+fn text_objects(page: &PdfPage<'_>) -> usize {
+    page.objects()
+        .iter()
+        .filter(|object| object.object_type() == PdfPageObjectType::Text)
+        .count()
+}
+
+fn empty_layer(page_no: PageNo) -> TextLayer {
+    TextLayer {
         page: page_no,
-        plain,
-        glyphs,
-    })
+        plain: String::new(),
+        glyphs: Vec::new(),
+    }
 }
 
 /// Escreve `c` em `plain` em UTF-8, com NFC no não-ASCII como o
@@ -1499,7 +1555,7 @@ mod tests {
         assert!(engine.page_count() > 1);
         assert_eq!(boxes.len() as u32, engine.page_count());
         for (index, box_) in boxes.iter().enumerate() {
-            let (media, _) = engine
+            let (media, _, _) = engine
                 .page_data(PageNo::from_index(index as u32))
                 .expect("page data");
             assert!((box_.width - media.width).abs() < 0.01);
@@ -1649,7 +1705,7 @@ mod tests {
         let boxes = engine.media_boxes().expect("caixas");
         assert_eq!(boxes.len(), pages.len());
         for (index, box_) in boxes.iter().enumerate() {
-            let (media, _) = engine
+            let (media, _, _) = engine
                 .page_data(PageNo::from_index(index as u32))
                 .expect("page data");
             assert!((box_.width - media.width).abs() < 0.01, "página {index}");
@@ -1700,6 +1756,100 @@ mod tests {
         assert!(weak.upgrade().is_none(), "fechar solta os bytes");
     }
 
+    /// Uma página com `lines` blocos de texto de `chars` caracteres, cada um
+    /// numa linha própria: cada `BT`/`ET` vira um objeto de texto do Pdfium.
+    fn dense_text_pdf(lines: usize, chars: usize) -> Arc<[u8]> {
+        use pdf_writer::{Content, Name, Pdf, Rect, Ref, Str};
+        let mut pdf = Pdf::new();
+        let (catalog, tree, page, content_id, font) = (
+            Ref::new(1),
+            Ref::new(2),
+            Ref::new(3),
+            Ref::new(4),
+            Ref::new(5),
+        );
+        pdf.catalog(catalog).pages(tree);
+        pdf.pages(tree).kids([page]).count(1);
+        pdf.page(page)
+            .media_box(Rect::new(0.0, 0.0, 612.0, 792.0))
+            .parent(tree)
+            .contents(content_id);
+        pdf.type1_font(font).base_font(Name(b"F1"));
+        let text = "a".repeat(chars);
+        let step = 780.0 / lines.max(1) as f32;
+        let mut content = Content::new();
+        for line in 0..lines {
+            // Linha própria por bloco: sobrepostos, o Pdfium junta os
+            // caracteres e a página vira uma linha só.
+            content.begin_text();
+            content.set_font(Name(b"F1"), 6.0);
+            content.set_text_matrix([0.2, 0.0, 0.0, 0.2 * step, 5.0, 780.0 - line as f32 * step]);
+            content.show(Str(text.as_bytes()));
+            content.end_text();
+        }
+        pdf.stream(content_id, &content.finish());
+        Arc::from(pdf.finish())
+    }
+
+    /// Página de texto além do teto corta em `MAX_PAGE_TEXT_CHARS` em vez de
+    /// reter um glifo por caractere de tudo (CLA-126).
+    #[test]
+    fn dense_page_text_stops_at_the_char_cap() {
+        let chars = 240_000;
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(400, chars / 400)) else {
+            return;
+        };
+        let (_, layer, read) = engine.page_data(PageNo::first()).expect("texto");
+        assert_eq!(read, TextRead::Capped, "página cortada no teto é parcial");
+        let kept = layer.plain.chars().count();
+        assert_eq!(kept, MAX_PAGE_TEXT_CHARS);
+        assert!(
+            kept < chars,
+            "a página tinha {chars} caracteres e algo sobrou"
+        );
+        assert_eq!(layer.glyphs.len(), kept);
+        let total: usize = layer.glyphs.iter().map(Glyph::byte_len).sum();
+        assert_eq!(total, layer.plain.len(), "os glifos cobrem o plain cortado");
+    }
+
+    /// O guarda de objetos vale para os dois lados: abaixo dele a página
+    /// mantém o texto, acima fica sem texto nenhum — o `text page` do Pdfium
+    /// custaria gigabytes (CLA-126).
+    #[test]
+    fn dense_page_text_follows_the_object_cap() {
+        // Literais, não o teto ± folga: mexer na constante não pode mover os
+        // dois lados junto e deixar a suíte verde.
+        let under = 9_000;
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(under, 1)) else {
+            return;
+        };
+        let (_, layer, read) = engine.page_data(PageNo::first()).expect("page data");
+        assert!(
+            !layer.plain.is_empty(),
+            "abaixo do teto o texto vem inteiro"
+        );
+        assert!(!layer.glyphs.is_empty());
+        assert_eq!(
+            read,
+            TextRead::Whole,
+            "abaixo dos dois tetos nada é parcial"
+        );
+
+        let over = 11_000;
+        let Ok(engine) = PdfiumEngine::open(dense_text_pdf(over, 1)) else {
+            return;
+        };
+        let (media, layer, read) = engine.page_data(PageNo::first()).expect("page data");
+        assert_eq!(media.width, 612.0, "a página abre e sabe o tamanho");
+        assert!(layer.plain.is_empty());
+        assert!(layer.glyphs.is_empty());
+        assert_eq!(
+            read,
+            TextRead::Skipped,
+            "página pulada pelo guarda é parcial"
+        );
+    }
+
     /// Com a busca lendo o documento todo, cada byte por glifo conta: uma
     /// `String` + `Quad` por glifo davam ~117 B; o `Glyph` compacto, 20.
     #[test]
@@ -1712,7 +1862,7 @@ mod tests {
         let Some(engine) = sample_engine("guia-folio.pdf") else {
             return;
         };
-        let (_, layer) = engine.page_data(PageNo::first()).expect("texto");
+        let (_, layer, _) = engine.page_data(PageNo::first()).expect("texto");
         assert!(!layer.glyphs.is_empty());
         let total: usize = layer.glyphs.iter().map(Glyph::byte_len).sum();
         assert_eq!(total, layer.plain.len(), "cada byte do plain é de um glifo");
@@ -1745,7 +1895,7 @@ mod tests {
         for index in 0..pages.len() as u32 {
             let page = PageNo::from_index(index);
             let media = engine.media(page).expect("tamanho");
-            let (loaded, _) = engine.page_data(page).expect("page data");
+            let (loaded, _, _) = engine.page_data(page).expect("page data");
             assert!((media.width - loaded.width).abs() < 0.01);
             assert!((media.height - loaded.height).abs() < 0.01);
         }
@@ -1878,7 +2028,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (media, text) = engine.page_data(page).expect("page data");
+        let (media, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let Some(first) = quads.first().copied() else {
             return;
@@ -1990,7 +2140,7 @@ mod tests {
         let reopened =
             PdfiumEngine::open(Arc::from(saved)).expect("o motor precisa reabrir a cópia salva");
         assert_eq!(reopened.page_count(), pages);
-        let (re_media, _) = reopened.page_data(page).expect("media da cópia");
+        let (re_media, _, _) = reopened.page_data(page).expect("media da cópia");
         assert!((re_media.width - media.width).abs() < 0.5);
         assert!((re_media.height - media.height).abs() < 0.5);
 
@@ -2110,7 +2260,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let annotations = vec![Annotation {
             id: 1,
@@ -2154,7 +2304,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let annotations: Vec<Annotation> = [
             AnnotKind::Highlight,
@@ -2208,7 +2358,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let phrase = "leitor de PDF ";
         let Some(start) = text.plain.find(phrase) else {
             return;
@@ -2307,7 +2457,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(2).map(|g| g.quad()).collect();
         let Some(first) = quads.first().copied() else {
             return;
@@ -2369,7 +2519,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let annotations = vec![Annotation {
             id: 1,
@@ -2476,7 +2626,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         if quads.is_empty() {
             return;

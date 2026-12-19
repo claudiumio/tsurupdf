@@ -804,15 +804,16 @@ fn middle_truncate(name: &str, max: usize) -> String {
 }
 
 /// Contador da busca (#43): `None` sem consulta, `"0"` sem hits, total puro
-/// digitando (`"12"`) e `"3 de 12"` navegando. O sufixo `+` marca total
-/// truncado pelo teto da busca.
+/// digitando (`"12"`) e `"3 de 12"` navegando. O sufixo `+` marca total que
+/// não cobre o documento: cortado pelo teto de hits ou com página densa fora
+/// da busca (`search_count_tip` diz qual).
 /// `scanning`: ainda há páginas sem texto na fila da busca — o "…" avisa
 /// que o total pode crescer.
 fn search_count_text(search: &Search, scanning: bool, lang: Lang) -> Option<String> {
     if search.query().is_empty() {
         return None;
     }
-    let total = if search.truncated() {
+    let total = if search.truncated() || search.incomplete() {
         format!("{}+", search.hits().len())
     } else {
         search.hits().len().to_string()
@@ -830,6 +831,32 @@ fn search_count_text(search: &Search, scanning: bool, lang: Lang) -> Option<Stri
     })
 }
 
+/// Por que o contador leva `+`; `None` quando o total cobre o documento.
+/// `gaps` é `(página fora da busca, texto cortado no teto)` — os dois motivos
+/// aparecem separados, porque um some da busca e o outro só a deixa parcial.
+fn search_count_tip(search: &Search, gaps: (bool, bool), lang: Lang) -> Option<String> {
+    let mut why: Vec<&'static str> = Vec::new();
+    if search.truncated() {
+        why.push(lang.pick(
+            "Total cortado no teto da busca",
+            "Total cut at the search limit",
+        ));
+    }
+    if gaps.0 {
+        why.push(lang.pick(
+            "Páginas densas fora da busca",
+            "Pages too dense left out of the search",
+        ));
+    }
+    if gaps.1 {
+        why.push(lang.pick(
+            "Texto cortado em página longa (busca parcial)",
+            "Text cut on a long page (partial search)",
+        ));
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
 /// Navegação da busca na pílula: contador + ‹ › (só com consulta; botões só
 /// com hits). Vazio encolhe para não empurrar a página.
 fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
@@ -838,7 +865,13 @@ fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
     }
     let mut nav = row![].spacing(2).align_y(Alignment::Center);
     if let Some(count) = search_count_text(&ready.search, ready.search_scanning(), t.lang) {
-        nav = nav.push(text(count).size(11).color(t.muted));
+        let counter: Element<'a, Message> = text(count).size(11).color(t.muted).into();
+        nav = nav.push(
+            match search_count_tip(&ready.search, ready.text_gaps(), t.lang) {
+                Some(why) => tip(t, counter, why, Position::Bottom),
+                None => counter,
+            },
+        );
     }
     if !ready.search.hits().is_empty() {
         // No teto o passo não dá a volta: na borda o chevron fica desabilitado
@@ -8427,8 +8460,98 @@ mod tests {
         );
     }
 
+    /// Página densa fora da busca: o total ganha `+` e a dica diz o porquê, em
+    /// vez de o contador fingir que cobriu o documento todo (CLA-126).
+    #[test]
+    fn partial_text_marks_the_search_total() {
+        use super::{search_count_text, search_count_tip};
+        use crate::page::{Glyph, PageNo, Quad, TextLayer};
+        use crate::search::Search;
+        let layer = TextLayer {
+            page: PageNo::first(),
+            plain: "a a".into(),
+            glyphs: vec![Glyph::new("a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+        };
+        let mut dense = Search::derive("a", &[Some(layer.clone())]);
+        assert_eq!(
+            search_count_text(&dense, false, Lang::Pt).as_deref(),
+            Some("2")
+        );
+        assert_eq!(search_count_tip(&dense, (false, false), Lang::Pt), None);
+        dense.mark_text_partial(true);
+        assert_eq!(
+            search_count_text(&dense, false, Lang::Pt).as_deref(),
+            Some("2+")
+        );
+        assert_eq!(
+            search_count_tip(&dense, (true, false), Lang::Pt).as_deref(),
+            Some("Páginas densas fora da busca")
+        );
+        assert_eq!(
+            search_count_tip(&dense, (false, true), Lang::Pt).as_deref(),
+            Some("Texto cortado em página longa (busca parcial)"),
+            "texto cortado não é página fora da busca"
+        );
+        assert_eq!(
+            search_count_tip(&dense, (true, true), Lang::Pt).as_deref(),
+            Some("Páginas densas fora da busca; Texto cortado em página longa (busca parcial)")
+        );
+        dense.step(1);
+        assert_eq!(
+            search_count_text(&dense, false, Lang::Pt).as_deref(),
+            Some("1 de 2+")
+        );
+        let mut normal = Search::derive("a", &[Some(layer)]);
+        normal.mark_text_partial(false);
+        assert_eq!(
+            search_count_text(&normal, false, Lang::Pt).as_deref(),
+            Some("2"),
+            "documento comum não ganha marca"
+        );
+        assert_eq!(search_count_tip(&normal, (false, false), Lang::Pt), None);
+    }
+
+    /// O motivo do teto de hits e a composição com os dois buracos do texto:
+    /// a dica diz todos os motivos, uma vez cada, em PT e EN (o teto de hits
+    /// sozinho não tinha teste — trocar a string deixava a suíte verde).
+    #[test]
+    fn search_tip_names_the_hit_cap_and_every_gap_once() {
+        use super::search_count_tip;
+        use crate::page::{Glyph, PageNo, Quad, TextLayer};
+        use crate::search::Search;
+        let layer = TextLayer {
+            page: PageNo::first(),
+            plain: "a a".into(),
+            glyphs: vec![Glyph::new("a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+        };
+        let capped = Search::derive_capped("a", &[Some(layer)], 1);
+        assert!(capped.truncated(), "a fixture precisa do teto de hits");
+        assert_eq!(
+            search_count_tip(&capped, (false, false), Lang::Pt).as_deref(),
+            Some("Total cortado no teto da busca")
+        );
+        assert_eq!(
+            search_count_tip(&capped, (false, false), Lang::En).as_deref(),
+            Some("Total cut at the search limit")
+        );
+        assert_eq!(
+            search_count_tip(&capped, (true, true), Lang::Pt).as_deref(),
+            Some(
+                "Total cortado no teto da busca; Páginas densas fora da busca; \
+                 Texto cortado em página longa (busca parcial)"
+            )
+        );
+        assert_eq!(
+            search_count_tip(&capped, (true, true), Lang::En).as_deref(),
+            Some(
+                "Total cut at the search limit; Pages too dense left out of the search; \
+                 Text cut on a long page (partial search)"
+            )
+        );
+    }
+
     /// Inventário das dicas: cada uma pendura o alvo no `ui::tooltip`, e nenhum
-    /// sítio volta a montar a pílula à mão. São 31 — 18 penduradas neste
+    /// sítio volta a montar a pílula à mão. São 32 — 19 penduradas neste
     /// arquivo, 8 nos itens de segmentado e 5 que desceram para os componentes
     /// (3 no `ui::pager` — o campo e as duas setas —, 1 no `ui::field` e 1 no
     /// `ui::segmented`), onde quem pendura é o componente dono.
@@ -8453,10 +8576,11 @@ mod tests {
         // quatro dicas em alvo para um `verb` com uma só — três sítios a
         // menos, 20. A dica do glifo de busca desceu para o
         // `ui::field::search_field` (`.tip`), 19; a do campo do pager desceu
-        // para o `ui::pager` (`.field_tip`), 18.
+        // para o `ui::pager` (`.field_tip`), 18. A dica do contador da busca
+        // parcial (CLA-126) voltou a ser 19.
         assert_eq!(
             VIEW.matches(below).count(),
-            18,
+            19,
             "dicas penduradas em alvo, uma por sítio do `view.rs`"
         );
         assert_eq!(

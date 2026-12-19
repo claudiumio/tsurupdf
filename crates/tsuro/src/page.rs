@@ -174,6 +174,25 @@ impl Glyph {
     }
 }
 
+/// Quanto do texto da página o motor conseguiu ler. O usuário sente a
+/// diferença: `Skipped` some da busca, `Capped` deixa a busca parcial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextRead {
+    /// Texto inteiro (ou página que de fato não tem texto).
+    Whole,
+    /// Página densa demais: ficou fora da busca.
+    Skipped,
+    /// Texto cortado no teto de caracteres: busca parcial nessa página.
+    Capped,
+}
+
+impl TextRead {
+    /// `true` quando o total da busca não cobre a página.
+    pub fn is_partial(self) -> bool {
+        !matches!(self, TextRead::Whole)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TextLayer {
     pub page: PageNo,
