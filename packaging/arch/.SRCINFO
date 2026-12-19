@@ -1,0 +1,26 @@
+pkgbase = tsurupdf-bin
+	pkgdesc = Leitor de PDF rapido e leve (ler, anotar, marcar, imprimir)
+	pkgver = 0.9.1
+	pkgrel = 1
+	url = https://github.com/claudiumio/tsurupdf
+	arch = x86_64
+	license = MIT
+	depends = libcups
+	depends = gcc-libs
+	depends = libglvnd
+	depends = wayland
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = libxcursor
+	depends = libxi
+	depends = mesa
+	depends = vulkan-icd-loader
+	optdepends = cups: servidor de impressao para o spool quando houver impressora
+	optdepends = xdg-desktop-portal: seletor de arquivos no dialogo de abrir
+	optdepends = zenity: seletor de arquivos alternativo
+	provides = tsurupdf
+	conflicts = tsurupdf
+	source = https://github.com/claudiumio/tsurupdf/releases/download/v0.9.1/TsuruPDF-0.9.1-x86_64-unknown-linux-gnu.tar.xz
+	sha256sums = REPLACE_WITH_RELEASE_SHA256
+
+pkgname = tsurupdf-bin

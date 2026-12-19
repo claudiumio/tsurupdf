@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TsuruPDF
+GenericName=PDF Viewer
+Comment=Leitor de PDF rápido (ler, anotar, marcar, imprimir)
+Exec=TsuruPDF %F
+Icon=tsurupdf
+Terminal=false
+Categories=Office;Viewer;Graphics;
+MimeType=application/pdf;
+StartupWMClass=tsurupdf

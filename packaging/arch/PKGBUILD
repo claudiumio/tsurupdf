@@ -1,0 +1,89 @@
+# Maintainer: Claudio Junior <claudioorjunior@gmail.com>
+# TsuruPDF para Arch Linux / Omarchy.
+#
+# PREPARATÓRIO até a release v${pkgver} existir publicada com o tarball
+# Linux: o `source` abaixo dá 404 e o `makepkg` recusa o sha marcador
+# enquanto isso. O comando que funciona HOJE está no README deste
+# diretório (artefato do branch/CI + updpkgsums + makepkg -si).
+#
+# Fonte: o tarball publicado na GitHub Release. O pacote so reparte o
+# artefato -- binario em /usr/lib/tsurupdf ao lado da libpdfium.so (o
+# engine procura a lib por caminho absoluto ao lado do exe, sem rpath),
+# atalho freedesktop, icone e LICENSE. Nada e compilado aqui.
+#
+# Bump por release (quem publica a tag, nesta ordem):
+#   1. publicar a release v<pkgver> (ela carrega o *.tar.xz)
+#   2. pkgver = versao sem o 'v'
+#   3. updpkgsums   (atualiza sha256sums a partir da release publicada)
+#   4. makepkg --printsrcinfo > .SRCINFO && git add PKGBUILD .SRCINFO
+pkgname=tsurupdf-bin
+pkgver=0.9.1
+pkgrel=1
+pkgdesc="Leitor de PDF rapido e leve (ler, anotar, marcar, imprimir)"
+arch=('x86_64')
+url="https://github.com/claudiumio/tsurupdf"
+license=('MIT')
+# depends a partir do binario real (ldd/readelf/strings do tarball
+# x86_64-unknown-linux-gnu): NEEDED direto libcups.so.2 -> libcups
+# (o pacote 'cups' e o servidor de impressao inteiro; so a lib e
+# ligada), libgcc_s.so.1 -> gcc-libs (meta do gcc: no Arch o soname e
+# do pacote 'libgcc'), libm/libc -> glibc (base). O resto e dlopen do
+# winit/iced e do wgpu, provado por remocao em container Arch limpo:
+# Wayland (libwayland-client/-egl, libxkbcommon), X11/XWayland
+# (libxkbcommon-x11, libxcursor, libxi, libx11 via mesa) e GL
+# (libglvnd + mesa). vulkan-icd-loader so muda o caminho quando um
+# driver Vulkan existe; sem ele o wgpu cai para GL/llvmpipe.
+depends=('libcups' 'gcc-libs' 'libglvnd' 'wayland' 'libxkbcommon'
+         'libxkbcommon-x11' 'libxcursor' 'libxi' 'mesa' 'vulkan-icd-loader')
+optdepends=('cups: servidor de impressao para o spool quando houver impressora'
+            'xdg-desktop-portal: seletor de arquivos no dialogo de abrir'
+            'zenity: seletor de arquivos alternativo')
+provides=('tsurupdf')
+conflicts=('tsurupdf')
+source=("${url}/releases/download/v${pkgver}/TsuruPDF-${pkgver}-x86_64-unknown-linux-gnu.tar.xz")
+sha256sums=('REPLACE_WITH_RELEASE_SHA256')
+
+package() {
+  if [ "${sha256sums[0]}" = "REPLACE_WITH_RELEASE_SHA256" ]; then
+    msg2 "sha256sums ainda e marcador: rode updpkgsums contra a release v${pkgver} publicada (veja README.md)"
+    exit 1
+  fi
+  local dir="${srcdir}/TsuruPDF-${pkgver}"
+  # Contrato de conteudo do tarball (scripts/bundle-linux.sh): se um
+  # membro entrar ou sair, o pacote recusa em vez de omitir em silencio.
+  local -A dest=(
+    [TsuruPDF]="usr/lib/tsurupdf/TsuruPDF"
+    [libpdfium.so]="usr/lib/tsurupdf/libpdfium.so"
+    [LICENSE]="usr/share/licenses/${pkgname}/LICENSE"
+    [tsurupdf.desktop]="usr/share/applications/tsurupdf.desktop"
+    [tsurupdf.png]="usr/share/icons/hicolor/512x512/apps/tsurupdf.png"
+  )
+  local -a expected got
+  mapfile -t expected < <(printf '%s\n' "${!dest[@]}" | sort)
+  mapfile -t got < <(cd "$dir" && printf '%s\n' * | sort)
+  if [ "${got[*]}" != "${expected[*]}" ]; then
+    msg2 "tarball mudou: package() instala [${expected[*]}], encontrei [${got[*]}]"
+    exit 1
+  fi
+  local f
+  for f in "${!dest[@]}"; do
+    if [ "$f" = TsuruPDF ]; then
+      install -Dm755 "$dir/$f" "$pkgdir/${dest[$f]}"
+    else
+      install -Dm644 "$dir/$f" "$pkgdir/${dest[$f]}"
+    fi
+  done
+  # O .desktop do tarball tem Exec=TsuruPDF (nome no PATH, para a
+  # instalacao por-usuario do instalador Bun coexistir). Aqui o Exec e
+  # o caminho absoluto para nao depender do PATH: um tsurupdf de outra
+  # instalacao nao sombreia o do pacote. O current_exe resolve symlink,
+  # entao /usr/bin/tsurupdf (symlink abaixo) tambem acharia a lib.
+  sed -i "s|^Exec=TsuruPDF|Exec=/usr/lib/tsurupdf/TsuruPDF|" "${pkgdir}/usr/share/applications/tsurupdf.desktop"
+  if [ "$(grep -c '^Exec=' "${pkgdir}/usr/share/applications/tsurupdf.desktop")" -ne 1 ] \
+     || ! grep -qx 'Exec=/usr/lib/tsurupdf/TsuruPDF %F' "${pkgdir}/usr/share/applications/tsurupdf.desktop"; then
+    msg2 "Exec do tsurupdf.desktop nao conferiu depois da reescrita (duplicado ou padrao mudou)"
+    exit 1
+  fi
+  install -d "${pkgdir}/usr/bin"
+  ln -sf /usr/lib/tsurupdf/TsuruPDF "${pkgdir}/usr/bin/tsurupdf"
+}

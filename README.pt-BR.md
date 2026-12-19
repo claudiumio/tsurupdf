@@ -85,6 +85,29 @@ printf 'X-TsuruPDF-Version=%s\n' "${version#TsuruPDF-}" \
 
 A linha `X-TsuruPDF-Version` é o que `bun run install:tsuro -- --check` lê para responder "há versão nova"; sem ela a entrada fica instalada mas o check a reporta como ilegível.
 
+- **Linux x86_64** — `TsuruPDF-{versão}-x86_64-unknown-linux-gnu.tar.xz`. Extraia e rode `TsuruPDF` da pasta (a biblioteca Pdfium vai junto), ou instale por usuário sem sudo: `bun run install:tsuro -- --install`. Bibliotecas de runtime que o binário precisa: `libcups.so.2` (impressão, ligada direto) e, no X11, `libxkbcommon-x11-0`. Roda em glibc 2.35 ou mais novo (Debian 12, Ubuntu 22.04 em diante); musl (Alpine) e NixOS são recusados pelo instalador em vez de instalados quebrados. No Arch / Omarchy (Wayland), use o pacote em [`packaging/arch/`](packaging/arch) — o comando que funciona hoje está no README daquela pasta (ele é preparatório até a primeira release com o tarball Linux).
+
+**Primeira release Linux: 1.0.** A próxima tag estável publica Linux pela primeira vez, como este tarball e como pacotes `.deb`/`.rpm` — a matriz por distro, as dependências e o que foi verificado em contêiner estão em [packaging/README.md](packaging/README.md).
+
+**SteamOS, Steam Deck e sistemas imutáveis.** O `/usr` é somente leitura lá, então nem pacman nem AUR são o caminho, e o instalador por usuário acima precisa de Bun. Faça na mão, tudo dentro do home, sem sudo:
+
+```bash
+mkdir -p ~/.local/share/tsurupdf ~/.local/share/applications \
+  ~/.local/share/icons/hicolor/512x512/apps
+tar -xJf TsuruPDF-*-x86_64-unknown-linux-gnu.tar.xz -C ~/.local/share/tsurupdf
+version=$(ls ~/.local/share/tsurupdf)
+cp "$HOME/.local/share/tsurupdf/$version/tsurupdf.png" \
+  ~/.local/share/icons/hicolor/512x512/apps/tsurupdf.png
+sed "s|^Exec=TsuruPDF %F$|Exec=\"$HOME/.local/share/tsurupdf/$version/TsuruPDF\" %F|" \
+  "$HOME/.local/share/tsurupdf/$version/tsurupdf.desktop" >~/.local/share/applications/tsurupdf.desktop
+printf 'X-TsuruPDF-Version=%s\n' "${version#TsuruPDF-}" \
+  >>~/.local/share/applications/tsurupdf.desktop
+```
+
+
+A linha `X-TsuruPDF-Version` é o que `bun run install:tsuro -- --check` lê para responder "há versão nova"; sem ela a entrada fica instalada mas o check a reporta como ilegível.
+
+
 **Vindo do TsuroPDF.** O nome mudou para TsuruPDF e quem vem do 0.8.x atualiza sozinho nesta release: a release sai com os dois nomes, e o updater antigo baixa, confere a soma e instala. No Mac o app fica com a pasta de antes (`TsuroPDF.app`) até você arrastar o novo do DMG; no Windows o instalador remove a instalação antiga, corrige o atalho e reabre o TsuruPDF sozinho. Tema, recentes, favoritos e posições de leitura são migrados automaticamente.
 
 Ainda não há build para Mac Intel.
