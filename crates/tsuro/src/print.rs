@@ -22,6 +22,8 @@ const PDF_USER_SPACE_DPI: f32 = 72.0;
 /// Teto do stepper de cópias: limita tempo de montagem e tamanho do PDF.
 pub const MAX_COPIES: u32 = 99;
 static PRINT_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Nome fixo dentro da pasta privada: fora dela nada é exposto.
+const PRINT_TEMP_FILE: &str = "selecao.pdf";
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -373,26 +375,34 @@ fn write_print_page(
 pub fn write_and_open_print_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
     let path = write_print_temp_pdf(bytes)?;
     if let Err(err) = open_fallback_viewer(&path) {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
         return Err(err);
     }
     Ok(path)
 }
 
-/// Grava a seleção num temporário privado e sem o nome do documento (#145).
+/// Grava a seleção numa pasta privada por impressão, sem o nome do documento
+/// (#145). A pasta é o que separa o arquivo do resto: ela nasce `0700` e a
+/// criação é exclusiva, então um nome previsível não deixa ninguém de fora
+/// entrar nem roubar o caminho — quem chegar primeiro só faz o app tentar o
+/// próximo número.
 fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
     let mut last_err = None;
     for _ in 0..8 {
-        let path = print_temp_path();
-        match create_private_file(&path) {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(PrintError(format!(
-                        "não foi possível gravar o PDF de impressão: {err}"
-                    )));
+        let dir = print_temp_dir();
+        match create_private_dir(&dir) {
+            Ok(()) => {
+                let path = dir.join(PRINT_TEMP_FILE);
+                let written = create_private_file(&path).and_then(|mut file| file.write_all(bytes));
+                match written {
+                    Ok(()) => return Ok(path),
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(PrintError(format!(
+                            "não foi possível gravar o PDF de impressão: {err}"
+                        )));
+                    }
                 }
-                return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_err = Some(err);
@@ -408,8 +418,20 @@ fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
         "não foi possível gravar o PDF de impressão: {}",
         last_err
             .map(|err| err.to_string())
-            .unwrap_or_else(|| "arquivo temporário em uso".into())
+            .unwrap_or_else(|| "pasta temporária em uso".into())
     )))
+}
+
+/// Pasta exclusiva com o modo privado já na criação (`0700` no unix), o mesmo
+/// par que o diário de recuperação usa.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 /// Cria o arquivo sem sobrescrever nada e com o modo já privado: `0600` chega
@@ -423,10 +445,10 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Nome sem o documento: a pasta temp é legível por outros processos do
-/// usuário, e o nome do arquivo já contaria o que foi impresso (#145).
-fn print_temp_path() -> PathBuf {
+/// usuário, e o nome já contaria o que foi impresso (#145).
+fn print_temp_dir() -> PathBuf {
     let seq = PRINT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("tsuro-print-{}-{}.pdf", std::process::id(), seq))
+    std::env::temp_dir().join(format!("tsuro-print-{}-{}", std::process::id(), seq))
 }
 
 fn open_fallback_viewer(path: &Path) -> Result<(), PrintError> {
@@ -760,12 +782,11 @@ mod tests {
     }
 
     #[test]
-    fn print_temp_path_keeps_no_document_name() {
-        let path = print_temp_path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap();
+    fn print_temp_dir_keeps_no_document_name() {
+        let dir = print_temp_dir();
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap();
         let parts = name
             .trim_start_matches("tsuro-print-")
-            .trim_end_matches(".pdf")
             .split('-')
             .collect::<Vec<_>>();
         assert_eq!(parts.len(), 2, "{name}");
@@ -778,8 +799,30 @@ mod tests {
     }
 
     #[test]
+    fn print_temp_dir_never_reuses_a_taken_name() {
+        let dir = print_temp_dir();
+        std::fs::create_dir(&dir).expect("create");
+        let err = create_private_dir(&dir).expect_err("não reaproveita");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn print_temp_dir_is_private_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = print_temp_dir();
+        create_private_dir(&dir).expect("create");
+        let mode = std::fs::metadata(&dir).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", dir.display());
+        std::fs::remove_dir(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn print_temp_file_is_private_and_never_overwrites() {
-        let path = print_temp_path();
+        let dir = print_temp_dir();
+        create_private_dir(&dir).expect("create");
+        let path = dir.join(PRINT_TEMP_FILE);
         let mut file = create_private_file(&path).expect("create");
         file.write_all(b"%PDF-1.7 keep").expect("write");
         drop(file);
@@ -792,20 +835,27 @@ mod tests {
         let err = create_private_file(&path).expect_err("não sobrescreve");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 keep");
-        std::fs::remove_file(&path).expect("cleanup");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
     fn write_print_temp_pdf_writes_the_selection_privately() {
         let path = write_print_temp_pdf(b"%PDF-1.7 sonda").expect("temp");
         assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 sonda");
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(PRINT_TEMP_FILE)
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir = path.parent().expect("parent");
+            let dir_mode = std::fs::metadata(dir).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "{}", dir.display());
             let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", path.display());
         }
-        std::fs::remove_file(&path).expect("cleanup");
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }
 
     #[test]

@@ -2974,6 +2974,9 @@ pub struct PrintDialog {
     /// documento e não é apagado depois, então o aviso vem antes de gravar
     /// (#145). O segundo clique em «Abrir PDF» confirma.
     pub confirm_temp_file: bool,
+    /// Caminho do temporário já aberto no visualizador: o nome não carrega o
+    /// documento, então é o diálogo que diz onde o arquivo ficou (#145).
+    pub opened_temp_file: Option<String>,
     lang: Lang,
 }
 
@@ -3032,6 +3035,7 @@ impl PrintDialog {
             sending_phase: 0,
             error: None,
             confirm_temp_file: false,
+            opened_temp_file: None,
         }
     }
 
@@ -5454,10 +5458,19 @@ impl Session {
                 // intacta (#CLA-70). Enviando, o Esc é ignorado para não
                 // perder o resultado na volta.
                 if let Session::Ready(ready) = self {
-                    if let Some(dialog) = ready.print_dialog.as_ref() {
+                    if let Some(dialog) = ready.print_dialog.as_mut() {
                         if dialog.busy {
                             return Task::none();
                         }
+                        // Esc com o aviso do temporário aberto fecha só o
+                        // aviso, como o clique no fundo: derrubar o diálogo
+                        // aqui perderia intervalo, cópias e marcações (#145).
+                        if dialog.confirm_temp_file {
+                            dialog.confirm_temp_file = false;
+                            return Task::none();
+                        }
+                    }
+                    if let Some(dialog) = ready.print_dialog.as_ref() {
                         ready.print_prefs = Some(dialog.prefs());
                         ready.print_dialog = None;
                         ready.print_preview = None;
@@ -5857,6 +5870,7 @@ impl Session {
                     return Task::none();
                 };
                 if pending {
+                    dialog.confirm_temp_file = false;
                     dialog.error = Some(
                         dialog
                             .lang
@@ -5871,6 +5885,10 @@ impl Session {
                 let selection = match dialog.selection(page_count, current) {
                     Ok(selection) => selection,
                     Err(err) => {
+                        // O banner do erro mora no cartão do diálogo, embaixo
+                        // do scrim do aviso: sem fechar o aviso o erro fica
+                        // ilegível e o clique não faz nada visível.
+                        dialog.confirm_temp_file = false;
                         dialog.error = Some(err);
                         return Task::none();
                     }
@@ -5880,6 +5898,7 @@ impl Session {
                     return Task::none();
                 }
                 dialog.confirm_temp_file = false;
+                dialog.opened_temp_file = None;
                 dialog.busy = true;
                 dialog.sending_phase = 0;
                 dialog.error = None;
@@ -5927,8 +5946,9 @@ impl Session {
                     if let Some(ready) = tabs.by_gen(doc_gen) {
                         if let Some(dialog) = ready.print_dialog.as_mut() {
                             dialog.busy = false;
-                            if let Err(err) = result {
-                                dialog.error = Some(err);
+                            match result {
+                                Ok(path) => dialog.opened_temp_file = Some(path),
+                                Err(err) => dialog.error = Some(err),
                             }
                         }
                     }
@@ -20682,6 +20702,38 @@ mod tests {
     }
 
     #[test]
+    fn escape_closes_only_the_temp_warning() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
+        assert!(dialog(&session).confirm_temp_file);
+        // Esc com o aviso aberto fecha só o aviso: intervalo, cópias e
+        // marcações continuam no diálogo (#145).
+        apply(&mut session, Message::ClosePrintDialog);
+        let d = dialog(&session);
+        assert!(!d.confirm_temp_file);
+        assert!(matches!(session, Session::Ready(ref ready) if ready.print_dialog.is_some()));
+    }
+
+    #[test]
+    fn a_failed_hatch_clears_the_warning_so_the_error_is_readable() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
+        assert!(dialog(&session).confirm_temp_file);
+        apply(&mut session, Message::PrintSetRangeMode(RangeMode::Custom));
+        apply(&mut session, Message::PrintSetFromInput("0".into()));
+        apply(&mut session, Message::PrintSetToInput("2".into()));
+        apply(&mut session, Message::PrintOpenPdf);
+        let d = dialog(&session);
+        assert!(!d.confirm_temp_file);
+        assert!(d.error.is_some());
+        assert!(!d.busy);
+    }
+
+    #[test]
     fn open_pdf_hatch_keeps_dialog_open() {
         let Some(mut session) = open_dialog() else {
             return;
@@ -20705,6 +20757,9 @@ mod tests {
         let d = dialog(&session);
         assert!(!d.busy);
         assert!(d.error.is_none());
+        // O nome do temporário não carrega o documento: o diálogo é quem diz
+        // onde o arquivo ficou, para a instrução de apagar ter alvo (#145).
+        assert_eq!(d.opened_temp_file.as_deref(), Some("/tmp/x.pdf"));
     }
 
     #[test]

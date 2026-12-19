@@ -2358,6 +2358,16 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     if let Some(message) = banner {
         col = col.push(print_banner(&message, t));
     }
+    // O nome do temporário não carrega o documento (#145): é esta linha que
+    // diz ao usuário qual arquivo apagar.
+    if let Some(path) = dialog.opened_temp_file.as_deref() {
+        col = col.push(styled(
+            format!("{} {path}", t.lang.pick("Aberto em", "Opened at")),
+            kiri::TextKind::Callout,
+            false,
+            t.muted,
+        ));
+    }
     // Sem impressora, intervalo inválido ou marcações a caminho o botão não
     // age: o erro fica na linha do intervalo e a rota «Abrir PDF» continua
     // aberta (com as marcações, ela também espera a mesma origem da prévia).
@@ -2410,11 +2420,11 @@ fn print_temp_file_card(t: Tokens) -> Element<'static, Message> {
             .size(16),
             text(t.lang.pick(
                 "«Abrir PDF» grava a seleção num arquivo temporário do sistema e o entrega ao \
-                 visualizador. Esse arquivo não herda a proteção do documento e não é apagado \
-                 depois — apague-o quando terminar.",
+                 visualizador. Esse arquivo não herda a proteção do documento e fica na pasta \
+                 temporária até ser apagado — o caminho aparece aqui depois de abrir.",
                 "“Open PDF” writes the selection to a system temporary file and hands it to your \
-                 viewer. That file does not inherit the document's protection and is not \
-                 deleted afterwards. Delete it when you are done.",
+                 viewer. That file does not inherit the document's protection and stays in the \
+                 temporary folder until deleted — the path appears here once it opens.",
             ))
             .size(13),
             row![
