@@ -399,11 +399,13 @@ fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
         let dir = print_temp_dir();
         match create_private_dir(&dir) {
             Ok(()) => {
-                remember_print_dir(&dir);
                 let path = dir.join(PRINT_TEMP_FILE);
                 let written = create_private_file(&path).and_then(|mut file| file.write_all(bytes));
                 match written {
-                    Ok(()) => return Ok(path),
+                    Ok(()) => {
+                        remember_print_dir(&dir);
+                        return Ok(path);
+                    }
                     Err(err) => {
                         let _ = std::fs::remove_dir_all(&dir);
                         return Err(PrintError(format!(
@@ -430,6 +432,9 @@ fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
     )))
 }
 
+/// Só entra no registro a pasta que já tem o PDF dentro: enquanto a gravação
+/// corre, a poda de uma impressão concorrente não pode apagar a pasta debaixo
+/// dela (#323).
 fn remember_print_dir(dir: &Path) {
     let mut dirs = PRINT_TEMP_DIRS
         .lock()
@@ -812,9 +817,10 @@ mod tests {
     }
 
     #[test]
-    fn print_temp_dir_keeps_no_document_name() {
-        let dir = print_temp_dir();
-        let name = dir.file_name().and_then(|n| n.to_str()).unwrap();
+    fn a_print_temp_carries_no_document_name_in_its_path() {
+        let path = write_print_temp_pdf(b"%PDF-1.7 sonda").expect("temp");
+        let dir = path.parent().expect("parent");
+        let name = dir.file_name().and_then(|n| n.to_str()).expect("nome");
         let parts = name
             .trim_start_matches("tsuro-print-")
             .split('-')
@@ -826,46 +832,37 @@ mod tests {
                 .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit())),
             "{name}"
         );
-    }
-
-    #[test]
-    fn print_temp_dir_never_reuses_a_taken_name() {
-        let dir = print_temp_dir();
-        std::fs::create_dir(&dir).expect("create");
-        let err = create_private_dir(&dir).expect_err("não reaproveita");
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        std::fs::remove_dir(&dir).expect("cleanup");
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(PRINT_TEMP_FILE)
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 sonda");
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[cfg(unix)]
     #[test]
-    fn print_temp_dir_is_private_from_creation() {
+    fn a_print_temp_is_private_at_creation() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = print_temp_dir();
-        create_private_dir(&dir).expect("create");
-        let mode = std::fs::metadata(&dir).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "{}", dir.display());
-        std::fs::remove_dir(&dir).expect("cleanup");
+        let path = write_print_temp_pdf(b"%PDF-1.7 sonda").expect("temp");
+        let dir = path.parent().expect("parent");
+        let dir_mode = std::fs::metadata(dir).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "{}", dir.display());
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
+    /// A exclusividade da criação é o que sustenta o "quem chegar primeiro só faz
+    /// a impressão tentar o próximo número"; é a única asserção que toca o
+    /// primitivo, porque pelo seam a mesma pasta nunca é pedida duas vezes.
     #[test]
-    fn print_temp_file_is_private_and_never_overwrites() {
+    fn a_private_print_dir_is_never_reused() {
         let dir = print_temp_dir();
         create_private_dir(&dir).expect("create");
-        let path = dir.join(PRINT_TEMP_FILE);
-        let mut file = create_private_file(&path).expect("create");
-        file.write_all(b"%PDF-1.7 keep").expect("write");
-        drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{}", path.display());
-        }
-        let err = create_private_file(&path).expect_err("não sobrescreve");
+        let err = create_private_dir(&dir).expect_err("não reaproveita");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 keep");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+        std::fs::remove_dir(&dir).expect("cleanup");
     }
 
     #[test]
@@ -885,18 +882,15 @@ mod tests {
         let first_dir = first.parent().expect("parent").to_path_buf();
         // O visualizador pode ainda estar lendo: nada é apagado debaixo dele.
         let second = write_print_temp_pdf(b"%PDF-1.7 dois").expect("temp");
-        assert!(first.exists(), "{}", first.display());
+        assert_eq!(std::fs::read(&first).expect("read"), b"%PDF-1.7 um");
         std::fs::remove_dir_all(&first_dir).expect("cleanup");
         std::fs::remove_dir_all(second.parent().expect("parent")).expect("cleanup");
     }
 
     #[test]
     fn a_foreign_folder_is_never_pruned() {
-        let foreign = std::env::temp_dir().join(format!(
-            "tsuro-print-{}-{}",
-            std::process::id() + 1,
-            PRINT_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let foreign =
+            std::env::temp_dir().join(format!("tsuro-print-{}-9", std::process::id() + 1));
         std::fs::create_dir(&foreign).expect("foreign dir");
         let ours = write_print_temp_pdf(b"%PDF-1.7").expect("temp");
         assert!(foreign.exists(), "varredura alheia não acontece");
@@ -905,23 +899,46 @@ mod tests {
     }
 
     #[test]
-    fn write_print_temp_pdf_writes_the_selection_privately() {
-        let path = write_print_temp_pdf(b"%PDF-1.7 sonda").expect("temp");
-        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 sonda");
-        assert_eq!(
-            path.file_name().and_then(|n| n.to_str()),
-            Some(PRINT_TEMP_FILE)
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = path.parent().expect("parent");
-            let dir_mode = std::fs::metadata(dir).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700, "{}", dir.display());
-            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{}", path.display());
+    fn concurrent_prints_each_keep_their_pdf() {
+        const THREADS: usize = 16;
+        const ROUNDS: usize = 25;
+        const PAYLOAD: &[u8] = b"%PDF-1.7 concorrente";
+        let handles = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut failures = Vec::new();
+                    let mut written = Vec::new();
+                    for _ in 0..ROUNDS {
+                        match write_print_temp_pdf(PAYLOAD) {
+                            Ok(path) => {
+                                if std::fs::read(&path).ok().as_deref() != Some(PAYLOAD) {
+                                    failures.push(format!("PDF sumiu de {}", path.display()));
+                                }
+                                written.push(path);
+                            }
+                            Err(err) => failures.push(format!("impressão falhou: {}", err.0)),
+                        }
+                    }
+                    (failures, written)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut failures = Vec::new();
+        let mut written = Vec::new();
+        for handle in handles {
+            let (thread_failures, thread_written) = handle.join().expect("join");
+            failures.extend(thread_failures);
+            written.extend(thread_written);
         }
-        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+        for path in &written {
+            let _ = std::fs::remove_dir_all(path.parent().unwrap_or(path));
+        }
+        assert!(
+            failures.is_empty(),
+            "{} falhas: {:?}",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
     }
 
     #[test]

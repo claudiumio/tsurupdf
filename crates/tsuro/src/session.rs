@@ -20694,6 +20694,14 @@ mod tests {
         let d = dialog(&session);
         assert!(d.confirm_temp_file);
         assert!(!d.busy, "nada é gravado antes da confirmação");
+    }
+
+    #[test]
+    fn cancelling_the_warning_writes_nothing() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
         apply(&mut session, Message::PrintOpenPdfCancelled);
         let d = dialog(&session);
         assert!(!d.confirm_temp_file);
@@ -20743,6 +20751,14 @@ mod tests {
         let d = dialog(&session);
         assert!(d.busy);
         assert!(!d.confirm_temp_file, "a confirmação não fica pendurada");
+    }
+
+    #[test]
+    fn the_hatch_names_where_the_temp_went() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
         let Session::Ready(ready) = &session else {
             panic!("expected Ready, got {session:?}");
         };
