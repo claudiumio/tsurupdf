@@ -8761,7 +8761,7 @@ impl Ready {
     }
 
     fn unsaved(&self) -> bool {
-        self.marks_dirty() || self.note_draft.is_some()
+        self.marks_dirty() || self.note_draft.is_some() || self.bookmark_note.is_some()
     }
 
     pub(crate) fn selected_annot(&self) -> Option<u64> {
@@ -22920,6 +22920,39 @@ mod tests {
         let _ = std::fs::remove_file(&store);
     }
 
+    /// #221: o editor lê o store na hora de abrir, não o cache da abertura do
+    /// documento — outra instância que grave no meio aparece no campo.
+    #[test]
+    fn bookmark_note_opens_with_the_note_another_instance_wrote() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-other", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            // Outra instância grava entre a abertura e o clique no comando.
+            let written = crate::bookmarks::set_note(
+                crate::bookmarks::read_bookmarks().unwrap(),
+                path.clone(),
+                page,
+                Some("do disco".into()),
+                identity,
+            );
+            crate::bookmarks::save_bookmarks(&written).unwrap();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            let doc = active_ready(&session);
+            let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+            assert_eq!(draft.text, "do disco");
+            assert!(draft.existed, "o marcador já existia no store");
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
     /// #221: a nota salva na página 2 volta depois de reabrir o arquivo, e
     /// ativar a linha da paleta leva à página exata dela — o índice do store
     /// é físico (base 0), o rótulo da linha é `Marcador · 2` (base 1).
@@ -22980,6 +23013,48 @@ mod tests {
                 other => panic!("esperava Ready, veio {other:?}"),
             }
             assert!(path.exists());
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: nota do marcador no campo é trabalho não salvo: fechar pede
+    /// confirmação (`CloseAsk`) em vez de jogar o texto fora, como o rascunho
+    /// de nota da seleção já fazia.
+    #[test]
+    fn close_with_bookmark_note_draft_asks() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-modal", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("ainda digitando".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert_eq!(tabs.close_ask, Some(CloseTarget::Document));
+                    let draft = tabs
+                        .bookmark_note
+                        .as_ref()
+                        .expect("o editor continua aberto");
+                    assert_eq!(draft.text, "ainda digitando");
+                }
+                other => panic!("nota digitada pede confirmação, veio {other:?}"),
+            }
+            apply(&mut session, Message::CloseCancel);
+            let doc = active_ready(&session);
+            assert!(doc.bookmark_note.is_some());
+            assert_eq!(
+                doc.bookmark_note.as_ref().unwrap().text,
+                "ainda digitando",
+                "cancelar não mexe no texto"
+            );
         });
         let _ = std::fs::remove_file(&store);
     }
