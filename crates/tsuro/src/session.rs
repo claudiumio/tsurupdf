@@ -204,9 +204,9 @@ impl OpenSource {
     /// No Linux o rfd tenta o portal xdg e cai para o `zenity`; sem nenhum
     /// dos dois backends o futuro resolve `None` igual a um cancelamento —
     /// aí o gesto do usuário sumia em silêncio (D2 do teste como usuário).
-    /// `file_picker` fecha essa brecha antes de abrir: sem backend, o
-    /// chamador mostra o aviso, e com o portal sem backend o zenity entra no
-    /// lugar dele (o rfd não cobre esse caso: ver `file_picker`).
+    /// `pick_file` fecha essa brecha antes de abrir: sem backend, ele avisa,
+    /// e com o portal sem backend o zenity entra no lugar dele (o rfd não
+    /// cobre esse caso: ver `file_picker`).
     pub fn pick_file_async() -> impl Future<Output = Option<Self>> + Send {
         let picking = rfd::AsyncFileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -215,6 +215,29 @@ impl OpenSource {
             picking
                 .await
                 .map(|picked| OpenSource::Path(picked.path().to_path_buf()))
+        }
+    }
+
+    /// Abre o seletor e diz o que aconteceu. O `None` do rfd não separa
+    /// cancelamento de falha, então a escolha do seletor e a resposta de "não
+    /// há nenhum" vivem aqui — fora da thread da UI, porque `file_picker`
+    /// pergunta ao bus.
+    pub fn pick_file() -> impl Future<Output = PickOutcome> + Send {
+        async move {
+            match Self::file_picker() {
+                FilePicker::Missing => PickOutcome::NoPicker,
+                #[cfg(target_os = "linux")]
+                FilePicker::Zenity => match Self::pick_file_zenity().await {
+                    Some(source) => PickOutcome::Picked(source),
+                    None => PickOutcome::Cancelled,
+                },
+                #[cfg(not(target_os = "linux"))]
+                FilePicker::Zenity => PickOutcome::NoPicker,
+                FilePicker::Portal => match Self::pick_file_async().await {
+                    Some(source) => PickOutcome::Picked(source),
+                    None => PickOutcome::Cancelled,
+                },
+            }
         }
     }
 
@@ -251,8 +274,22 @@ impl OpenSource {
             let tem_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
-            let tem_portal = Self::portal_desktop_present();
-            let tem_impl = Self::file_chooser_impl_present();
+            let impls = Self::file_chooser_impls();
+            let (tem_portal, tem_impl) = match Self::bus_names() {
+                Some(names) => (
+                    names.contains("org.freedesktop.portal.Desktop"),
+                    // Todos, não algum: se um dos backends declarados sumiu,
+                    // não dá para saber qual o portal vai escolher — e o
+                    // escolhido morto responde erro 2, que o rfd achat em
+                    // `None` (TSUR-164). Sem presunção, o zenity assume.
+                    !impls.is_empty() && impls.iter().all(|name| names.contains(name)),
+                ),
+                // Sem `gdbus`, a resposta sai dos arquivos de serviço.
+                None => (
+                    Self::portal_desktop_present(),
+                    Self::file_chooser_impl_present(),
+                ),
+            };
             FilePicker::from_probe(tem_bus, tem_portal, tem_impl, Self::zenity_present())
         }
         #[cfg(not(target_os = "linux"))]
@@ -282,10 +319,53 @@ impl OpenSource {
             .any(|dir| dir.join(service).is_file())
     }
 
-    /// Algum backend de `FileChooser` do portal está instalado? O frontend
-    /// vivo sem backend nenhum é o que engolia o `Ctrl+O` (TSUR-164): ele
-    /// aceita o pedido, responde erro 2 em milissegundos e o rfd achat isso
-    /// em `None`, sem tentar o zenity. Só build Linux.
+    /// Nomes de backend `FileChooser` declarados pelos `.portal` que o
+    /// frontend carrega.
+    #[cfg(target_os = "linux")]
+    fn file_chooser_impls() -> Vec<String> {
+        let mut names: Vec<String> = Self::portal_files()
+            .iter()
+            .filter_map(|text| portal_impl_name(text))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Nomes que o bus de sessão conhece: registrados agora (`ListNames`) ou
+    /// ativáveis por arquivo de serviço (`ListActivatableNames`). É a fonte da
+    /// verdade sobre "esse backend existe?" — os diretórios que o dbus-daemon
+    /// varre mudam entre distros (libdir, `/usr/local/share`) e não são nossos
+    /// para adivinhar.
+    #[cfg(target_os = "linux")]
+    fn bus_names() -> Option<HashSet<String>> {
+        let mut names = HashSet::new();
+        for method in ["ListNames", "ListActivatableNames"] {
+            let method = format!("org.freedesktop.DBus.{method}");
+            let out = std::process::Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.DBus",
+                    "--object-path",
+                    "/org/freedesktop/DBus",
+                    "--method",
+                    &method,
+                ])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            names.extend(parse_bus_names(&String::from_utf8_lossy(&out.stdout)));
+        }
+        Some(names)
+    }
+
+    /// Algum backend de `FileChooser` do portal está instalado? Caminho sem
+    /// `gdbus`: o frontend vivo sem backend nenhum é o que engolia o `Ctrl+O`
+    /// (TSUR-164). Só build Linux.
     #[cfg(target_os = "linux")]
     fn file_chooser_impl_present() -> bool {
         let dirs = Self::dbus_service_dirs();
@@ -352,6 +432,16 @@ impl OpenSource {
     }
 }
 
+/// Como o seletor terminou. Existe porque o `None` do rfd não separa
+/// cancelamento de falha: a escolha é feita antes de abrir e volta daqui, para
+/// o `Cancelled` continuar silencioso e só o `NoPicker` virar aviso.
+#[derive(Debug, Clone)]
+pub enum PickOutcome {
+    Picked(OpenSource),
+    Cancelled,
+    NoPicker,
+}
+
 /// Quem abre o seletor de arquivo neste ambiente. O `None` do rfd não separa
 /// cancelamento de falha, então a escolha é feita antes de abrir: só com o
 /// portal sem backend instalado (`FilePicker::Zenity`) o zenity entra no
@@ -416,6 +506,13 @@ fn portal_impl_name(text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Nomes de barramento de uma resposta do `gdbus`
+/// (`(['org.freedesktop.DBus', 'org.freedesktop.impl.portal.desktop.gtk'],)`).
+#[cfg(target_os = "linux")]
+fn parse_bus_names(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split('\'').skip(1).step_by(2).map(str::to_string)
 }
 
 /// Nome sugerido da cópia marcada: `contrato.pdf` → `contrato (marcado).pdf`.
@@ -3729,7 +3826,7 @@ pub enum Message {
     OsThemeQueried(Option<bool>),
     /// Escolha do seletor nativo (assíncrona): `None` é cancelamento — o
     /// backend sem diálogo é barrado antes por `file_dialog_available`.
-    PickedFile(Option<OpenSource>),
+    PickedFile(PickOutcome),
     FileDropped(PathBuf),
     Opened {
         gen: u64,
@@ -4301,15 +4398,6 @@ impl Session {
         }
         match message {
             Message::PickFile => {
-                // O seletor é escolhido antes de abrir: sem backend nenhum
-                // (D2) o gesto sumia, e com o portal sem backend o `None`
-                // do rfd era indistinguível de cancelamento (TSUR-164).
-                let picker = OpenSource::file_picker();
-                if picker == FilePicker::Missing {
-                    let notice = OpenSource::no_file_dialog_message(self.lang());
-                    self.picker_unavailable(notice);
-                    return Task::none();
-                }
                 // Limpa o aviso anterior: nova tentativa, destino novo.
                 match self {
                     Session::Ready(tabs) => {
@@ -4322,18 +4410,19 @@ impl Session {
                     Session::Failed { warning, .. } => *warning = None,
                     Session::Loading { .. } => {}
                 }
-                #[cfg(target_os = "linux")]
-                let pick = match picker {
-                    FilePicker::Zenity => Task::future(OpenSource::pick_file_zenity()),
-                    _ => Task::future(OpenSource::pick_file_async()),
-                };
-                #[cfg(not(target_os = "linux"))]
-                let pick = Task::future(OpenSource::pick_file_async());
-                pick.map(Message::PickedFile)
+                Task::future(OpenSource::pick_file()).map(Message::PickedFile)
             }
-            Message::PickedFile(picked) => match picked {
-                None => Task::none(),
-                Some(source) => {
+            // Falha e cancelamento chegam separados (TSUR-164): o aviso só
+            // aparece quando não havia seletor para abrir, nunca porque o
+            // usuário fechou o diálogo.
+            Message::PickedFile(outcome) => match outcome {
+                PickOutcome::Cancelled => Task::none(),
+                PickOutcome::NoPicker => {
+                    let notice = OpenSource::no_file_dialog_message(self.lang());
+                    self.picker_unavailable(notice);
+                    Task::none()
+                }
+                PickOutcome::Picked(source) => {
                     self.close_overflow();
                     self.begin_open(source)
                 }
@@ -14801,7 +14890,9 @@ mod tests {
             assert!(matches!(session, Session::Failed { .. }));
             apply(
                 &mut session,
-                Message::PickedFile(Some(OpenSource::Path(PathBuf::from("/tmp/outro.pdf")))),
+                Message::PickedFile(PickOutcome::Picked(OpenSource::Path(PathBuf::from(
+                    "/tmp/outro.pdf",
+                )))),
             );
             let Session::Loading { source, .. } = &session else {
                 panic!("a escolha abre o arquivo: {session:?}");
@@ -14817,7 +14908,9 @@ mod tests {
             let mut session = Session::empty();
             apply(
                 &mut session,
-                Message::PickedFile(Some(OpenSource::Path(PathBuf::from("/tmp/a.pdf")))),
+                Message::PickedFile(PickOutcome::Picked(OpenSource::Path(PathBuf::from(
+                    "/tmp/a.pdf",
+                )))),
             );
             assert!(
                 matches!(session, Session::Loading { .. }),
@@ -19906,7 +19999,7 @@ mod tests {
     fn cancelled_pick_keeps_the_session_where_it_was() {
         isolated(|| {
             let mut session = Session::empty();
-            apply(&mut session, Message::PickedFile(None));
+            apply(&mut session, Message::PickedFile(PickOutcome::Cancelled));
             assert!(
                 matches!(session, Session::Empty(_)),
                 "cancel started an open: {session:?}"
@@ -19939,6 +20032,24 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn gdbus_reply_lists_the_bus_names() {
+        let reply =
+            "(['org.freedesktop.DBus', 'org.freedesktop.impl.portal.desktop.gtk', ':1.42'],)\n";
+        assert_eq!(
+            parse_bus_names(reply).collect::<Vec<_>>(),
+            [
+                "org.freedesktop.DBus",
+                "org.freedesktop.impl.portal.desktop.gtk",
+                ":1.42"
+            ]
+        );
+        // Resposta vazia ou erro de D-Bus não inventa nome.
+        assert_eq!(parse_bus_names("()").count(), 0);
+        assert_eq!(parse_bus_names("Error: no such interface").count(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn portal_file_names_its_file_chooser_backend() {
         let gtk = "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\n\
                    Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Print\n\
@@ -19965,7 +20076,9 @@ mod tests {
             let mut session = Session::empty();
             apply(
                 &mut session,
-                Message::PickedFile(Some(OpenSource::Path(PathBuf::from("/tmp/a.pdf")))),
+                Message::PickedFile(PickOutcome::Picked(OpenSource::Path(PathBuf::from(
+                    "/tmp/a.pdf",
+                )))),
             );
             match &session {
                 Session::Loading { source, .. } => {
