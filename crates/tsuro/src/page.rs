@@ -191,6 +191,19 @@ impl TextLayer {
     /// Para o arrasto acompanhar o cursor mesmo no vão entre linhas —
     /// equivale ao `FPDFText_GetCharIndexAtPos` com tolerância.
     pub fn hit_nearest(&self, page_pt: [f32; 2]) -> Option<usize> {
+        self.nearest(page_pt, f32::INFINITY)
+    }
+
+    /// `hit_nearest` com folga vertical de `reach` pt: ancora no vão logo
+    /// acima ou abaixo de uma linha, mas não no branco longe do texto. Sem o
+    /// teto, o press numa folha alta rolada — quase toda branca na tela —
+    /// puxava a linha mais próxima da página inteira e o arrasto selecionava
+    /// texto fora de vista (CLA-140).
+    pub fn hit_near(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
+        self.nearest(page_pt, reach)
+    }
+
+    fn nearest(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
         let [x, y] = page_pt;
         let mut best: Option<(f32, usize)> = None;
         for (i, glyph) in self.glyphs.iter().enumerate() {
@@ -199,17 +212,20 @@ impl TextLayer {
             let max_x = q.x0.max(q.x1).max(q.x2).max(q.x3);
             let min_y = q.y0.min(q.y1).min(q.y2).min(q.y3);
             let max_y = q.y0.max(q.y1).max(q.y2).max(q.y3);
-            let dx = if x < min_x {
-                min_x - x
-            } else if x > max_x {
-                x - max_x
-            } else {
-                0.0
-            };
             let dy = if y < min_y {
                 min_y - y
             } else if y > max_y {
                 y - max_y
+            } else {
+                0.0
+            };
+            if dy > reach {
+                continue;
+            }
+            let dx = if x < min_x {
+                min_x - x
+            } else if x > max_x {
+                x - max_x
             } else {
                 0.0
             };
@@ -356,5 +372,19 @@ mod tests {
             glyphs: Vec::new(),
         };
         assert_eq!(empty.hit_nearest([0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn hit_near_caps_the_reach_around_the_text() {
+        let layer = two_glyphs();
+        // Dentro e no vão da mesma linha: ancora (o alcance é vertical).
+        assert_eq!(layer.hit_near([5.0, 5.0], 12.0), Some(0));
+        assert_eq!(layer.hit_near([15.0, 5.0], 12.0), Some(0));
+        // Logo acima da linha: ancora, é o press que pega o vão entre linhas.
+        assert_eq!(layer.hit_near([5.0, 22.0], 12.0), Some(0));
+        // Branco longe do texto: sem âncora, por mais perto que o glifo esteja
+        // em x — a folha rolada é quase toda branco abaixo da última linha.
+        assert_eq!(layer.hit_near([5.0, -80.0], 12.0), None);
+        assert_eq!(layer.hit_near([1000.0, 5.0], 12.0), Some(1));
     }
 }

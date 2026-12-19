@@ -566,6 +566,14 @@ pub(crate) fn page_pt_at(
 pub(crate) const POSTIT_GAP: f32 = 6.0;
 /// Margem mínima do post-it dentro da janela (px CSS).
 pub(crate) const POSTIT_MARGIN: f32 = 8.0;
+/// Folga vertical do press que ancora a seleção (pt de página): ~uma linha de
+/// corpo de texto. Medido nos samples (pdfium chromium/8179), o corpo tem
+/// 8,0–8,7 pt e o vão branco entre caixas de linha fica em 0–1,3 pt; 12 pt é
+/// 1,4× a altura de caixa do corpo, folga de sobra para o meio do vão e pouca
+/// perto do branco de uma folha alta rolada, que é o que não deve ancorar
+/// (CLA-140). A conta é `dy` fora do retângulo do glifo, então qualquer ponto
+/// *dentro* de um glifo ancora com `dy = 0` em qualquer corpo.
+pub(crate) const SELECT_ANCHOR_PT: f32 = 12.0;
 /// Arrasto de nota só vale depois disto (px CSS): abaixo disso é clique
 /// (abre a edição), como o clique-vs-arrasto da seleção.
 const NOTE_DRAG_MIN_PX: f32 = 4.0;
@@ -4681,10 +4689,13 @@ impl Session {
                     }
                     match ready.pages.text.get(page.index() as usize) {
                         Some(Some(layer)) => {
-                            // Press ancora até no vazio (snap no mais próximo);
-                            // só o clique solto no vazio desseleciona (Up).
+                            // Press ancora com folga logo ao redor do texto;
+                            // no branco longe dele não ancora nada — senão o
+                            // arrasto na folha rolada selecionava a linha mais
+                            // próxima da página inteira (CLA-140).
                             let exact = layer.hit(page_pt);
-                            let snapped = exact.or_else(|| layer.hit_nearest(page_pt));
+                            let snapped =
+                                exact.or_else(|| layer.hit_near(page_pt, SELECT_ANCHOR_PT));
                             match snapped {
                                 Some(i) => {
                                     let (start, end) = glyph_byte_range(layer, i);
@@ -17523,6 +17534,14 @@ mod tests {
         assert_eq!(extend_range(None, (4, 9)), TextRange { start: 4, end: 9 });
     }
 
+    /// Ponto logo acima da primeira linha do texto, dentro da folga do press
+    /// (`SELECT_ANCHOR_PT`) e fora do glifo: o "vazio" que o press ainda pega.
+    fn above_first_line(ready: &Ready) -> [f32; 2] {
+        let layer = ready.pages.text[0].as_ref().expect("camada de texto");
+        let [x, y] = quad_center(layer.glyphs[0].quad());
+        [x, y + 8.0]
+    }
+
     #[test]
     fn pointer_down_miss_and_escape_clear_selection() {
         let Some(mut ready) = sample_ready() else {
@@ -17532,13 +17551,14 @@ mod tests {
             page: PageNo::first(),
             range: TextRange { start: 0, end: 2 },
         });
+        let blank = above_first_line(&ready);
         let mut session = Session::Ready(Tabs::single(ready));
-        // Press longe de qualquer glifo: ancora no mais próximo (snap).
+        // Press no vazio logo ao lado do texto: ancora no mais próximo (snap).
         apply(
             &mut session,
             Message::PointerDown {
                 page: PageNo::first(),
-                page_pt: [-1000.0, -1000.0],
+                page_pt: blank,
                 sheet: [0.0, 0.0],
             },
         );
@@ -17551,7 +17571,7 @@ mod tests {
             &mut session,
             Message::PointerUp {
                 page: PageNo::first(),
-                page_pt: [-1000.0, -1000.0],
+                page_pt: blank,
             },
         );
         match &session {
@@ -17581,13 +17601,14 @@ mod tests {
             return;
         };
         ready.selection = None;
+        let blank = above_first_line(&ready);
         let mut session = Session::Ready(Tabs::single(ready));
-        // Press no vazio ancora no glifo mais próximo...
+        // Press no vazio logo ao lado do texto ancora no glifo mais próximo...
         apply(
             &mut session,
             Message::PointerDown {
                 page: PageNo::first(),
-                page_pt: [-1000.0, -1000.0],
+                page_pt: blank,
                 sheet: [0.0, 0.0],
             },
         );
@@ -17603,6 +17624,50 @@ mod tests {
             Session::Ready(ready) => {
                 let sel = ready.selection.clone().expect("snap ancora");
                 assert!(sel.range.end > sel.range.start, "{sel:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Folha alta rolada: o que a tela mostra é branco abaixo da última linha,
+    /// e arrastar ali selecionava a linha do topo (os 18 caracteres do achado
+    /// separado do CLA-138, corrigido no CLA-140). O branco longe do texto não
+    /// ancora — nem o press, nem o arrasto.
+    #[test]
+    fn drag_in_blank_below_the_text_selects_nothing() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.selection = None;
+        let layer = ready.pages.text[0].as_ref().expect("camada de texto");
+        let lowest = layer
+            .glyphs
+            .iter()
+            .map(|g| g.quad().y0.min(g.quad().y2))
+            .fold(f32::INFINITY, f32::min);
+        let x = quad_center(layer.glyphs[0].quad())[0];
+        let blank = [x, lowest - 120.0];
+        assert!(layer.hit(blank).is_none(), "o ponto do teste é branco");
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(
+            &mut session,
+            Message::PointerDown {
+                page: PageNo::first(),
+                page_pt: blank,
+                sheet: [0.0, -300.0],
+            },
+        );
+        apply(
+            &mut session,
+            Message::PointerMove {
+                page: PageNo::first(),
+                page_pt: [blank[0] + 130.0, blank[1] + 10.0],
+            },
+        );
+        match &session {
+            Session::Ready(ready) => {
+                assert!(ready.selection.is_none(), "{:?}", ready.selection);
+                assert!(ready.press_anchor.is_none());
             }
             _ => unreachable!(),
         }
