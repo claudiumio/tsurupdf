@@ -22920,6 +22920,70 @@ mod tests {
         let _ = std::fs::remove_file(&store);
     }
 
+    /// #221: a nota salva na página 2 volta depois de reabrir o arquivo, e
+    /// ativar a linha da paleta leva à página exata dela — o índice do store
+    /// é físico (base 0), o rótulo da linha é `Marcador · 2` (base 1).
+    #[test]
+    fn bookmark_note_row_reopens_and_jumps_back_to_its_page() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-row", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            ready.visible = PageNo::from_index(1);
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("Revisar o anexo".into()),
+            );
+            apply(&mut session, Message::BookmarkNoteSave);
+            let raw = std::fs::read_to_string(&store).unwrap();
+            assert_eq!(raw.lines().count(), 1, "uma linha só: {raw:?}");
+            assert!(raw.starts_with("1\tRevisar o anexo\t"), "{raw:?}");
+
+            // Reabrir: o marcador volta na página 2, com a nota.
+            let Some(mut reopened) = sample_ready() else {
+                return;
+            };
+            assert_eq!(reopened.visible, PageNo::first(), "o doc abre na 1");
+            assert_eq!(reopened.bookmarks.len(), 1);
+            assert_eq!(reopened.bookmarks[0].page, PageNo::from_index(1));
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::PaletteQuery("Revisar".into()));
+            if let Session::Ready(tabs) = &mut session {
+                let palette = tabs.palette.as_mut().expect("paleta aberta");
+                let row = palette
+                    .items
+                    .iter()
+                    .find(|item| matches!(item, PaletteItem::BookmarkHit { .. }))
+                    .expect("linha do marcador na paleta");
+                assert_eq!(row.title(), "Revisar o anexo");
+                assert_eq!(row.subtitle(), Some("Marcador · 2"));
+                let index = palette
+                    .items
+                    .iter()
+                    .position(|item| matches!(item, PaletteItem::BookmarkHit { .. }))
+                    .unwrap();
+                palette.selected = Some(index);
+            }
+            apply(&mut session, Message::PaletteConfirm);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert!(!tabs.palette_open());
+                    assert_eq!(tabs.visible, PageNo::from_index(1), "voltou à página 2");
+                }
+                other => panic!("esperava Ready, veio {other:?}"),
+            }
+            assert!(path.exists());
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
     /// #221: falha ao gravar não pode fechar o editor nem dizer que guardou.
     #[test]
     fn bookmark_note_unreadable_store_keeps_the_draft_and_reports() {
