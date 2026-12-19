@@ -31,6 +31,41 @@ const PRINT_TEMP_FILE: &str = "selecao.pdf";
 /// construção: a lista é nossa, não um `read_dir` do sistema.
 static PRINT_TEMP_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Gancho de teste: para uma gravação entre a criação da pasta e a escrita do
+/// PDF, para provar que a poda de outra impressão não apaga a pasta debaixo
+/// dela (#323). Só existe em build de teste.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::sync::{Mutex, OnceLock};
+
+    type Pause = Box<dyn Fn() + Send>;
+
+    static PAUSE: OnceLock<Mutex<Option<(std::thread::ThreadId, Pause)>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<(std::thread::ThreadId, Pause)>> {
+        PAUSE.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Arma a pausa só para a thread que fizer a próxima gravação.
+    pub(crate) fn pause_on_this_thread(pause: impl Fn() + Send + 'static) {
+        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) =
+            Some((std::thread::current().id(), Box::new(pause)));
+    }
+
+    pub(crate) fn pause_before_writing_the_pdf() {
+        let armed = {
+            let mut slot = slot().lock().unwrap_or_else(|poison| poison.into_inner());
+            match slot.as_ref() {
+                Some((thread, _)) if *thread == std::thread::current().id() => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, pause)) = armed {
+            pause();
+        }
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
 pub struct PrintError(pub String);
@@ -400,6 +435,8 @@ fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
         match create_private_dir(&dir) {
             Ok(()) => {
                 let path = dir.join(PRINT_TEMP_FILE);
+                #[cfg(test)]
+                probe::pause_before_writing_the_pdf();
                 let written = create_private_file(&path).and_then(|mut file| file.write_all(bytes));
                 match written {
                     Ok(()) => {
@@ -899,46 +936,44 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_prints_each_keep_their_pdf() {
-        const THREADS: usize = 16;
-        const ROUNDS: usize = 25;
-        const PAYLOAD: &[u8] = b"%PDF-1.7 concorrente";
-        let handles = (0..THREADS)
-            .map(|_| {
-                std::thread::spawn(move || {
-                    let mut failures = Vec::new();
-                    let mut written = Vec::new();
-                    for _ in 0..ROUNDS {
-                        match write_print_temp_pdf(PAYLOAD) {
-                            Ok(path) => {
-                                if std::fs::read(&path).ok().as_deref() != Some(PAYLOAD) {
-                                    failures.push(format!("PDF sumiu de {}", path.display()));
-                                }
-                                written.push(path);
-                            }
-                            Err(err) => failures.push(format!("impressão falhou: {}", err.0)),
-                        }
-                    }
-                    (failures, written)
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut failures = Vec::new();
-        let mut written = Vec::new();
-        for handle in handles {
-            let (thread_failures, thread_written) = handle.join().expect("join");
-            failures.extend(thread_failures);
-            written.extend(thread_written);
-        }
-        for path in &written {
-            let _ = std::fs::remove_dir_all(path.parent().unwrap_or(path));
-        }
-        assert!(
-            failures.is_empty(),
-            "{} falhas: {:?}",
-            failures.len(),
-            &failures[..failures.len().min(5)]
-        );
+    fn a_prune_during_a_print_never_removes_its_folder() {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let printing = std::thread::spawn(move || {
+            probe::pause_on_this_thread(move || {
+                reached_tx.send(()).expect("reached");
+                release_rx.recv().expect("release");
+            });
+            write_print_temp_pdf(b"%PDF-1.7 em curso")
+        });
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a gravação começou");
+        // A poda de uma segunda impressão roda exatamente aqui: a pasta da
+        // primeira já existe e o PDF ainda não.
+        let second = write_print_temp_pdf(b"%PDF-1.7 seguinte").expect("temp");
+        release_tx.send(()).expect("release");
+        let first = printing
+            .join()
+            .expect("join")
+            .expect("a primeira impressão sobrevive à poda");
+        assert_eq!(std::fs::read(&first).expect("read"), b"%PDF-1.7 em curso");
+        std::fs::remove_dir_all(first.parent().expect("parent")).expect("cleanup");
+        std::fs::remove_dir_all(second.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_print_temp_file_is_never_overwritten() {
+        let dir = print_temp_dir();
+        create_private_dir(&dir).expect("create");
+        let path = dir.join(PRINT_TEMP_FILE);
+        let mut file = create_private_file(&path).expect("create");
+        file.write_all(b"%PDF-1.7 keep").expect("write");
+        drop(file);
+        let err = create_private_file(&path).expect_err("não sobrescreve");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 keep");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
