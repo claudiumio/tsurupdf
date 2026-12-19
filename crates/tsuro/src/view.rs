@@ -4601,9 +4601,10 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     } else {
         for (i, item) in palette.items().iter().enumerate() {
             let selected = Some(i) == palette.selected();
-            // Ação fora de contexto: `faint` no título e no glifo, e o botão
-            // fica sem `on_press` — clicar não despacha, só Enter revalida.
-            let title_ink = if item.blocked() { t.faint } else { t.ink };
+            // Ação fora de contexto: o nome é conteúdo e continua legível em
+            // `muted`; o glifo perde o acento e vai a `faint`, e o botão fica
+            // sem `on_press` — clicar não despacha, só Enter revalida.
+            let title_ink = if item.blocked() { t.muted } else { t.ink };
             let glyph_ink = if item.blocked() { t.faint } else { t.accent };
             let mut titlecol =
                 column![text(palette_title(item)).size(13).color(title_ink)].spacing(1);
@@ -4618,7 +4619,7 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
                 kiri::ori_icon(item.icon(), 16.0, glyph_ink),
                 titlecol,
                 Space::new().width(Length::Fill),
-                text((i + 1).to_string()).size(11).color(t.muted),
+                text((i + 1).to_string()).size(11).color(title_ink),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -4646,6 +4647,10 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     let mut card = column![];
     if let Some(scope) = palette.scope() {
         card = card.push(text(scope.label(t.lang)).size(11).color(t.muted));
+    }
+    // O motivo das linhas bloqueadas vale para todas: uma linha, não doze.
+    if let Some(note) = palette.blocked_note() {
+        card = card.push(text(note).size(11).color(t.muted));
     }
     container(card.push(query).push(list).spacing(8))
         .width(Length::Fixed(560.0))
