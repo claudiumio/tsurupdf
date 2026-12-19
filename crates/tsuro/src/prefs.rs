@@ -153,16 +153,52 @@ pub fn save_channel(channel: Channel) -> std::io::Result<()> {
     )
 }
 
+/// Idioma da interface: a escolha salva manda; sem ela, o idioma do sistema.
+/// Antes o padrão era PT fixo, e um desktop em inglês abria em português (L48).
 pub fn read_lang() -> Lang {
     pairs()
         .into_iter()
         .find(|(k, _)| k == "lang")
-        .map(|(_, v)| v)
-        .map(|v| match v.as_str() {
+        .map(|(_, v)| match v.as_str() {
             "en" => Lang::En,
             _ => Lang::Pt,
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| {
+            lang_from_locale(
+                std::env::var("LC_ALL").ok(),
+                std::env::var("LANG").ok(),
+                std::env::var("LANGUAGE").ok(),
+            )
+        })
+}
+
+/// `Lang` de um trio de locales do POSIX: `LC_ALL` vence `LANG` (a ordem do
+/// próprio padrão), e `pt*` — `pt_BR`, `pt_PT`, `pt-BR.UTF-8` — é o único
+/// prefixo em português. Vazio (`LC_ALL=""` é "sem escolha"), `C`, `POSIX` e
+/// qualquer outro idioma caem no inglês, que é o que um `LANG=en_US.UTF-8`
+/// espera. `LANGUAGE` (lista do gettext, `pt:en`) só entra quando os outros
+/// dois não dizem nada.
+fn lang_from_locale(
+    lc_all: Option<String>,
+    lang: Option<String>,
+    language: Option<String>,
+) -> Lang {
+    let pick = |value: &Option<String>| {
+        let value = value.as_deref().unwrap_or("").trim();
+        (!value.is_empty() && !matches!(value, "C" | "POSIX")).then(|| value.to_string())
+    };
+    let language = language.map(|list| list.split(':').next().unwrap_or("").to_string());
+    let Some(locale) = pick(&lc_all)
+        .or_else(|| pick(&lang))
+        .or_else(|| pick(&language))
+    else {
+        return Lang::En;
+    };
+    if locale.to_ascii_lowercase().starts_with("pt") {
+        Lang::Pt
+    } else {
+        Lang::En
+    }
 }
 
 pub fn save_lang(lang: Lang) -> std::io::Result<()> {
@@ -290,7 +326,6 @@ mod tests {
     fn lang_roundtrips_and_preserves_theme_pref() {
         let path = temp_prefs("lang");
         with_prefs_path(path.clone(), || {
-            assert_eq!(read_lang(), Lang::Pt);
             save_theme_pref(ThemePref::Light).unwrap();
             save_lang(Lang::En).unwrap();
             assert_eq!(read_lang(), Lang::En);
@@ -303,12 +338,58 @@ mod tests {
     }
 
     #[test]
-    fn legacy_theme_only_file_reads_pt() {
+    fn legacy_theme_only_file_still_reads_the_theme() {
         let path = temp_prefs("legacy");
         with_prefs_path(path.clone(), || {
             std::fs::write(&path, "theme=light\n").unwrap();
             assert_eq!(read_theme_pref(), ThemePref::Light);
-            assert_eq!(read_lang(), Lang::Pt);
+            // Sem `lang=`, o idioma é o do sistema (L48): aqui só importa que
+            // o arquivo antigo não derrube a leitura.
+            assert!(matches!(read_lang(), Lang::Pt | Lang::En));
+        });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Sem `lang=` salvo, o idioma sai do locale do sistema — antes era PT
+    /// fixo, e um desktop em inglês abria em português (L48).
+    #[test]
+    fn locale_decides_the_default_language() {
+        let locale = |lc_all: &str, lang: &str| {
+            (
+                (!lc_all.is_empty()).then(|| lc_all.to_string()),
+                (!lang.is_empty()).then(|| lang.to_string()),
+            )
+        };
+        let (a, b) = locale("pt_BR.UTF-8", "en_US.UTF-8");
+        assert_eq!(lang_from_locale(a, b, None), Lang::Pt, "pt_BR é português");
+        let (a, b) = locale("", "pt_PT.UTF-8");
+        assert_eq!(
+            lang_from_locale(a, b, None),
+            Lang::Pt,
+            "sem LC_ALL, LANG vale"
+        );
+        let (a, b) = locale("en_US.UTF-8", "pt_BR.UTF-8");
+        assert_eq!(lang_from_locale(a, b, None), Lang::En, "LC_ALL vence LANG");
+        let (a, b) = locale("C", "C.UTF-8");
+        assert_eq!(lang_from_locale(a, b, None), Lang::En, "C/POSIX é inglês");
+        let (a, b) = locale("", "");
+        assert_eq!(lang_from_locale(a, b, None), Lang::En, "sem locale, inglês");
+        let (a, b) = locale("", "");
+        assert_eq!(
+            lang_from_locale(a, b, Some("pt:en".into())),
+            Lang::Pt,
+            "LANGUAGE é a última palavra"
+        );
+    }
+
+    #[test]
+    fn saved_language_beats_the_locale() {
+        let path = temp_prefs("lang-locale");
+        with_prefs_path(path.clone(), || {
+            std::fs::write(&path, "theme=system\nlang=en\n").unwrap();
+            assert_eq!(read_lang(), Lang::En, "a escolha salva manda");
+            std::fs::write(&path, "theme=system\nlang=pt\n").unwrap();
+            assert_eq!(read_lang(), Lang::Pt, "inclusive PT num desktop em inglês");
         });
         let _ = std::fs::remove_file(&path);
     }

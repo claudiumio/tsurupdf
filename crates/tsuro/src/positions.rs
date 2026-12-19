@@ -116,12 +116,82 @@ pub(crate) fn mtime_matches(stored: u64, current_ns: u64) -> bool {
     stored == current_ns || (stored < LEGACY_MTIME_SECS_MAX && stored == current_ns / 1_000_000_000)
 }
 
+/// Caminho → campo de uma linha, com ida e volta exata. No Linux o nome de
+/// arquivo aceita qualquer byte, então o que não forma UTF-8 vira `\xNN` em
+/// vez de U+FFFD: gravar lossy fazia o recente/posição apontar para um arquivo
+/// que não existe (D-U4-1). Texto UTF-8 válido continua gravado como está.
 pub(crate) fn escape_path(path: &Path) -> String {
-    escape_field(&path.to_string_lossy())
+    #[cfg(unix)]
+    let escaped = {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(&escape_field(valid));
+                    break;
+                }
+                Err(err) => {
+                    let boundary = err.valid_up_to();
+                    if let Ok(text) = std::str::from_utf8(&rest[..boundary]) {
+                        out.push_str(&escape_field(text));
+                    }
+                    let invalid = err.error_len().unwrap_or(rest.len() - boundary);
+                    let end = (boundary + invalid).min(rest.len());
+                    for byte in &rest[boundary..end] {
+                        out.push_str(&format!("\\x{byte:02x}"));
+                    }
+                    rest = &rest[end..];
+                }
+            }
+        }
+        out
+    };
+    #[cfg(not(unix))]
+    let escaped = escape_field(&path.to_string_lossy());
+    escaped
 }
 
 pub(crate) fn unescape_path(raw: &str) -> PathBuf {
-    PathBuf::from(unescape_field(raw))
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes: Vec<u8> = Vec::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                continue;
+            }
+            match chars.next() {
+                Some('t') => bytes.push(b'\t'),
+                Some('n') => bytes.push(b'\n'),
+                Some('x') => {
+                    let hi = chars.next().and_then(|digit| digit.to_digit(16));
+                    let lo = chars.next().and_then(|digit| digit.to_digit(16));
+                    match (hi, lo) {
+                        (Some(hi), Some(lo)) => bytes.push((hi * 16 + lo) as u8),
+                        _ => bytes.push(b'\\'),
+                    }
+                }
+                Some('\\') => bytes.push(b'\\'),
+                // Barra solta que não é escape conhecido: mantém como veio.
+                Some(other) => {
+                    bytes.push(b'\\');
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                }
+                None => bytes.push(b'\\'),
+            }
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(unescape_field(raw));
+    path
 }
 
 /// Campo de uma linha só: `\`, tab e quebra de linha escapados.
