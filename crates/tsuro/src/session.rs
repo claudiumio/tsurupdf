@@ -22696,6 +22696,30 @@ mod tests {
         palette.selected = Some(index);
     }
 
+    /// Roda a ação pela paleta como o leitor faz: abre, digita o nome que a
+    /// linha mostra e confirma. Nenhum campo interno é escrito, e a query
+    /// estreita a lista até a ação pretendida ser a selecionada.
+    fn confirm_palette_action(session: &mut Session, id: PaletteAction) {
+        let title = match PaletteItem::action(id, Lang::Pt, false) {
+            PaletteItem::Action { title, .. } => title,
+            other => panic!("esperava Action, veio {other:?}"),
+        };
+        apply(session, Message::OpenPalette);
+        apply(session, Message::PaletteQuery(title.to_owned()));
+        let Session::Ready(tabs) = &*session else {
+            panic!("esperava Ready");
+        };
+        assert_eq!(
+            tabs.palette()
+                .expect("paleta aberta")
+                .selected_item()
+                .map(PaletteItem::title),
+            Some(title),
+            "{id:?}: a query não isolou a linha da ação"
+        );
+        apply(session, Message::PaletteConfirm);
+    }
+
     #[test]
     fn palette_query_resets_selection_via_retarget() {
         let mut palette = PaletteState::fresh(PaletteContext::default());
@@ -23039,6 +23063,10 @@ mod tests {
         palette.set_query(String::new());
         let again: HashSet<&str> = palette.items().iter().map(|item| item.title()).collect();
         assert_eq!(again, titles);
+        // Rótulo não vazio nos dois idiomas; a tecla na segunda linha é
+        // provada contra o handler em
+        // `palette_shortcut_hints_match_keyboard_dispatch`, não contra o
+        // próprio registro (que a produziria por construção).
         for id in PaletteAction::ALL {
             for lang in [Lang::Pt, Lang::En] {
                 let item = PaletteItem::action(id, lang, false);
@@ -23046,11 +23074,6 @@ mod tests {
                     !item.title().trim().is_empty(),
                     "{id:?} sem título em {lang:?}"
                 );
-                // Comando com tecla mostra a tecla — a mesma que o handler
-                // entrega (provado em `palette_shortcut_hints_match_keyboard_dispatch`).
-                if let Some(shortcut) = id.shortcut() {
-                    assert_eq!(item.subtitle(), Some(shortcut), "{id:?} sem o atalho real");
-                }
             }
         }
     }
@@ -23095,6 +23118,10 @@ mod tests {
             };
             let (key, modifiers) = shortcut_event(hint);
             let dispatched = keyboard_message(key, modifiers, Status::Ignored);
+            assert!(
+                id.message().is_some(),
+                "{id:?} promete {hint:?} sem comando para despachar"
+            );
             assert_eq!(
                 dispatched.as_ref().map(command_tag),
                 id.message().as_ref().map(command_tag),
@@ -23157,9 +23184,7 @@ mod tests {
                     return;
                 };
                 let mut by_palette = Session::Ready(Tabs::single(fresh));
-                apply(&mut by_palette, Message::OpenPalette);
-                select_palette_action(&mut by_palette, id);
-                apply(&mut by_palette, Message::PaletteConfirm);
+                confirm_palette_action(&mut by_palette, id);
                 assert_eq!(
                     palette_state(&by_key),
                     palette_state(&by_palette),
@@ -23178,9 +23203,7 @@ mod tests {
                     return base.clone();
                 };
                 let mut session = Session::Ready(Tabs::single(fresh));
-                apply(&mut session, Message::OpenPalette);
-                select_palette_action(&mut session, id);
-                apply(&mut session, Message::PaletteConfirm);
+                confirm_palette_action(&mut session, id);
                 palette_state(&session)
             };
             let pages = run(PaletteAction::TogglePages);
@@ -23218,14 +23241,6 @@ mod tests {
     /// nem a dica de uso: só ações com mensagem despachável têm atalho.
     #[test]
     fn palette_hints_do_not_pass_requirements_off_as_shortcuts() {
-        for id in PaletteAction::ALL {
-            if id.shortcut().is_some() {
-                assert!(
-                    id.message().is_some(),
-                    "{id:?} promete uma tecla sem comando para despachar"
-                );
-            }
-        }
         // A explicação do bloqueio é uma frase, não uma tecla: nenhuma ação
         // bloqueada a exibe no lugar do atalho.
         let note = PaletteAction::blocked_reason(Lang::Pt);
@@ -23273,7 +23288,11 @@ mod tests {
         // com o contexto atual e o comando não roda.
         let mut session = Session::Empty(EmptyState::default());
         apply(&mut session, Message::OpenPalette);
-        if let Session::Empty(empty) = &mut session {
+        // Único ponto que toca o estado interno: o item obsoleto não nasce de
+        // nenhum caminho de UI (o contexto só muda com a paleta fechada), e é
+        // justamente o que o Enter precisa recusar. Do resto do teste, o
+        // clique é `PaletteSelect` e a leitura são os acessores.
+        let stale = if let Session::Empty(empty) = &mut session {
             let palette = empty.palette.as_mut().expect("paleta aberta");
             palette.items.push(PaletteItem::Action {
                 id: PaletteAction::ZoomIn,
@@ -23281,9 +23300,11 @@ mod tests {
                 hint: Some("+"),
                 blocked: false,
             });
-            palette.selected = Some(palette.items.len() - 1);
-        }
-        apply(&mut session, Message::PaletteConfirm);
+            palette.items.len() - 1
+        } else {
+            panic!("esperava Empty");
+        };
+        apply(&mut session, Message::PaletteSelect(stale));
         match &session {
             Session::Empty(empty) => {
                 let palette = empty.palette.as_ref().expect("paleta segue aberta");
@@ -23297,6 +23318,31 @@ mod tests {
             }
             other => panic!("esperava Empty, veio {other:?}"),
         }
+    }
+
+    /// Paleta na tela: a do Início (vazio ou por cima das abas) ou a do
+    /// documento ativo, pelo mesmo critério do app.
+    fn shown_palette(session: &Session) -> Option<&PaletteState> {
+        match session {
+            Session::Empty(empty) => empty.palette.as_ref(),
+            Session::Ready(tabs) => match tabs.home() {
+                Some(home) => home.palette.as_ref(),
+                None => tabs.palette(),
+            },
+            _ => None,
+        }
+    }
+
+    /// Desce o cursor até `index` pela tecla, como o leitor faz.
+    fn navigate_to(session: &mut Session, index: usize) {
+        for _ in 0..index {
+            apply(session, Message::PanelKey(PanelKey::Next));
+        }
+        assert_eq!(
+            shown_palette(session).expect("paleta aberta").selected(),
+            Some(index),
+            "o cursor não chegou na linha {index}"
+        );
     }
 
     /// Enter numa linha que já se diz bloqueada só refoca o campo: sem
@@ -23323,9 +23369,8 @@ mod tests {
             Session::Empty(empty) => blocked_at(empty.palette.as_ref().expect("paleta aberta")),
             other => panic!("esperava Empty, veio {other:?}"),
         };
-        if let Session::Empty(empty) = &mut session {
-            empty.palette.as_mut().expect("paleta aberta").selected = Some(target);
-        }
+        // Cursor desce pela lista como o leitor faz (↑/↓), sem escrever campo.
+        navigate_to(&mut session, target);
         for _ in 0..3 {
             apply(&mut session, Message::PaletteConfirm);
             match &session {
@@ -23359,11 +23404,7 @@ mod tests {
                 ),
                 other => panic!("esperava Ready, veio {other:?}"),
             };
-            if let Session::Ready(tabs) = &mut session {
-                if let Some(palette) = tabs.home.as_mut().and_then(|home| home.palette.as_mut()) {
-                    palette.selected = Some(target);
-                }
-            }
+            navigate_to(&mut session, target);
             for _ in 0..3 {
                 apply(&mut session, Message::PaletteConfirm);
                 let Session::Ready(tabs) = &session else {
