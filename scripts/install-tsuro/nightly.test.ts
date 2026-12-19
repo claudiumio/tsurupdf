@@ -379,6 +379,14 @@ describe("publish do nightly", () => {
       join(artifacts, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-unknown-linux-gnu.tar.xz"),
       "tarball",
     );
+    writeFileSync(
+      join(artifacts, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.deb"),
+      "deb",
+    );
+    writeFileSync(
+      join(artifacts, "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.rpm"),
+      "rpm",
+    );
     return { root: stub.root, artifacts, out, stub };
   }
 
@@ -408,9 +416,11 @@ describe("publish do nightly", () => {
         "TsuruPDF-0.9.1-nightly.20261213.49-aarch64-apple-darwin.dmg",
         "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-pc-windows-msvc-setup.exe",
         "TsuruPDF-0.9.1-nightly.20261213.49-x86_64-unknown-linux-gnu.tar.xz",
+        "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.deb",
+        "TsuruPDF-0.9.1-nightly.20261213.49-x86_64.rpm",
       ]);
       const sums = readFileSync(join(f.out, "SHA256SUMS"), "utf8").trim().split("\n");
-      expect(sums).toHaveLength(3);
+      expect(sums).toHaveLength(5);
 
       const log = readFileSync(f.stub.ghLog, "utf8");
       expect(log).toContain("release create");

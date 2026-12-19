@@ -39,7 +39,7 @@ ARTIFACTS="${1:-$WORKSPACE/artifacts}"
 OUT="${2:-$(mktemp -d)}"
 mkdir -p "$OUT"
 
-find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' \) -not -path '*unsigned*' -exec cp {} "$OUT/" \;
+find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' -o -name '*.deb' -o -name '*.rpm' \) -not -path '*unsigned*' -exec cp {} "$OUT/" \;
 # `nightly-nsis-unsigned` é só a entrada da SignPath e carrega o mesmo nome de
 # arquivo do assinado; copiar por basename deixaria o último do find vencer e
 # poderia publicar o instalador sem assinatura dizendo que está assinado.
@@ -47,6 +47,8 @@ find "$ARTIFACTS" -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.xz' 
 test "$(find "$OUT" -name '*.dmg' | wc -l)" -ge 1
 test "$(find "$OUT" -name '*.exe' | wc -l)" -ge 1
 test "$(find "$OUT" -name '*.tar.xz' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.deb' | wc -l)" -ge 1
+test "$(find "$OUT" -name '*.rpm' | wc -l)" -ge 1
 ( cd "$OUT" && sha256sum * > SHA256SUMS )
 
 NOTES="$(mktemp)"
