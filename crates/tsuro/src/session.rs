@@ -24301,14 +24301,38 @@ mod tests {
             apply(&mut session, Message::GoHome);
             apply(&mut session, Message::TogglePages);
             apply(&mut session, Message::ToggleBookmark);
-            apply(&mut session, Message::ToggleFocusMode);
             let Session::Ready(tabs) = &session else {
                 panic!("esperava Ready");
             };
             let doc = tabs.active();
             assert!(!doc.pages_open, "painel não abre com o Início na tela");
             assert!(doc.bookmarks.is_empty(), "marcador não nasce escondido");
-            assert!(!tabs.focus_active(), "F não entra no foco pelo Início");
+            // O modo foco não tem guarda própria no handler — `set_focus`
+            // já recusa o Início —, então quem carrega a disponibilidade é o
+            // router: sem `Message::ToggleFocusMode` em
+            // `acts_on_active_document` a linha seguiria despachável aqui e o
+            // Enter fecharia a paleta.
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::PaletteQuery("Modo foco".into()));
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            let row = tabs
+                .home()
+                .and_then(|home| home.palette.as_ref())
+                .expect("paleta do Início aberta")
+                .selected_item()
+                .expect("linha do modo foco");
+            assert_eq!(row.title(), "Modo foco");
+            assert!(row.blocked(), "no Início a linha espera um documento");
+            apply(&mut session, Message::PaletteConfirm);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            assert!(
+                tabs.home().is_some_and(|home| home.palette.is_some()),
+                "comando de documento não despacha no Início"
+            );
         });
     }
 
