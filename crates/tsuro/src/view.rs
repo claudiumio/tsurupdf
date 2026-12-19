@@ -2976,16 +2976,21 @@ fn bookmark_note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             background: Some(Background::Color(kiri::scrim())),
             ..container::Style::default()
         });
-    let card = container(mouse_area(bookmark_note_card(draft, t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
+    let page_label = ready.page_title(draft.page);
+    let card =
+        container(mouse_area(bookmark_note_card(draft, page_label, t)).on_press(Message::PrintNop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
     stack![mouse_area(dim).on_press(Message::BookmarkNoteCancel), card,].into()
 }
 
-fn bookmark_note_card(draft: &BookmarkNoteDraft, t: Tokens) -> Element<'_, Message> {
-    let page = draft.page.index() + 1;
+fn bookmark_note_card(
+    draft: &BookmarkNoteDraft,
+    page_label: String,
+    t: Tokens,
+) -> Element<'_, Message> {
     // Sem marcador, salvar vazio não cria nada: o botão só vale com texto.
     let can_save = draft.existed || !draft.text.trim().is_empty();
     let input = text_input(
@@ -3002,11 +3007,14 @@ fn bookmark_note_card(draft: &BookmarkNoteDraft, t: Tokens) -> Element<'_, Messa
     .width(Length::Fill);
     container(
         column![
-            text(t.lang.pick("NOTA DO MARCADOR", "BOOKMARK NOTE"))
-                .size(10)
-                .color(t.muted),
-            text(format!("{} {page}", t.lang.pick("Página", "Page")))
-                .size(12)
+            styled(
+                t.lang.pick("Nota do marcador", "Bookmark note"),
+                kiri::TextKind::Title3,
+                true,
+                t.ink,
+            ),
+            text(format!("{} {page_label}", t.lang.pick("Página", "Page")))
+                .size(13)
                 .color(t.muted),
             input,
             row![
@@ -3021,7 +3029,7 @@ fn bookmark_note_card(draft: &BookmarkNoteDraft, t: Tokens) -> Element<'_, Messa
             .spacing(8)
             .align_y(Alignment::Center),
         ]
-        .spacing(10),
+        .spacing(12),
     )
     .width(Length::Fixed(440.0))
     .padding(16)
