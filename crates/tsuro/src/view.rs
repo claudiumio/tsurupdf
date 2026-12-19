@@ -2390,12 +2390,19 @@ struct PrintLayout {
     preview: bool,
 }
 
-fn print_layout(viewport: Viewport, aspect: f32) -> PrintLayout {
+/// Linha «Aberto em …»: 14 px de texto mais o respiro da coluna do cartão.
+const PRINT_TEMP_ROW_H: f32 = 18.0 + PRINT_GAP;
+/// Faixa do banner de erro: ícone de 14 px, `Padding::from([8, 10])` e o fio de
+/// 1 px dos dois lados, mais o respiro da coluna.
+const PRINT_BANNER_H: f32 = 14.0 + 2.0 * 8.0 + 2.0 + PRINT_GAP;
+
+fn print_layout(viewport: Viewport, aspect: f32, chrome_extra: f32) -> PrintLayout {
     let card_w = (viewport.width - 2.0 * PRINT_MARGIN).clamp(PRINT_CARD_MIN_W, PRINT_CARD_W);
     let inner_w = card_w - 2.0 * PRINT_CARD_PAD;
     // Espaço que a janela oferece ao corpo. Não é o corpo: uma janela alta não
     // deve esticar o cartão além do conteúdo.
-    let available = (viewport.height - 2.0 * PRINT_MARGIN - PRINT_CHROME_H).max(PRINT_BODY_MIN_H);
+    let available = (viewport.height - 2.0 * PRINT_MARGIN - PRINT_CHROME_H - chrome_extra)
+        .max(PRINT_BODY_MIN_H);
     let aspect = if aspect.is_finite() {
         aspect.clamp(0.3, 3.0)
     } else {
@@ -2444,7 +2451,13 @@ fn print_layer<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Elem
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::ClosePrintDialog), card,].into()
+    let mut layer = stack![mouse_area(dim).on_press(Message::ClosePrintDialog), card];
+    // O aviso do temporário mora na mesma pilha do diálogo, e por cima dele:
+    // a geometria do cartão de impressão não muda com o aviso aberto (#145).
+    if dialog.confirm_temp_file {
+        layer = layer.push(print_temp_file_layer(t));
+    }
+    layer.into()
 }
 
 fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Element<'a, Message> {
@@ -2453,7 +2466,6 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     let pages = dialog.preview_pages(count, current);
     let at = dialog.preview.min(pages.len().saturating_sub(1));
     let media = ready.media(pages.get(at).copied().unwrap_or(current));
-    let layout = print_layout(ready.viewport(), media.width / media.height.max(0.01));
     let selection = dialog.selection(count, current);
     let range_error = selection.as_ref().err().cloned();
     // Intervalo inválido fala na linha do próprio intervalo; o banner do rodapé
@@ -2463,6 +2475,21 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     } else {
         dialog.error.clone()
     };
+    // Banner e caminho moram dentro do cartão: entram no orçamento do chrome,
+    // senão o cartão passa da janela baixa quando os dois aparecem juntos
+    // (envio falhou depois de «Abrir PDF» ter aberto).
+    let mut chrome_extra = 0.0;
+    if banner.is_some() {
+        chrome_extra += PRINT_BANNER_H;
+    }
+    if dialog.opened_temp_file.is_some() {
+        chrome_extra += PRINT_TEMP_ROW_H;
+    }
+    let layout = print_layout(
+        ready.viewport(),
+        media.width / media.height.max(0.01),
+        chrome_extra,
+    );
 
     let header = row![
         column![
@@ -2538,6 +2565,16 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
     if let Some(message) = banner {
         col = col.push(print_banner(&message, t));
     }
+    // O nome do temporário não carrega o documento (#145): é esta linha que
+    // diz ao usuário qual arquivo apagar.
+    if let Some(path) = dialog.opened_temp_file.as_deref() {
+        col = col.push(styled(
+            format!("{} {path}", t.lang.pick("Aberto em", "Opened at")),
+            kiri::TextKind::Callout,
+            false,
+            t.muted,
+        ));
+    }
     // Sem impressora, intervalo inválido ou marcações a caminho o botão não
     // age: o erro fica na linha do intervalo e a rota «Abrir PDF» continua
     // aberta (com as marcações, ela também espera a mesma origem da prévia).
@@ -2555,6 +2592,71 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
         .padding(PRINT_CARD_PAD)
         .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
         .into()
+}
+
+/// Aviso antes de gravar o temporário de «Abrir PDF» (#145): o arquivo não
+/// herda a proteção do documento e não tem descarte garantido, então a rota
+/// só grava depois da confirmação — mesmo padrão do aviso de assinado.
+fn print_temp_file_layer(t: Tokens) -> Element<'static, Message> {
+    let dim = container(Space::new().width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(kiri::scrim())),
+            ..container::Style::default()
+        });
+    let card = container(mouse_area(print_temp_file_card(t)).on_press(Message::PrintNop))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+    stack![
+        mouse_area(dim).on_press(Message::PrintOpenPdfCancelled),
+        card,
+    ]
+    .into()
+}
+
+fn print_temp_file_card(t: Tokens) -> Element<'static, Message> {
+    container(
+        column![
+            text(t.lang.pick(
+                "Arquivo temporário sem proteção",
+                "Unprotected temporary file"
+            ))
+            .size(16),
+            text(t.lang.pick(
+                "«Abrir PDF» grava a seleção numa pasta temporária do sistema e a entrega ao \
+                 visualizador. O arquivo não herda a proteção do documento e fica lá até ser \
+                 apagado — o caminho aparece aqui depois de abrir; apague a pasta inteira para \
+                 remover o arquivo.",
+                "“Open PDF” writes the selection to a system temporary folder and hands it to your \
+                 viewer. The file does not inherit the document's protection and stays there \
+                 until deleted — the path appears here once it opens; delete the whole folder to \
+                 remove the file.",
+            ))
+            .size(13),
+            row![
+                Space::new().width(Length::Fill),
+                crate::ui::action::ghost(t, text(t.lang.pick("Cancelar", "Cancel")).size(13))
+                    .on_press(Message::PrintOpenPdfCancelled)
+                    .view(),
+                crate::ui::action::primary(
+                    t,
+                    text(t.lang.pick("Abrir mesmo assim", "Open anyway")).size(13)
+                )
+                .on_press(Message::PrintOpenPdf)
+                .view(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fixed(440.0))
+    .padding(16)
+    .style(crate::ui::card::style(t, crate::ui::card::Surface::Sheet))
+    .into()
 }
 
 /// Prévia: folha sobre a mesa, setas e a posição dentro do que será impresso.
@@ -7244,12 +7346,13 @@ mod tests {
         swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge, update_badge_parts,
         update_badge_width, SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP,
         ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W,
-        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD,
-        PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP,
-        PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
-        SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP,
-        SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
-        SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
+        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_BANNER_H, PRINT_CARD_MIN_W,
+        PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W,
+        PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET,
+        PRINT_PREVIEW_MIN_W, PRINT_TEMP_ROW_H, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
+        SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H,
+        SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD,
+        SETTINGS_ROW_TALL_H, SETTINGS_SEG_TRACK_PAD,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -8169,6 +8272,7 @@ mod tests {
                 height: 900.0,
             },
             a4,
+            0.0,
         );
         assert_eq!(wide.card_w, PRINT_CARD_W);
         assert!(wide.preview);
@@ -8181,7 +8285,7 @@ mod tests {
             (900.0, 620.0),
             (760.0, 560.0),
         ] {
-            let layout = print_layout(Viewport { width, height }, a4);
+            let layout = print_layout(Viewport { width, height }, a4, 0.0);
             assert!(
                 layout.card_w <= width - 2.0 * PRINT_MARGIN,
                 "{width}x{height}: cartão {layout:?}"
@@ -8207,6 +8311,7 @@ mod tests {
                 height: 600.0,
             },
             a4,
+            0.0,
         );
         assert!(narrow.card_w >= PRINT_CARD_MIN_W);
         assert!(narrow.preview, "prévia sobrevive a 620: {narrow:?}");
@@ -8219,9 +8324,30 @@ mod tests {
                 height: 500.0,
             },
             a4,
+            0.0,
         );
         assert!(short.body_h < PRINT_CONTROLS_H, "{short:?}");
         assert!(PRINT_CHROME_H + short.body_h <= 500.0 - 2.0 * PRINT_MARGIN + 0.01);
+    }
+
+    /// Banner de erro e linha do caminho cabem no cartão até em janela baixa:
+    /// os dois aparecem juntos quando o envio falha depois de «Abrir PDF».
+    #[test]
+    fn print_layout_saves_room_for_banner_and_path() {
+        let a4 = 0.707;
+        let extra = PRINT_BANNER_H + PRINT_TEMP_ROW_H;
+        for (width, height) in [(1024.0, 500.0), (900.0, 560.0), (780.0, 620.0)] {
+            let plain = print_layout(Viewport { width, height }, a4, 0.0);
+            let busy = print_layout(Viewport { width, height }, a4, extra);
+            assert!(
+                busy.body_h <= plain.body_h,
+                "{width}x{height}: {busy:?} vs {plain:?}"
+            );
+            assert!(
+                PRINT_CHROME_H + extra + busy.body_h <= height - 2.0 * PRINT_MARGIN + 0.01,
+                "{width}x{height}: {busy:?}"
+            );
+        }
     }
 
     /// Janela alta não estica o cartão: o corpo para na coluna mais alta.
@@ -8234,6 +8360,7 @@ mod tests {
                 height: 1400.0,
             },
             a4,
+            0.0,
         );
         let normal = print_layout(
             Viewport {
@@ -8241,6 +8368,7 @@ mod tests {
                 height: 900.0,
             },
             a4,
+            0.0,
         );
         assert_eq!(tall.body_h, normal.body_h, "{tall:?} vs {normal:?}");
         assert!(tall.page_h <= PRINT_PAGE_MAX_H + 0.01, "{tall:?}");
@@ -8258,7 +8386,7 @@ mod tests {
     fn print_layout_drops_the_preview_below_the_useful_floor() {
         let a4 = 0.707;
         for (width, height) in [(1040.0, 807.0), (900.0, 620.0), (780.0, 600.0)] {
-            let layout = print_layout(Viewport { width, height }, a4);
+            let layout = print_layout(Viewport { width, height }, a4, 0.0);
             assert!(layout.preview, "{width}x{height}: {layout:?}");
             assert!(
                 layout.page_w >= PRINT_PREVIEW_MIN_W,
@@ -8266,7 +8394,7 @@ mod tests {
             );
         }
         for (width, height) in [(1024.0, 500.0), (1040.0, 540.0)] {
-            let layout = print_layout(Viewport { width, height }, a4);
+            let layout = print_layout(Viewport { width, height }, a4, 0.0);
             assert!(!layout.preview, "{width}x{height}: {layout:?}");
             assert_eq!(layout.page_w, 0.0, "{width}x{height}: {layout:?}");
             assert!(
