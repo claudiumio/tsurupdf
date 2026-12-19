@@ -1190,7 +1190,9 @@ pub(crate) struct StoredAnnotation {
 }
 
 #[cfg(test)]
-/// Lê as anotações de uma página do documento vivo, em ordem de criação.
+/// Lê as anotações de uma página do documento vivo, em ordem de criação, no
+/// espaço **do arquivo** (sem `/Rotate`): é o que prova onde o `/QuadPoints`
+/// caiu, independente da conta que a sessão faz para desenhar.
 /// Tipos que o `save_copy_from_doc` nunca grava são ignorados.
 fn annotations_from_doc(
     document: &PdfDocument<'_>,
@@ -1202,9 +1204,6 @@ fn annotations_from_doc(
         .get(page_index(page)?)
         .map_err(read_error)?;
     let annotations = pdf_page.annotations();
-    // Leitura na mesma convenção da escrita (`save_copy`): o arquivo fica sem
-    // o `/Rotate`, a sessão trabalha com a página como ela aparece.
-    let (quarters, unrotated) = page_turn(&pdf_page);
     let mut out = Vec::with_capacity(annotations.len());
     for index in 0..annotations.len() {
         let annotation = annotations.get(index).map_err(read_error)?;
@@ -1219,34 +1218,23 @@ fn annotations_from_doc(
         let mut quads = Vec::with_capacity(points.len());
         for point in 0..points.len() {
             let quad = points.get(point).map_err(read_error)?;
-            quads.push(turned_quad(
-                Quad::from_rect(
-                    quad.left().value,
-                    quad.bottom().value,
-                    quad.right().value,
-                    quad.top().value,
-                ),
-                quarters,
-                unrotated,
+            quads.push(Quad::from_rect(
+                quad.left().value,
+                quad.bottom().value,
+                quad.right().value,
+                quad.top().value,
             ));
         }
         let rect = annotation.bounds().map_err(read_error)?;
-        let [left, bottom] = turned_point(
-            [rect.left().value, rect.bottom().value],
-            quarters,
-            unrotated,
-        );
-        let [right, top] =
-            turned_point([rect.right().value, rect.top().value], quarters, unrotated);
         out.push(StoredAnnotation {
             kind,
             quads,
             text: annotation.contents().unwrap_or_default(),
             bounds: (
-                left.min(right),
-                bottom.min(top),
-                left.max(right),
-                bottom.max(top),
+                rect.left().value,
+                rect.bottom().value,
+                rect.right().value,
+                rect.top().value,
             ),
         });
     }
@@ -1949,31 +1937,44 @@ mod tests {
             .find(|a| a.kind == AnnotKind::Highlight)
             .expect("destaque salvo");
         assert_eq!(highlight.quads.len(), quads.len());
-        for (got, want) in highlight.quads.iter().zip(&quads) {
-            let (gx0, gy0, gx1, gy1) = quad_bounds(got);
-            let (wx0, wy0, wx1, wy1) = quad_bounds(want);
-            for (got, want) in [(gx0, wx0), (gy0, wy0), (gx1, wx1), (gy1, wy1)] {
-                assert!(
-                    (got - want).abs() < 0.5,
-                    "destaque saiu do texto: {got} contra {want}"
-                );
-            }
+        // O esperado é a caixa do texto no PDF gerado (x = 80, baselines
+        // 760/742/724, 12 pt), não uma conta feita com a mesma transformação
+        // que a produção usa: o que se prova é que o `/QuadPoints` gravado
+        // continua no espaço do arquivo.
+        for quad in &highlight.quads {
+            let (x0, y0, x1, y1) = quad_bounds(quad);
+            assert!(
+                (70.0..=260.0).contains(&x0) && (70.0..=260.0).contains(&x1),
+                "destaque fora da coluna do texto: x {x0}..{x1}"
+            );
+            assert!(
+                (700.0..=790.0).contains(&y0) && (700.0..=790.0).contains(&y1),
+                "destaque fora das linhas do texto: y {y0}..{y1}"
+            );
         }
+        // E o giro aconteceu: a sessão vê a página deitada (x ≈ 721..769), o
+        // arquivo guarda as coordenadas em pé — se alguém "consertasse" a
+        // escrita gravando o quad da sessão, esta asserção cairia.
+        let (sx0, _, _, _) = quad_bounds(&first);
+        let (fx0, _, _, _) = quad_bounds(&highlight.quads[0]);
+        assert!(
+            (sx0 - fx0).abs() > 100.0,
+            "o arquivo recebeu coordenada de tela: sessão {sx0}, arquivo {fx0}"
+        );
         let note = stored
             .iter()
             .find(|a| a.kind == AnnotKind::Note)
             .expect("nota salva");
-        // O marcador é um canto do quadrado da nota: com a página girada ele
-        // deixa de ser o canto inferior esquerdo, mas continua dentro do `/Rect`.
-        let [marker_x, marker_y] = crate::session::derived_marker_pt(&[first]);
-        let inside = note.bounds.0 - 1.0 <= marker_x
-            && marker_x <= note.bounds.2 + 1.0
-            && note.bounds.1 - 1.0 <= marker_y
-            && marker_y <= note.bounds.3 + 1.0;
+        // A nota é um quadrado de 20 pt ancorado no primeiro glifo: no arquivo
+        // ele tem de continuar sobre as linhas do texto, que ficam em
+        // x 80..260 / y 721..769 (o quadrado pode passar 20 pt da borda).
+        let (nx0, ny0, nx1, ny1) = note.bounds;
         assert!(
-            inside,
-            "nota saiu do glifo: {marker_x},{marker_y} fora de {:?}",
-            note.bounds
+            (60.0..=280.0).contains(&nx0)
+                && (60.0..=280.0).contains(&nx1)
+                && (700.0..=790.0).contains(&ny0)
+                && (700.0..=790.0).contains(&ny1),
+            "nota fora do texto no arquivo: {nx0},{ny0}..{nx1},{ny1}"
         );
     }
 
