@@ -4601,7 +4601,13 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     } else {
         for (i, item) in palette.items().iter().enumerate() {
             let selected = Some(i) == palette.selected();
-            let mut titlecol = column![text(palette_title(item)).size(13)].spacing(1);
+            // Ação fora de contexto: o nome é conteúdo e continua legível em
+            // `muted`; o glifo perde o acento e vai a `faint`, e o botão fica
+            // sem `on_press` — clicar não despacha, só Enter revalida.
+            let title_ink = if item.blocked() { t.muted } else { t.ink };
+            let glyph_ink = if item.blocked() { t.faint } else { t.accent };
+            let mut titlecol =
+                column![text(palette_title(item)).size(13).color(title_ink)].spacing(1);
             // Segunda linha só com hint; sem isso a linha fica compacta.
             if let Some(sub) = item.subtitle() {
                 let one_line = sub.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -4609,23 +4615,24 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
                     titlecol = titlecol.push(text(one_line).size(11).color(t.muted));
                 }
             }
-            rows = rows.push(
-                button(
-                    row![
-                        kiri::ori_icon(item.icon(), 16.0, t.accent),
-                        titlecol,
-                        Space::new().width(Length::Fill),
-                        text((i + 1).to_string()).size(11).color(t.muted),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-                )
+            let row = row![
+                kiri::ori_icon(item.icon(), 16.0, glyph_ink),
+                titlecol,
+                Space::new().width(Length::Fill),
+                text((i + 1).to_string()).size(11).color(title_ink),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+            let entry = button(row)
                 .width(Length::Fill)
                 .padding(Padding::from([8, 10]))
-                .style(kiri::panel_seg_style(t, selected))
-                .on_press(Message::PaletteSelect(i)),
-            );
+                .style(kiri::panel_seg_style(t, selected));
+            rows = rows.push(if item.blocked() {
+                entry
+            } else {
+                entry.on_press(Message::PaletteSelect(i))
+            });
         }
     }
     let list = container(
@@ -4640,6 +4647,10 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
     let mut card = column![];
     if let Some(scope) = palette.scope() {
         card = card.push(text(scope.label(t.lang)).size(11).color(t.muted));
+    }
+    // O motivo das linhas bloqueadas vale para todas: uma linha, não doze.
+    if let Some(note) = palette.blocked_note() {
+        card = card.push(text(note).size(11).color(t.muted));
     }
     container(card.push(query).push(list).spacing(8))
         .width(Length::Fixed(560.0))
