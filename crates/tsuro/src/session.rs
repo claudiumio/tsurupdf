@@ -2493,7 +2493,7 @@ impl Tabs {
     /// não passa por evento de resize.
     fn push(&mut self, mut ready: Ready) {
         ready.viewport = self.active().viewport;
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         self.pending = None;
         self.open_error = None;
         self.home = None;
@@ -2519,7 +2519,7 @@ impl Tabs {
     /// motor dele). O foco vai para a vizinha da direita — ou para a última,
     /// quando a fechada era a do fim. A última aba é do chamador.
     fn remove(&mut self, index: usize) -> Ready {
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         let gone = self.docs.remove(index);
         self.retired_gen = self.retired_gen.max(gone.open_gen);
         if index < self.active {
@@ -2536,7 +2536,11 @@ impl Tabs {
             self.set_home(None);
         }
         if index < self.docs.len() && index != self.active {
+            // No modo foco a aba ativa decide se a barra de estado fica (aviso
+            // de assinatura): trocar de aba ajusta o painel, não espera resize.
+            let before = self.chrome_total();
             self.active = index;
+            self.sync_chrome(before);
             self.retarget_palette();
         }
     }
@@ -2547,7 +2551,9 @@ impl Tabs {
         let len = self.docs.len() as i32;
         let next = (self.active as i32 + step).rem_euclid(len) as usize;
         if next != self.active {
+            let before = self.chrome_total();
             self.active = next;
+            self.sync_chrome(before);
             self.retarget_palette();
         }
     }
@@ -2555,27 +2561,24 @@ impl Tabs {
     /// Troca o Início (por cima das abas ou saindo dele). A faixa de abas
     /// depende disso além da contagem, então o painel se ajusta aqui.
     fn set_home(&mut self, home: Option<EmptyState>) {
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         self.home = home;
         self.sync_chrome(before);
     }
 
-    /// Linhas do chrome que o estado desenha: as do leitor (comando e estado),
-    /// o progresso e a faixa de abas. No modo foco só fica a barra de estado
-    /// com aviso crítico (issue #153).
-    fn chrome_rows(&self) -> f32 {
-        if self.focus_hides_chrome() {
-            return crate::view::focus_rows(self.active()).height();
-        }
-        crate::view::chrome_rows(self.home.is_none(), self.strip_visible()).height()
+    /// Altura total do chrome no estado atual: barra, linhas, respiro e
+    /// moldura. É o delta que o painel leva, não `chrome_rows` — com o modo
+    /// foco ligado a barra também entra e sai, e os ~50 px dela ficariam fora.
+    fn chrome_total(&self) -> f32 {
+        crate::view::tabs_chrome_height(self)
     }
 
-    /// O painel perde a altura das linhas que entram e ganha a das que saem,
+    /// O painel perde a altura do chrome que entra e ganha a do que sai,
     /// quando isso muda sem resize: 2+ abas, o Início por cima, documento na
-    /// frente. O delta sai do chrome inteiro, não só da faixa, senão o
-    /// progresso de 6 px fica de fora.
+    /// frente, aba ativa com aviso de assinatura. O delta sai do chrome
+    /// inteiro, não só das linhas, senão a barra e o progresso ficam de fora.
     fn sync_chrome(&mut self, before: f32) {
-        self.shift_pane(before - self.chrome_rows());
+        self.shift_pane(before - self.chrome_total());
     }
 
     /// Move a altura útil de todas as abas por `delta` (positivo = o painel
@@ -13757,6 +13760,134 @@ mod tests {
         assert!(
             !focus_on(&session),
             "o Esc que fecha o rascunho devolve o chrome"
+        );
+    }
+
+    /// Com o modo foco ligado, abrir o Início troca o chrome de foco pelo do
+    /// leitor inteiro — barra e respiro voltam para a coluna. O painel tem que
+    /// acompanhar o total, não só as linhas: é o que `chrome_total` garante.
+    #[test]
+    fn the_panel_follows_the_whole_chrome_when_home_opens_in_focus_mode() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            let window = 768.0;
+            fit_to_window(&mut session, 1024.0, window);
+            apply(&mut session, Message::ToggleFocusMode);
+            assert!(focus_on(&session));
+
+            apply(&mut session, Message::GoHome);
+            assert_eq!(
+                pane_height(&session),
+                window - crate::view::chrome_height(&session),
+                "o Início traz a barra de volta e o painel paga por ela"
+            );
+
+            apply(&mut session, Message::SelectTab(0));
+            assert_eq!(
+                pane_height(&session),
+                window - crate::view::chrome_height(&session),
+                "e o caminho de volta também acerta"
+            );
+        });
+    }
+
+    /// No modo foco a aba ativa decide se a linha de status crítica fica:
+    /// trocar de aba ajusta o painel na hora, sem esperar resize.
+    #[test]
+    fn switching_to_a_tab_with_a_signature_warning_resizes_the_panel() {
+        let signed = || {
+            let mut ready = tool_ready();
+            let mut sig = one_signature();
+            sig.status = tsuro_sign::SignatureStatus::DocumentModified;
+            sig.byte_range = Some([0, 100, 900, 100]);
+            sig.digest_algorithm = Some("SHA-256".into());
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: vec![sig],
+            });
+            ready
+        };
+        let mut clean = tool_ready();
+        clean.signatures = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: Vec::new(),
+        });
+
+        let mut tabs = Tabs::single(clean);
+        tabs.set_viewport(Viewport {
+            width: 1024.0,
+            height: 600.0,
+        });
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::ToggleFocusMode);
+        let clean_height = pane_height(&session);
+
+        // A aba com aviso entra pela mesma porta do app, e vira a ativa.
+        let Session::Ready(mut tabs) = session else {
+            panic!("sem abas")
+        };
+        tabs.push(signed());
+        let session = Session::Ready(tabs);
+        assert_eq!(
+            pane_height(&session),
+            clean_height - crate::kiri::STATUS_HEIGHT,
+            "a linha de aviso sai do painel, não da janela"
+        );
+    }
+
+    /// Assinatura alterada vira FALHA no selo: é o aviso que não pode sumir,
+    /// então a barra de estado fica no modo foco — a mesma régua do selo, que
+    /// já usa a pior verificação. Sem assinatura nada a avisar, a linha sai.
+    #[test]
+    fn focus_mode_keeps_the_status_bar_for_an_altered_signature() {
+        let signed = |status: tsuro_sign::SignatureStatus, byte_range: Option<[i64; 4]>| {
+            let mut ready = tool_ready();
+            let mut sig = one_signature();
+            sig.status = status;
+            sig.byte_range = byte_range;
+            sig.digest_algorithm = Some("SHA-256".into());
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: vec![sig],
+            });
+            ready
+        };
+        let unsigned = || {
+            let mut ready = tool_ready();
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: Vec::new(),
+            });
+            ready
+        };
+
+        let mut altered = Session::Ready(Tabs::single(signed(
+            tsuro_sign::SignatureStatus::DocumentModified,
+            Some([0, 100, 900, 100]),
+        )));
+        fit_to_window(&mut altered, 1024.0, 768.0);
+        apply(&mut altered, Message::ToggleFocusMode);
+        assert!(focus_on(&altered));
+        assert!(
+            crate::view::focus_status(active_ready(&altered)),
+            "a FALHA da assinatura não pode sumir com o chrome"
+        );
+
+        let mut clean = Session::Ready(Tabs::single(unsigned()));
+        fit_to_window(&mut clean, 1024.0, 768.0);
+        apply(&mut clean, Message::ToggleFocusMode);
+        assert!(!crate::view::focus_status(active_ready(&clean)));
+        assert_eq!(
+            pane_height(&clean) - pane_height(&altered),
+            crate::kiri::STATUS_HEIGHT,
+            "o aviso custa a linha de status, não o chrome todo"
         );
     }
 

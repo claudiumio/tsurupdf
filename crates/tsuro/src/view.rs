@@ -194,7 +194,7 @@ pub(crate) fn focus_top_inset() -> f32 {
 }
 
 /// Linhas que o modo foco ainda desenha. A barra de estado só fica quando
-/// carrega um aviso crítico: assinatura ilegível é falha, não adorno que pode
+/// carrega um aviso de assinatura: falha ou atenção não são adorno que pode
 /// sumir com o resto do chrome.
 pub(crate) fn focus_rows(ready: &Ready) -> ChromeRows {
     ChromeRows {
@@ -207,9 +207,31 @@ pub(crate) fn focus_rows(ready: &Ready) -> ChromeRows {
     }
 }
 
-/// A barra de estado do modo foco carrega aviso que não pode desaparecer?
+/// A barra de estado do modo foco carrega aviso que não pode desaparecer? Vale
+/// para qualquer severidade que o selo pinte fora do verde — assinatura
+/// alterada (`Failure`), atenção e parse ilegível. É a mesma régua do selo,
+/// que já usa a pior verificação; sem assinatura não há aviso.
 pub(crate) fn focus_status(ready: &Ready) -> bool {
-    matches!(ready.signatures, Signatures::Unreadable { .. })
+    match &ready.signatures {
+        Signatures::Unreadable { .. } => true,
+        Signatures::Read(analysis) => analysis
+            .signatures
+            .iter()
+            .flat_map(|sig| sig_rows(sig, ready.lang))
+            .any(|row| row.severity != CheckSeverity::Passed),
+    }
+}
+
+/// Altura do chrome de uma janela com documento na frente, no estado atual das
+/// abas: barra, linhas, respiro e moldura. Fonte única de `chrome_height` e do
+/// delta que o painel leva quando o chrome muda sem resize.
+pub(crate) fn tabs_chrome_height(tabs: &Tabs) -> f32 {
+    if tabs.focus_hides_chrome() {
+        return frame_top() + focus_rows(tabs.active()).height() + ROOT_PAD;
+    }
+    let reader = tabs.home().is_none();
+    let strip = tabs.strip_visible();
+    panel_top(reader, strip) + chrome_rows(reader, strip).below + ROOT_PAD
 }
 
 /// Altura do chrome de uma janela com documento na frente, com ou sem faixa de
@@ -228,15 +250,10 @@ pub(crate) fn reader_chrome_height(ready: &Ready, strip: bool, focus: bool) -> f
 /// painel.
 pub fn chrome_height(session: &Session) -> f32 {
     if let Session::Ready(tabs) = session {
-        if tabs.focus_hides_chrome() {
-            return frame_top() + focus_rows(tabs.active()).height() + ROOT_PAD;
-        }
+        return tabs_chrome_height(tabs);
     }
-    let (reader, strip) = match session {
-        Session::Ready(tabs) => (tabs.home().is_none(), tabs.strip_visible()),
-        _ => (false, false),
-    };
-    panel_top(reader, strip) + chrome_rows(reader, strip).below + ROOT_PAD
+    // Carregando ou com erro não há linha de leitor: só a barra e a moldura.
+    panel_top(false, false) + ROOT_PAD
 }
 
 /// Altura da faixa de abas (issue #40), reservada só com 2+ documentos.
@@ -526,6 +543,26 @@ fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     .into()
 }
 
+/// Coluna do chrome que volta no modo foco: o respiro dos semáforos, a barra,
+/// a faixa de comandos, o progresso, a faixa de abas e o respiro do painel.
+/// Uma expressão só, usada pela barra e pela altura dela — duas cópias foi o
+/// que desalinhou o `41d9772`.
+fn focus_bar_column<'a>(
+    session: &'a Session,
+    tabs: &'a Tabs,
+    t: Tokens,
+) -> iced::widget::Column<'a, Message> {
+    let mut col = column![].spacing(0);
+    col = col.push(drag_band_of(focus_top_inset()));
+    col = col.push(topbar(session, t));
+    col = col.push(command_row(tabs, t));
+    col = col.push(progress(tabs, t));
+    if tabs.strip_visible() {
+        col = col.push(tab_strip(tabs, t));
+    }
+    col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)))
+}
+
 /// Altura do chrome que volta no modo foco — o que `focus_bar` desenha, com a
 /// moldura da janela incluída. É também a faixa do topo que devolve o chrome,
 /// então o ponteiro não precisa de pontaria: mesma moldura, mesma barra.
@@ -565,18 +602,9 @@ fn focus_zone(tabs: &Tabs) -> Element<'_, Message> {
 /// que faz a barra que volta cair no mesmo eixo da barra de sempre e do cartão
 /// do ⋯. O fundo pinta a moldura toda, então não sobra fresta de folha no topo.
 fn focus_bar<'a>(session: &'a Session, tabs: &'a Tabs, t: Tokens) -> Element<'a, Message> {
-    let mut col = column![].spacing(0);
-    col = col.push(drag_band_of(focus_top_inset()));
-    col = col.push(topbar(session, t));
-    col = col.push(command_row(tabs, t));
-    col = col.push(progress(tabs, t));
-    if tabs.strip_visible() {
-        col = col.push(tab_strip(tabs, t));
-    }
-    col = col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)));
     container(
         mouse_area(
-            container(col)
+            container(focus_bar_column(session, tabs, t))
                 .width(Length::Fill)
                 .padding(Padding {
                     top: frame_top(),
