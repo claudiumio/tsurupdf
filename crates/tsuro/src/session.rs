@@ -222,22 +222,17 @@ impl OpenSource {
     /// cancelamento de falha, então a escolha do seletor e a resposta de "não
     /// há nenhum" vivem aqui — fora da thread da UI, porque `file_picker`
     /// pergunta ao bus.
-    pub fn pick_file() -> impl Future<Output = PickOutcome> + Send {
-        async move {
-            match Self::file_picker() {
-                FilePicker::Missing => PickOutcome::NoPicker,
-                #[cfg(target_os = "linux")]
-                FilePicker::Zenity => match Self::pick_file_zenity().await {
-                    Some(source) => PickOutcome::Picked(source),
-                    None => PickOutcome::Cancelled,
-                },
-                #[cfg(not(target_os = "linux"))]
-                FilePicker::Zenity => PickOutcome::NoPicker,
-                FilePicker::Portal => match Self::pick_file_async().await {
-                    Some(source) => PickOutcome::Picked(source),
-                    None => PickOutcome::Cancelled,
-                },
-            }
+    pub async fn pick_file() -> PickOutcome {
+        match Self::file_picker() {
+            FilePicker::Missing => PickOutcome::NoPicker,
+            #[cfg(target_os = "linux")]
+            FilePicker::Zenity => zenity_to_pick(Self::pick_file_zenity().await),
+            #[cfg(not(target_os = "linux"))]
+            FilePicker::Zenity => PickOutcome::NoPicker,
+            FilePicker::Portal => match Self::pick_file_async().await {
+                Some(source) => PickOutcome::Picked(source),
+                None => PickOutcome::Cancelled,
+            },
         }
     }
 
@@ -246,10 +241,10 @@ impl OpenSource {
     /// diálogo fica aberto por minutos, então roda em thread própria: prender
     /// o executor do iced ali pararia os tiques da sessão.
     #[cfg(target_os = "linux")]
-    pub fn pick_file_zenity() -> impl Future<Output = Option<Self>> + Send {
+    pub async fn pick_file_zenity() -> ZenityOutcome {
         let (done, wait) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let picked = std::process::Command::new("zenity")
+            let outcome = match std::process::Command::new("zenity")
                 .args([
                     "--no-markup",
                     "--file-selection",
@@ -257,13 +252,13 @@ impl OpenSource {
                     "PDF | *.pdf",
                 ])
                 .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()));
-            let picked = picked.filter(|path| !path.as_os_str().is_empty());
-            let _ = done.send(picked);
+            {
+                Ok(out) => zenity_outcome(out.status.code(), &out.stdout, &out.stderr),
+                Err(_) => ZenityOutcome::Failed,
+            };
+            let _ = done.send(outcome);
         });
-        async move { wait.await.ok().flatten().map(OpenSource::Path) }
+        wait.await.unwrap_or(ZenityOutcome::Failed)
     }
 
     /// Quem abre o seletor neste ambiente. Fora do Linux o seletor é do
@@ -282,7 +277,12 @@ impl OpenSource {
                     // não dá para saber qual o portal vai escolher — e o
                     // escolhido morto responde erro 2, que o rfd achat em
                     // `None` (TSUR-164). Sem presunção, o zenity assume.
-                    !impls.is_empty() && impls.iter().all(|name| names.contains(name)),
+                    // Registrado é vivo; declarado só sobe se a ativação
+                    // provar que ele existe e responde.
+                    !impls.is_empty()
+                        && impls
+                            .iter()
+                            .all(|name| names.contains(name) || Self::gdbus_start_service(name)),
                 ),
                 // Sem `gdbus`, a resposta sai dos arquivos de serviço.
                 None => (
@@ -332,35 +332,28 @@ impl OpenSource {
         names
     }
 
-    /// Nomes que o bus de sessão conhece: registrados agora (`ListNames`) ou
-    /// ativáveis por arquivo de serviço (`ListActivatableNames`). É a fonte da
-    /// verdade sobre "esse backend existe?" — os diretórios que o dbus-daemon
-    /// varre mudam entre distros (libdir, `/usr/local/share`) e não são nossos
-    /// para adivinhar.
+    /// Nomes registrados no bus de sessão agora (`ListNames`). É a fonte da
+    /// verdade sobre "esse backend está vivo?" — os diretórios que o
+    /// dbus-daemon varre mudam entre distros (libdir, `/usr/local/share`) e não
+    /// são nossos para adivinhar.
     #[cfg(target_os = "linux")]
     fn bus_names() -> Option<HashSet<String>> {
-        let mut names = HashSet::new();
-        for method in ["ListNames", "ListActivatableNames"] {
-            let method = format!("org.freedesktop.DBus.{method}");
-            let out = std::process::Command::new("gdbus")
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.DBus",
-                    "--object-path",
-                    "/org/freedesktop/DBus",
-                    "--method",
-                    &method,
-                ])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            names.extend(parse_bus_names(&String::from_utf8_lossy(&out.stdout)));
+        let out = gdbus_call("org.freedesktop.DBus.ListNames", &[])?;
+        if !out.status.success() {
+            return None;
         }
-        Some(names)
+        Some(parse_bus_names(&String::from_utf8_lossy(&out.stdout)).collect())
+    }
+
+    /// O nome sobe? `ListActivatableNames` só prova que existe um `.service`:
+    /// o binário pode faltar e o backend morrer antes de atender (TSUR-164).
+    /// Ativar com prazo é a única resposta medida — e o portal ativaria esse
+    /// backend de qualquer jeito no primeiro diálogo.
+    #[cfg(target_os = "linux")]
+    fn gdbus_start_service(name: &str) -> bool {
+        gdbus_call("org.freedesktop.DBus.StartServiceByName", &[name, "0"]).is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("uint32")
+        })
     }
 
     /// Algum backend de `FileChooser` do portal está instalado? Caminho sem
@@ -513,6 +506,67 @@ fn portal_impl_name(text: &str) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn parse_bus_names(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split('\'').skip(1).step_by(2).map(str::to_string)
+}
+
+/// Prazo de cada pergunta ao bus. Um backend que trava no arranque não pode
+/// segurar o `Ctrl+O`: estourado o prazo, a ativação falha e o zenity abre.
+#[cfg(target_os = "linux")]
+const GDBUS_TIMEOUT_SECONDS: &str = "5";
+
+/// Um método do `org.freedesktop.DBus`, respondido pelo `gdbus`.
+#[cfg(target_os = "linux")]
+fn gdbus_call(method: &str, args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            method,
+            "--timeout",
+            GDBUS_TIMEOUT_SECONDS,
+        ])
+        .args(args)
+        .output()
+        .ok()
+}
+
+/// Como o `zenity` terminou. O rfd achatava falha e cancelamento no mesmo
+/// `None`; aqui só a saída 0 com caminho é escolha e só a saída 1 muda e sem
+/// texto é cancelamento — o resto é falha, que vira aviso e não silêncio.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZenityOutcome {
+    Picked(PathBuf),
+    Cancelled,
+    Failed,
+}
+
+/// Separa escolha, cancelamento e falha do `zenity`. `code` é o do processo
+/// (`None` quando não subiu ou foi morto): o zenity sai 1 e fica quieto no
+/// cancelamento, mas também sai 1 quando erra — aí ele escreve no stderr.
+#[cfg(target_os = "linux")]
+fn zenity_outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> ZenityOutcome {
+    let path = PathBuf::from(String::from_utf8_lossy(stdout).trim());
+    match code {
+        Some(0) if !path.as_os_str().is_empty() => ZenityOutcome::Picked(path),
+        Some(1) if path.as_os_str().is_empty() && stderr.is_empty() => ZenityOutcome::Cancelled,
+        _ => ZenityOutcome::Failed,
+    }
+}
+
+/// O `zenity` no lugar do portal: falha dele é "nenhum seletor", nunca um
+/// cancelamento silencioso.
+#[cfg(target_os = "linux")]
+fn zenity_to_pick(outcome: ZenityOutcome) -> PickOutcome {
+    match outcome {
+        ZenityOutcome::Picked(path) => PickOutcome::Picked(OpenSource::Path(path)),
+        ZenityOutcome::Cancelled => PickOutcome::Cancelled,
+        ZenityOutcome::Failed => PickOutcome::NoPicker,
+    }
 }
 
 /// Nome sugerido da cópia marcada: `contrato.pdf` → `contrato (marcado).pdf`.
@@ -20046,6 +20100,53 @@ mod tests {
         // Resposta vazia ou erro de D-Bus não inventa nome.
         assert_eq!(parse_bus_names("()").count(), 0);
         assert_eq!(parse_bus_names("Error: no such interface").count(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn zenity_cancel_is_the_only_quiet_one() {
+        // Escolha: saída 0 com caminho.
+        assert_eq!(
+            zenity_outcome(Some(0), b"/tmp/contrato.pdf\n", b""),
+            ZenityOutcome::Picked(PathBuf::from("/tmp/contrato.pdf"))
+        );
+        // Cancelamento: saída 1, nada em stdout, nada em stderr.
+        assert_eq!(zenity_outcome(Some(1), b"", b""), ZenityOutcome::Cancelled);
+        // Falha que o mutante antigo chamava de cancelamento: saída 1 com
+        // erro escrito, saída 0 sem caminho, qualquer outro código e o
+        // processo que nem subiu. Todos pedem aviso.
+        assert_eq!(
+            zenity_outcome(
+                Some(1),
+                b"",
+                b"** (zenity:1731): ERROR **: cannot open display\n"
+            ),
+            ZenityOutcome::Failed
+        );
+        assert_eq!(zenity_outcome(Some(0), b"\n", b""), ZenityOutcome::Failed);
+        assert_eq!(
+            zenity_outcome(Some(1), b"/tmp/a.pdf\n", b""),
+            ZenityOutcome::Failed
+        );
+        assert_eq!(zenity_outcome(Some(2), b"", b""), ZenityOutcome::Failed);
+        assert_eq!(zenity_outcome(None, b"", b""), ZenityOutcome::Failed);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn zenity_failure_asks_for_a_picker() {
+        assert!(matches!(
+            zenity_to_pick(ZenityOutcome::Failed),
+            PickOutcome::NoPicker
+        ));
+        assert!(matches!(
+            zenity_to_pick(ZenityOutcome::Cancelled),
+            PickOutcome::Cancelled
+        ));
+        assert!(matches!(
+            zenity_to_pick(ZenityOutcome::Picked(PathBuf::from("/tmp/a.pdf"))),
+            PickOutcome::Picked(OpenSource::Path(path)) if path.as_path() == std::path::Path::new("/tmp/a.pdf")
+        ));
     }
 
     #[test]
