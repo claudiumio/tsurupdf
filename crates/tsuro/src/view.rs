@@ -8432,10 +8432,12 @@ mod tests {
         use super::search_count_text;
         use crate::page::{Glyph, PageNo, Quad, TextLayer};
         use crate::search::Search;
-        let layer = || TextLayer {
-            page: PageNo::first(),
-            plain: "a a".into(),
-            glyphs: vec![Glyph::new("a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+        let layer = || {
+            TextLayer::new(
+                PageNo::first(),
+                "a a".into(),
+                vec![Glyph::new("a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            )
         };
         let empty = Search::derive("", &[]);
         assert_eq!(search_count_text(&empty, false, Lang::Pt), None);
@@ -8469,11 +8471,8 @@ mod tests {
             Some("2 de 2")
         );
         let plain = "a ".repeat(crate::search::MAX_SEARCH_HITS + 1);
-        let big = TextLayer {
-            page: PageNo::first(),
-            glyphs: vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            plain,
-        };
+        let glyphs = vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))];
+        let big = TextLayer::new(PageNo::first(), plain, glyphs);
         let mut capped = Search::derive("a", &[Some(big)]);
         assert_eq!(
             search_count_text(&capped, false, Lang::Pt).as_deref(),
@@ -8489,14 +8488,11 @@ mod tests {
             Some("1 de 2000+…")
         );
         let exact_plain = "a ".repeat(crate::search::MAX_SEARCH_HITS);
-        let exact_layer = TextLayer {
-            page: PageNo::first(),
-            glyphs: vec![Glyph::new(
-                &exact_plain,
-                Quad::from_rect(0.0, 0.0, 10.0, 10.0),
-            )],
-            plain: exact_plain,
-        };
+        let exact_glyphs = vec![Glyph::new(
+            &exact_plain,
+            Quad::from_rect(0.0, 0.0, 10.0, 10.0),
+        )];
+        let exact_layer = TextLayer::new(PageNo::first(), exact_plain, exact_glyphs);
         let mut exact = Search::derive("a", &[Some(exact_layer)]);
         assert_eq!(
             search_count_text(&exact, false, Lang::Pt).as_deref(),

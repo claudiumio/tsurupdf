@@ -163,6 +163,25 @@ fn bench_search(name: &str, layers: &[crate::page::TextLayer]) {
         elapsed.as_secs_f64() * 1e3,
         search.hits().len()
     );
+    // A memória que a dobra acrescenta à camada de texto: `plain` é o que já
+    // existia, `folded` é o que a busca passou a reter para não refazer NFC +
+    // minúsculo por tecla.
+    let plain: usize = layers.iter().map(|layer| layer.plain.len()).sum();
+    let folded: usize = layers.iter().map(|layer| layer.fold_bytes()).sum();
+    println!(
+        "bench,{name},search_fold_memory,pages={},plain_bytes={plain},fold_bytes={folded}",
+        layers.len()
+    );
+    // Uma tecla por vez, como o `update` pede: o documento já chega dobrado.
+    for query in ["a", "ac", "ação", "ação d"] {
+        let start = Instant::now();
+        let search = crate::search::Search::derive(query, &pages);
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "bench,{name},search_keystroke,query={query},mean_ms={ms:.3},hits={}",
+            search.hits().len()
+        );
+    }
 }
 
 /// O que uma escala de render produziu. É a única dona do contador de

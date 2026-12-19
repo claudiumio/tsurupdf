@@ -1326,11 +1326,7 @@ fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer
     let text = match page.text() {
         Ok(text) => text,
         Err(_) => {
-            return Ok(TextLayer {
-                page: page_no,
-                plain: String::new(),
-                glyphs: Vec::new(),
-            });
+            return Ok(TextLayer::new(page_no, String::new(), Vec::new()));
         }
     };
     let chars = text.chars();
@@ -1358,11 +1354,7 @@ fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer
     glyphs.shrink_to_fit();
     // Sem segunda NFC no `plain` (#79): compor aqui encolheria os bytes
     // contra os clusters e o quad do hit cairia no glifo errado em NFD.
-    Ok(TextLayer {
-        page: page_no,
-        plain,
-        glyphs,
-    })
+    Ok(TextLayer::new(page_no, plain, glyphs))
 }
 
 /// Escreve `c` em `plain` em UTF-8, com NFC no não-ASCII como o

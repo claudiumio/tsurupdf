@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use unicode_normalization::UnicodeNormalization;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageNo(u32);
 
@@ -174,14 +176,158 @@ impl Glyph {
     }
 }
 
+/// Dobra do texto para a busca: NFC + minúscula, montada uma vez quando a
+/// camada nasce. A busca procura no dobrado com `str::find` e volta aos bytes
+/// do `plain` por `shifts`, então o hit continua no lugar original — o
+/// destaque, a cópia e o trecho leem o `plain`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Folded {
+    /// `None` = o `plain` já é o dobrado (ASCII minúsculo, sem cópia).
+    text: Option<String>,
+    /// `(byte no dobrado, byte no plain)` onde a diferença entre os dois
+    /// deixa de valer: entre dois marcos os bytes andam juntos.
+    shifts: Vec<(u32, u32)>,
+}
+
+impl Folded {
+    pub(crate) fn of(plain: &str) -> Self {
+        if !plain
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase() || !byte.is_ascii())
+        {
+            return Self::default();
+        }
+        let mut text = String::with_capacity(plain.len());
+        let mut shifts = Vec::new();
+        let mut drift = 0i64;
+        let mut cursor = plain;
+        // NFC de ponta a ponta: um `char` por vez, consumindo do `plain` os
+        // chars que o compõem (um no caso comum, dois em NFD).
+        for ch in plain.chars().nfc() {
+            let plain_at = plain.len() - cursor.len();
+            // ASCII de 1 byte é ele mesmo em NFC (a outra origem de um ASCII
+            // aqui é o KELVIN SIGN, 3 bytes, que o laço abaixo resolve como
+            // qualquer composto). O caminho comum não monta a composição.
+            let mut width = if ch.is_ascii() {
+                cursor.chars().next().map_or(0, char::len_utf8)
+            } else {
+                0
+            };
+            if width != 1 {
+                width = 0;
+                for raw in cursor.chars() {
+                    width += raw.len_utf8();
+                    if composes_to(&cursor[..width], ch) {
+                        break;
+                    }
+                }
+            }
+            let width = width.min(cursor.len());
+            cursor = &cursor[width..];
+            for lower in ch.to_lowercase() {
+                let fold_at = text.len() as i64;
+                if plain_at as i64 - fold_at != drift {
+                    drift = plain_at as i64 - fold_at;
+                    shifts.push((fold_at as u32, plain_at as u32));
+                }
+                text.push(lower);
+            }
+        }
+        if text == plain {
+            return Self::default();
+        }
+        Self {
+            text: Some(text),
+            shifts,
+        }
+    }
+
+    /// O dobrado; sem cópia, o próprio `plain`.
+    pub(crate) fn text<'a>(&'a self, plain: &'a str) -> &'a str {
+        self.text.as_deref().unwrap_or(plain)
+    }
+
+    /// Byte do `plain` correspondente a um byte do dobrado. Um marco guarda o
+    /// início de cada char cuja largura muda na dobra; entre marcos os bytes
+    /// andam juntos, e o fim do dobrado é o fim do `plain`.
+    pub(crate) fn to_plain(&self, plain: &str, fold_at: usize) -> usize {
+        if fold_at >= self.text(plain).len() {
+            return plain.len();
+        }
+        match self
+            .shifts
+            .partition_point(|&(at, _)| at as usize <= fold_at)
+        {
+            0 => fold_at,
+            filled => {
+                let (at, plain_at) = self.shifts[filled - 1];
+                plain_at as usize + (fold_at - at as usize)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.text.is_none()
+    }
+
+    /// Bytes retidos pelo dobrado (os marcos contam 8 cada).
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.text.as_ref().map_or(0, String::len) + self.shifts.len() * 8
+    }
+}
+
+fn composes_to(piece: &str, ch: char) -> bool {
+    let mut composed = piece.chars().nfc();
+    composed.next() == Some(ch) && composed.next().is_none()
+}
+
 #[derive(Debug, Clone)]
 pub struct TextLayer {
     pub page: PageNo,
     pub plain: String,
     pub glyphs: Vec<Glyph>,
+    fold: Folded,
 }
 
 impl TextLayer {
+    pub fn new(page: PageNo, plain: String, glyphs: Vec<Glyph>) -> Self {
+        let fold = Folded::of(&plain);
+        Self {
+            page,
+            plain,
+            glyphs,
+            fold,
+        }
+    }
+
+    /// Texto dobrado que a busca varre: NFC, minúsculo.
+    pub(crate) fn folded(&self) -> &str {
+        self.fold.text(&self.plain)
+    }
+
+    /// Bytes do `plain` que o trecho dobrado `fold_start..fold_end` cobre.
+    pub(crate) fn plain_range(&self, fold_start: usize, fold_end: usize) -> (usize, usize) {
+        let start = self.fold.to_plain(&self.plain, fold_start);
+        let end = self.fold.to_plain(&self.plain, fold_end);
+        // Trecho que termina no meio de um minúsculo expandido (`İ` vira
+        // `i` + acento) ainda cobre o char original inteiro.
+        (
+            start,
+            if end > start {
+                end
+            } else {
+                next_char_boundary(&self.plain, start + 1)
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fold_bytes(&self) -> usize {
+        self.fold.bytes()
+    }
+
     pub fn hit(&self, page_pt: [f32; 2]) -> Option<usize> {
         let [x, y] = page_pt;
         self.glyphs.iter().position(|g| g.quad().contains(x, y))
@@ -329,14 +475,14 @@ mod tests {
     use super::*;
 
     fn two_glyphs() -> TextLayer {
-        TextLayer {
-            page: PageNo::first(),
-            plain: "ab".to_string(),
-            glyphs: vec![
+        TextLayer::new(
+            PageNo::first(),
+            "ab".to_string(),
+            vec![
                 Glyph::new("a", Quad::from_rect(0.0, 0.0, 10.0, 10.0)),
                 Glyph::new("b", Quad::from_rect(20.0, 0.0, 30.0, 10.0)),
             ],
-        }
+        )
     }
 
     #[test]
@@ -350,11 +496,66 @@ mod tests {
         // Longe: ainda o mais próximo (sem teto, como os leitores).
         assert_eq!(layer.hit_nearest([1000.0, -500.0]), Some(1));
         // Vazio: nada.
-        let empty = TextLayer {
-            page: PageNo::first(),
-            plain: String::new(),
-            glyphs: Vec::new(),
-        };
+        let empty = TextLayer::new(PageNo::first(), String::new(), Vec::new());
         assert_eq!(empty.hit_nearest([0.0, 0.0]), None);
+    }
+
+    fn folded(plain: &str) -> Folded {
+        Folded::of(plain)
+    }
+
+    #[test]
+    fn folded_text_is_nfc_and_lowercase() {
+        assert_eq!(folded("AÇÃO Ação").text("AÇÃO Ação"), "ação ação");
+        assert_eq!(folded("e\u{301} x").text("e\u{301} x"), "\u{e9} x");
+        assert_eq!(folded("abc").text("abc"), "abc");
+        // Página ASCII já minúscula é o próprio dobrado: sem cópia.
+        assert!(folded("abc").is_identity());
+        assert!(!folded("Abc").is_identity());
+    }
+
+    #[test]
+    fn folded_maps_every_boundary_back_to_plain() {
+        for plain in [
+            "texto simples",
+            "AÇÃO ação",
+            "e\u{301}x e\u{301}",
+            "\u{130}stanbul K\u{212a}",
+            "Résumé ÉTÉ ação",
+            "",
+        ] {
+            let folded = Folded::of(plain);
+            let text = folded.text(plain);
+            let mut last = 0usize;
+            for at in 0..=text.len() {
+                if !text.is_char_boundary(at) {
+                    continue;
+                }
+                let plain_at = folded.to_plain(plain, at);
+                assert!(plain_at <= plain.len(), "{plain:?}: {at} além do plain");
+                assert!(
+                    plain.is_char_boundary(plain_at),
+                    "{plain:?}: {at} caiu no meio de um char"
+                );
+                assert!(plain_at >= last, "{plain:?}: {at} andou para trás");
+                last = plain_at;
+            }
+            assert_eq!(
+                folded.to_plain(plain, text.len()),
+                plain.len(),
+                "{plain:?}: o fim do dobrado é o fim do plain"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_keeps_the_plain_range_of_a_composed_accent() {
+        let plain = "e\u{301}x";
+        let folded = Folded::of(plain);
+        // `é` ocupa 2 bytes no dobrado e 3 no plain; o `x` segue no byte 3.
+        assert_eq!(folded.text(plain), "\u{e9}x");
+        assert_eq!(folded.to_plain(plain, 0), 0);
+        assert_eq!(folded.to_plain(plain, 2), 3);
+        assert_eq!(folded.to_plain(plain, 3), 4);
     }
 }
