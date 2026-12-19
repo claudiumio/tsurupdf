@@ -1016,12 +1016,20 @@ fn save_copy_from_doc(
             .pages()
             .get(index)
             .map_err(|e| EngineError(format!("{ANNOT_MARK_FAILED}: {e}")))?;
+        // O `/QuadPoints` do arquivo vive no espaço sem `/Rotate`; a sessão
+        // trabalha no espaço em que a página aparece (`page_turn`).
+        let (quarters, unrotated) = page_turn(&pdf_page);
         {
             let target = pdf_page.annotations_mut();
             for mark in marks.iter().filter(|m| m.kind != AnnotKind::Note) {
+                let quads: Vec<Quad> = mark
+                    .quads
+                    .iter()
+                    .map(|q| unturned_quad(*q, quarters, unrotated))
+                    .collect();
                 match mark.kind {
                     AnnotKind::Highlight => {
-                        let Some(bounds) = quads_bounds(&mark.quads) else {
+                        let Some(bounds) = quads_bounds(&quads) else {
                             continue;
                         };
                         let mut annotation =
@@ -1036,10 +1044,10 @@ fn save_copy_from_doc(
                         let color = pdf_annot_color(crate::kiri::annot_pdf_fill(mark.color));
                         annotation.set_fill_color(color).map_err(mark_error)?;
                         annotation.set_stroke_color(color).map_err(mark_error)?;
-                        append_attachment_points(annotation.attachment_points_mut(), &mark.quads)?;
+                        append_attachment_points(annotation.attachment_points_mut(), &quads)?;
                     }
                     AnnotKind::Underline => {
-                        let Some(bounds) = quads_bounds(&mark.quads) else {
+                        let Some(bounds) = quads_bounds(&quads) else {
                             continue;
                         };
                         let mut annotation =
@@ -1052,10 +1060,10 @@ fn save_copy_from_doc(
                                 mark.color,
                             )))
                             .map_err(mark_error)?;
-                        append_attachment_points(annotation.attachment_points_mut(), &mark.quads)?;
+                        append_attachment_points(annotation.attachment_points_mut(), &quads)?;
                     }
                     AnnotKind::Strikeout => {
-                        let Some(bounds) = quads_bounds(&mark.quads) else {
+                        let Some(bounds) = quads_bounds(&quads) else {
                             continue;
                         };
                         let mut annotation =
@@ -1068,7 +1076,7 @@ fn save_copy_from_doc(
                                 mark.color,
                             )))
                             .map_err(mark_error)?;
-                        append_attachment_points(annotation.attachment_points_mut(), &mark.quads)?;
+                        append_attachment_points(annotation.attachment_points_mut(), &quads)?;
                     }
                     AnnotKind::Note => {}
                 }
@@ -1107,7 +1115,7 @@ fn save_copy_from_doc(
                 if mark.marker.is_none() && mark.quads.is_empty() {
                     continue;
                 }
-                let [left, top] = mark.marker_pt();
+                let [left, top] = unturned_point(mark.marker_pt(), quarters, unrotated);
                 let mut annotation = target
                     .create_text_annotation(&mark.text)
                     .map_err(mark_error)?;
@@ -1182,7 +1190,9 @@ pub(crate) struct StoredAnnotation {
 }
 
 #[cfg(test)]
-/// Lê as anotações de uma página do documento vivo, em ordem de criação.
+/// Lê as anotações de uma página do documento vivo, em ordem de criação, no
+/// espaço **do arquivo** (sem `/Rotate`): é o que prova onde o `/QuadPoints`
+/// caiu, independente da conta que a sessão faz para desenhar.
 /// Tipos que o `save_copy_from_doc` nunca grava são ignorados.
 fn annotations_from_doc(
     document: &PdfDocument<'_>,
@@ -1301,6 +1311,91 @@ fn rotation_for(quarter_turns: u8) -> PdfPageRenderRotation {
     }
 }
 
+/// `/Rotate` do arquivo em quartos horários: o mesmo giro que o Pdfium aplica
+/// ao tamanho e ao render da página.
+fn page_quarters(page: &PdfPage<'_>) -> u8 {
+    match page.rotation() {
+        Ok(PdfPageRenderRotation::Degrees90) => 1,
+        Ok(PdfPageRenderRotation::Degrees180) => 2,
+        Ok(PdfPageRenderRotation::Degrees270) => 3,
+        _ => 0,
+    }
+}
+
+/// O `/Rotate` da página e o tamanho dela **sem** esse giro. `media_of` já vem
+/// girado (`FPDF_GetPageWidthF` aplica o `/Rotate`), mas o texto
+/// (`FPDFText_GetCharBox`) e as anotações ficam no espaço sem giro: sem
+/// normalizar, o overlay de uma página com `/Rotate` cai fora da folha e a
+/// seleção não acha o glifo clicado (CLA-138).
+fn page_turn(page: &PdfPage<'_>) -> (u8, MediaBox) {
+    let quarters = page_quarters(page);
+    let media = media_of(page);
+    let unrotated = if quarters & 1 == 1 {
+        MediaBox {
+            width: media.height,
+            height: media.width,
+        }
+    } else {
+        media
+    };
+    (quarters, unrotated)
+}
+
+/// Ponto do espaço sem giro → espaço da página como ela aparece (Y para
+/// cima nos dois).
+fn turned_point([x, y]: [f32; 2], quarters: u8, unrotated: MediaBox) -> [f32; 2] {
+    let (w, h) = (unrotated.width, unrotated.height);
+    match quarters & 3 {
+        1 => [y, w - x],
+        2 => [w - x, h - y],
+        3 => [h - y, x],
+        _ => [x, y],
+    }
+}
+
+/// Inverso de `turned_point`: o espaço em que um `/QuadPoints` é gravado.
+fn unturned_point([x, y]: [f32; 2], quarters: u8, unrotated: MediaBox) -> [f32; 2] {
+    let (w, h) = (unrotated.width, unrotated.height);
+    match quarters & 3 {
+        1 => [w - y, x],
+        2 => [w - x, h - y],
+        3 => [y, h - x],
+        _ => [x, y],
+    }
+}
+
+fn turned_quad(quad: Quad, quarters: u8, unrotated: MediaBox) -> Quad {
+    let map = |p: [f32; 2]| turned_point(p, quarters, unrotated);
+    quad_from_points([
+        map([quad.x0, quad.y0]),
+        map([quad.x1, quad.y1]),
+        map([quad.x2, quad.y2]),
+        map([quad.x3, quad.y3]),
+    ])
+}
+
+fn unturned_quad(quad: Quad, quarters: u8, unrotated: MediaBox) -> Quad {
+    let map = |p: [f32; 2]| unturned_point(p, quarters, unrotated);
+    quad_from_points([
+        map([quad.x0, quad.y0]),
+        map([quad.x1, quad.y1]),
+        map([quad.x2, quad.y2]),
+        map([quad.x3, quad.y3]),
+    ])
+}
+
+/// Retângulo que envolve quatro pontos já mapeados.
+fn quad_from_points(points: [[f32; 2]; 4]) -> Quad {
+    let xs = points.map(|p| p[0]);
+    let ys = points.map(|p| p[1]);
+    Quad::from_rect(
+        xs.iter().copied().fold(f32::INFINITY, f32::min),
+        ys.iter().copied().fold(f32::INFINITY, f32::min),
+        xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    )
+}
+
 fn pdfium_library_candidates() -> Vec<PathBuf> {
     std::env::current_exe()
         .ok()
@@ -1337,6 +1432,7 @@ fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer
     let mut plain = String::with_capacity(count);
     let mut glyphs = Vec::with_capacity(count);
     let mut buf = [0u8; 4];
+    let (quarters, unrotated) = page_turn(page);
     for ch in chars.iter() {
         // ASCII não tem o que normalizar; o não-ASCII mantém o NFC do
         // comportamento antigo, mas sem alocar `String` por glifo.
@@ -1347,7 +1443,10 @@ fn text_layer_from_page(page: &PdfPage<'_>, page_no: PageNo) -> Result<TextLayer
         if len == 0 {
             continue;
         }
-        glyphs.push(Glyph::with_len(len, quad_from_char(&ch)));
+        glyphs.push(Glyph::with_len(
+            len,
+            turned_quad(quad_from_char(&ch), quarters, unrotated),
+        ));
     }
     // Páginas ficam em memória (a busca lê o documento todo): sem folga.
     plain.shrink_to_fit();
@@ -1394,6 +1493,84 @@ fn open_pdfium_error(err: PdfiumError) -> String {
         },
         _ => OPEN_FAILED.to_string(),
     }
+}
+
+/// Linhas do PDF sintético de `synthetic_rotated_text_pdf`: o texto vive
+/// no espaço sem `/Rotate` (canto superior esquerdo de uma folha retrato).
+#[cfg(test)]
+const ROTATED_TEXT_LINES: [&str; 3] = [
+    "Rotated page block, first line",
+    "Rotated page block, second line",
+    "Rotated page block, third line",
+];
+
+/// PDF gerado no teste: uma página 595×842 com três linhas de texto em
+/// posições conhecidas e o `/Rotate` pedido (`public/samples/` é read-only).
+#[cfg(test)]
+pub(crate) fn synthetic_rotated_text_pdf(rotate: i32) -> Arc<[u8]> {
+    use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
+    let mut pdf = Pdf::new();
+    let catalog = Ref::new(1);
+    let tree = Ref::new(2);
+    let page_id = Ref::new(3);
+    let content_id = Ref::new(4);
+    let font_id = Ref::new(5);
+    pdf.catalog(catalog).pages(tree);
+    pdf.pages(tree).kids([page_id]).count(1);
+    {
+        let mut page = pdf.page(page_id);
+        page.media_box(Rect::new(0.0, 0.0, 595.0, 842.0))
+            .parent(tree)
+            .contents(content_id)
+            .rotate(rotate);
+        let mut resources = page.resources();
+        resources.fonts().pair(Name(b"F1"), font_id);
+        resources.finish();
+        page.finish();
+    }
+    {
+        let mut font = pdf.type1_font(font_id);
+        font.base_font(Name(b"Helvetica"));
+        font.encoding_predefined(Name(b"WinAnsiEncoding"));
+        font.finish();
+    }
+    let mut content = Content::new();
+    for (line, text) in ROTATED_TEXT_LINES.iter().enumerate() {
+        content.begin_text();
+        content.set_font(Name(b"F1"), 12.0);
+        content.set_text_matrix([1.0, 0.0, 0.0, 1.0, 80.0, 760.0 - 18.0 * line as f32]);
+        content.show(Str(text.as_bytes()));
+        content.end_text();
+    }
+    pdf.stream(content_id, &content.finish());
+    Arc::from(pdf.finish())
+}
+
+/// Caixa da tinta (pixels escuros) de um bitmap renderizado, em px. Só para
+/// os testes: é a única fonte de verdade que não vem do próprio overlay.
+#[cfg(test)]
+pub(crate) fn ink_bounds(bitmap: &crate::page::Bitmap) -> Option<(f32, f32, f32, f32)> {
+    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+    for row in 0..bitmap.height {
+        for col in 0..bitmap.width {
+            let i = (row as usize * bitmap.width as usize + col as usize) * 4;
+            let [r, g, b, a] = [
+                bitmap.rgba[i],
+                bitmap.rgba[i + 1],
+                bitmap.rgba[i + 2],
+                bitmap.rgba[i + 3],
+            ];
+            let luma = (u32::from(r) + u32::from(g) + u32::from(b)) / 3;
+            if a > 0 && luma < 128 {
+                let (x, y) = (col as f32, row as f32);
+                bounds = Some(match bounds {
+                    None => (x, y, x, y),
+                    Some((l, t, r_, b_)) => (l.min(x), t.min(y), r_.max(x), b_.max(y)),
+                });
+            }
+        }
+    }
+    bounds
 }
 
 #[cfg(test)]
@@ -1650,6 +1827,180 @@ mod tests {
         // `/Rotate 90` troca os lados, como `media_of` (página carregada).
         assert!((boxes[1].width - 792.0).abs() < 0.01);
         assert!((boxes[1].height - 612.0).abs() < 0.01);
+    }
+
+    fn rect_area(r: (f32, f32, f32, f32)) -> f32 {
+        ((r.2 - r.0).max(0.0)) * ((r.3 - r.1).max(0.0))
+    }
+
+    fn rect_intersection(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
+        let w = (a.2.min(b.2) - a.0.max(b.0)).max(0.0);
+        let h = (a.3.min(b.3) - a.1.max(b.1)).max(0.0);
+        w * h
+    }
+
+    /// CLA-138: numa página com `/Rotate` o Pdfium entrega a mídia girada e o
+    /// texto sem giro; sem normalizar, o retângulo do texto cai fora da folha
+    /// e a seleção não acha o glifo clicado. Aqui o quad exibido tem de cobrir
+    /// a tinta que o render mostra, nas quatro voltas da vista.
+    #[test]
+    fn native_rotate_puts_text_where_the_render_shows_it() {
+        for rotate in [0, 90, 180, 270] {
+            let Ok(engine) = PdfiumEngine::open(synthetic_rotated_text_pdf(rotate)) else {
+                return; // sem Pdfium ao lado do binário de teste
+            };
+            let page = PageNo::first();
+            let (media, layer) = engine.page_data(page).expect("page data");
+            assert!(!layer.glyphs.is_empty(), "/Rotate {rotate}: sem texto");
+            for step in 0..4u8 {
+                let surface = engine
+                    .render(page, Scale::from_factor(1.0), step)
+                    .expect("render");
+                let (bw, bh) = (surface.bitmap.width as f32, surface.bitmap.height as f32);
+                let ink = ink_bounds(&surface.bitmap)
+                    .unwrap_or_else(|| panic!("/Rotate {rotate} vista {step}: bitmap sem tinta"));
+                let mut covered: Option<(f32, f32, f32, f32)> = None;
+                for glyph in &layer.glyphs {
+                    let [x, y, w, h] =
+                        crate::session::display_rect(glyph.quad(), media, step, bw, bh);
+                    let rect = (x, y, x + w, y + h);
+                    assert!(
+                        x >= -1.0 && y >= -1.0 && x + w <= bw + 1.0 && y + h <= bh + 1.0,
+                        "/Rotate {rotate} vista {step}: quad fora da folha {rect:?} em {bw}×{bh}"
+                    );
+                    covered = Some(match covered {
+                        None => rect,
+                        Some((l, t, r, b)) => (l.min(x), t.min(y), r.max(x + w), b.max(y + h)),
+                    });
+                }
+                let covered = covered.expect("há glifos");
+                let overlap = rect_intersection(covered, ink);
+                let union = rect_area(covered) + rect_area(ink) - overlap;
+                let iou = overlap / union.max(1.0);
+                assert!(
+                    iou > 0.5,
+                    "/Rotate {rotate} vista {step}: texto {covered:?} não cobre a tinta {ink:?} (IoU {iou:.3})"
+                );
+            }
+        }
+    }
+
+    /// CLA-138, caminho de volta: o `/QuadPoints` salvo tem de continuar no
+    /// espaço do arquivo (sem `/Rotate`), em qualquer dos quatro giros — e a
+    /// janela esperada vem do PDF gerado, não de uma conta com a mesma
+    /// transformação que a produção usa.
+    #[test]
+    fn save_copy_keeps_marks_on_every_native_rotation() {
+        use crate::session::{AnnotColor, TextRange};
+        let page = PageNo::first();
+        // Texto do `synthetic_rotated_text_pdf`: x = 80, 12 pt, baselines
+        // 760/742/724 — a mesma caixa em espaço de página nas quatro fixtures.
+        let window = (55.0f32, 690.0f32, 285.0f32, 800.0f32);
+        let unrotated = MediaBox {
+            width: 595.0,
+            height: 842.0,
+        };
+        let inside = |quad: &Quad| {
+            let (x0, y0, x1, y1) = quad_bounds(quad);
+            (window.0..=window.2).contains(&x0)
+                && (window.0..=window.2).contains(&x1)
+                && (window.1..=window.3).contains(&y0)
+                && (window.1..=window.3).contains(&y1)
+        };
+        for rotate in [0, 90, 180, 270] {
+            let quarters = (rotate / 90) as u8;
+            let Ok(engine) = PdfiumEngine::open(synthetic_rotated_text_pdf(rotate)) else {
+                return; // sem Pdfium ao lado do binário de teste
+            };
+            let (_, text) = engine.page_data(page).expect("page data");
+            // O Pdfium não lista as linhas na mesma ordem em toda rotação: no
+            // 0 e no 180 os três primeiros glifos vêm da linha de y ≈ 760, no
+            // 90 da de y ≈ 724, no 270 voltam à de 760. Não importa qual linha
+            // entra, porque a janela cobre o bloco de texto inteiro e as duas
+            // respostas erradas caem fora dela para qualquer das linhas — o
+            // assert dos mutantes abaixo confere exatamente isso, no quad que
+            // o arquivo devolveu. A marca é um retângulo só, a união deles.
+            let Some(marked) = text
+                .glyphs
+                .iter()
+                .take(3)
+                .map(|g| g.quad())
+                .reduce(|a, b| a.union(b))
+            else {
+                return;
+            };
+            let annotations = vec![
+                Annotation {
+                    id: 1,
+                    page,
+                    range: TextRange { start: 0, end: 3 },
+                    quads: vec![marked],
+                    kind: AnnotKind::Highlight,
+                    color: AnnotColor::Green,
+                    text: String::new(),
+                    marker: None,
+                },
+                Annotation {
+                    id: 2,
+                    page,
+                    range: TextRange { start: 0, end: 1 },
+                    quads: vec![marked],
+                    kind: AnnotKind::Note,
+                    color: AnnotColor::Orange,
+                    text: "nota".into(),
+                    marker: None,
+                },
+            ];
+            let saved = engine.save_copy(&annotations).expect("cópia marcada").bytes;
+            let reread = PdfiumEngine::open(Arc::from(saved.as_slice())).expect("reabrir cópia");
+            let stored = reread.annotations(page).expect("anotações salvas");
+            let highlight = stored
+                .iter()
+                .find(|a| a.kind == AnnotKind::Highlight)
+                .unwrap_or_else(|| panic!("/Rotate {rotate}: destaque não voltou do arquivo"));
+            let file_quad = highlight.quads[0];
+            assert!(
+                inside(&file_quad),
+                "/Rotate {rotate}: destaque gravado fora do texto, em {:?}",
+                quad_bounds(&file_quad)
+            );
+            let note = stored
+                .iter()
+                .find(|a| a.kind == AnnotKind::Note)
+                .unwrap_or_else(|| panic!("/Rotate {rotate}: nota não voltou do arquivo"));
+            let (nx0, ny0, nx1, ny1) = note.bounds;
+            // O quadrado de 20 pt da nota pode passar da borda da caixa.
+            let note_window = (
+                window.0 - 25.0,
+                window.1 - 25.0,
+                window.2 + 25.0,
+                window.3 + 25.0,
+            );
+            assert!(
+                (note_window.0..=note_window.2).contains(&nx0)
+                    && (note_window.0..=note_window.2).contains(&nx1)
+                    && (note_window.1..=note_window.3).contains(&ny0)
+                    && (note_window.1..=note_window.3).contains(&ny1),
+                "/Rotate {rotate}: nota gravada fora do texto, em {nx0},{ny0}..{nx1},{ny1}"
+            );
+            // O teste só morde se cada giro errado cair fora da janela: sem o
+            // desfazer (valor de tela indo para o arquivo) e com o desfazer
+            // aplicado duas vezes. Nos dois sentidos, nas quatro rotações.
+            if rotate != 0 {
+                for (name, mutant) in [
+                    ("sem desfazer", turned_quad(file_quad, quarters, unrotated)),
+                    (
+                        "desfez duas vezes",
+                        unturned_quad(file_quad, quarters, unrotated),
+                    ),
+                ] {
+                    assert!(
+                        !inside(&mutant),
+                        "/Rotate {rotate}: {name} cairia na janela do texto — o teste não morde"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
