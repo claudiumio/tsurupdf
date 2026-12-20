@@ -515,6 +515,43 @@ pub struct PageSurface {
     pub region: Option<PixelRect>,
 }
 
+/// Link declarado na página, já resolvido para um destino interno.
+/// `/URI`, `/Launch`, `/RemoteGoTo` e JavaScript nunca chegam aqui: o leitor
+/// não abre nada fora do documento.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageLink {
+    /// Área clicável, em espaço PDF (1 unidade = 1 pt, Y para cima).
+    pub rect: Quad,
+    pub dest: LinkDest,
+}
+
+/// Destino de um link interno: a página física (`PageNo`, 0-based) e, quando
+/// o `/XYZ`/`/FitH` traz a coordenada, o topo em espaço PDF (Y para cima).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkDest {
+    pub page: PageNo,
+    pub top: Option<f32>,
+}
+
+/// O que o motor devolve de uma página numa ida só: mídia, texto e os links
+/// declarados (já resolvidos para destinos internos).
+#[derive(Debug, Clone)]
+pub struct PageData {
+    pub media: MediaBox,
+    pub text: TextLayer,
+    pub links: Vec<PageLink>,
+}
+
+/// Link cujo retângulo cobre o ponto, no mesmo espaço PDF do `page_pt` que a
+/// camada da folha publica — rotação e zoom da vista ficam fora da conta.
+pub fn link_at(links: &[PageLink], pt: [f32; 2]) -> Option<PageLink> {
+    links
+        .iter()
+        .rev()
+        .find(|link| link.rect.contains(pt[0], pt[1]))
+        .copied()
+}
+
 /// Item de sumário (outline) do documento.
 /// `page` é 0-based (`PageNo`); `children` forma a árvore recursiva.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -772,5 +809,23 @@ mod tests {
         // em x — a folha rolada é quase toda branco abaixo da última linha.
         assert_eq!(layer.hit_near([5.0, -80.0], 12.0), None);
         assert_eq!(layer.hit_near([1000.0, 5.0], 12.0), Some(1));
+    }
+
+    #[test]
+    fn link_at_hits_the_rect_in_pdf_space() {
+        let link = PageLink {
+            rect: Quad::from_rect(72.0, 750.0, 260.0, 772.0),
+            dest: LinkDest {
+                page: PageNo::from_index(1),
+                top: Some(700.0),
+            },
+        };
+        let links = [link];
+        assert_eq!(link_at(&links, [100.0, 760.0]), Some(link));
+        // Borda conta; vão de um ponto fora não.
+        assert_eq!(link_at(&links, [72.0, 750.0]), Some(link));
+        assert_eq!(link_at(&links, [100.0, 749.0]), None);
+        assert_eq!(link_at(&links, [261.0, 760.0]), None);
+        assert_eq!(link_at(&[], [100.0, 760.0]), None);
     }
 }

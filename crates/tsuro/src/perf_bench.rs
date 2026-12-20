@@ -135,7 +135,8 @@ fn bench_text(name: &str, engine: &PdfiumEngine) -> Vec<crate::page::TextLayer> 
         let start = Instant::now();
         let result = engine.page_data(page);
         samples.push(start.elapsed());
-        if let Ok((_, layer)) = result {
+        if let Ok(data) = result {
+            let layer = data.text;
             glyphs += layer.glyphs.len();
             bytes += layer.plain.len();
             layers.push(layer);
