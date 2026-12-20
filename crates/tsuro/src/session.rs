@@ -23,8 +23,8 @@ use crate::kiri::Theme;
 use crate::kiri::Tokens;
 use crate::labels::{PageLabels, PageQuery};
 use crate::page::{
-    Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
-    PixelRect, Quad, Scale, TextLayer, Viewport,
+    Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageLink, PageNo,
+    PageSurface, PixelRect, Quad, Scale, TextLayer, Viewport,
 };
 use crate::positions::{
     content_candidates, file_identity, find_position, migrate_position, read_positions,
@@ -3476,6 +3476,8 @@ struct PageCatalog {
     total: u32,
     media: Vec<Option<MediaBox>>,
     text: Vec<Option<TextLayer>>,
+    /// Links declarados no PDF, por página (vazio até o `PageData` chegar).
+    links: Vec<Vec<PageLink>>,
 }
 
 impl Clone for PageCatalog {
@@ -3484,6 +3486,7 @@ impl Clone for PageCatalog {
             total: self.total,
             media: self.media.clone(),
             text: self.text.clone(),
+            links: self.links.clone(),
         }
     }
 }
@@ -3746,7 +3749,7 @@ pub enum Message {
     PageData {
         page: PageNo,
         doc_gen: u64,
-        result: Result<(MediaBox, TextLayer), String>,
+        result: Result<(MediaBox, TextLayer, Vec<PageLink>), String>,
     },
     /// Caixas de todas as páginas (sem texto). `doc_gen` casa a aba.
     MediaBoxes {
@@ -4459,7 +4462,7 @@ impl Session {
                     };
                     ready.page_data_inflight.remove(&page.index());
                     match result {
-                        Ok((media, text)) => {
+                        Ok((media, text, links)) => {
                             ready.page_data_failed.remove(&page.index());
                             let i = page.index() as usize;
                             if i < ready.pages.total as usize {
@@ -4468,6 +4471,7 @@ impl Session {
                                     ready.search.extend_page(&text);
                                 }
                                 ready.pages.text[i] = Some(text);
+                                ready.pages.links[i] = links;
                             }
                         }
                         Err(_) => {
@@ -5015,11 +5019,26 @@ impl Session {
                 Task::none()
             }
             Message::PointerUp { page, page_pt } => {
+                let mut link = None;
                 if let Session::Ready(ready) = self {
                     // Press sobre nota: soltar move (o ghost é o resultado) ou,
                     // sem passar do limiar, é o clique que abre a edição.
                     if ready.finish_note_drag(page, page_pt) {
                         return crate::view::focus_postit();
+                    }
+                    // Clique num link declarado no PDF: salta para o destino
+                    // interno com a origem no histórico. Um arrasto estendido
+                    // (seleção maior que o press) vence o clique.
+                    let clicked = ready
+                        .press_anchor
+                        .as_ref()
+                        .is_none_or(|anchor| Some(anchor.sel.clone()) == ready.selection);
+                    if clicked {
+                        if let Some(hit) = ready.link_at(page, page_pt) {
+                            ready.press_anchor = None;
+                            ready.selected_annot = None;
+                            link = Some(hit);
+                        }
                     }
                     // Ferramenta Marcador (issue #274): um arrasto real sobre
                     // texto já é a marcação — a mini-toolbar não entra. Só o
@@ -5077,6 +5096,9 @@ impl Session {
                         }
                     }
                     ready.press_anchor = None;
+                }
+                if let Some(link) = link {
+                    return self.link_jump(link);
                 }
                 Task::none()
             }
@@ -7474,6 +7496,18 @@ impl Session {
             Session::Ready(tabs) => tabs.pending_gen(),
             _ => None,
         }
+    }
+
+    /// Clique num link declarado no PDF, fora do empréstimo da aba.
+    fn link_jump(&mut self, link: PageLink) -> Task<Message> {
+        let Session::Ready(ready) = self else {
+            return Task::none();
+        };
+        if !ready.jump_to_link(link) {
+            return Task::none();
+        }
+        let follow = history_follow(ready);
+        Task::batch([self.schedule_work(), follow])
     }
 
     /// Salto do sumário (clique ou Enter): mesmo caminho de `SetPage` — clamp +
@@ -10763,6 +10797,64 @@ impl Ready {
         }
     }
 
+    /// Link declarado sob o ponto da página; `None` enquanto o `PageData`
+    /// dela não chegou (mesma disponibilidade do texto para a seleção).
+    fn link_at(&self, page: PageNo, page_pt: [f32; 2]) -> Option<PageLink> {
+        crate::page::link_at(self.pages.links.get(page.index() as usize)?, page_pt)
+    }
+
+    /// Clique num link: salta para o destino interno pela navegação existente
+    /// (origem no histórico, pílula Voltar) e põe o topo do `/XYZ` na vista.
+    /// `false` = destino fora do documento (link quebrado): nada muda.
+    fn jump_to_link(&mut self, link: PageLink) -> bool {
+        if link.dest.page.index() >= self.pages.total {
+            return false;
+        }
+        // Antes de trocar de página: a rolagem de agora decide se o destino
+        // já cabe, como a revelação de uma marcação.
+        let scroll = link
+            .dest
+            .top
+            .map(|top| self.link_scroll(link.dest.page, top));
+        self.navigate_to(link.dest.page);
+        if let Some(y) = scroll {
+            self.doc_scroll_y = y;
+            // A entrada do destino guarda a posição real, não o topo da página.
+            self.history.visit(self.live_entry());
+        }
+        true
+    }
+
+    /// Rolagem Y que traz o topo do destino (`/XYZ`, espaço PDF, Y para cima)
+    /// à vista no palco do modo atual — mesmo padrão de `annotation_scroll`.
+    fn link_scroll(&self, page: PageNo, top: f32) -> f32 {
+        let [sw, sh] = self.sheet_size(page);
+        let [_, dy, _, _] = display_rect(
+            Quad::from_rect(0.0, top, 0.0, top),
+            self.media(page),
+            self.view_rotation,
+            sw,
+            sh,
+        );
+        let stage_top = match self.view_mode {
+            ViewMode::Continuous => self.page_offset(page) + self.doc_cell_pad_top(page),
+            ViewMode::Single => DOC_PAD_TOP,
+        };
+        let mut y = reveal_axis(
+            self.doc_scroll_y,
+            self.doc_content_height(),
+            stage_top + dy,
+            0.0,
+            self.stage_size(page)[1],
+        );
+        if self.view_mode == ViewMode::Continuous {
+            // Centrar um destino perto do topo subiria para a página anterior
+            // e `page_at_offset` leria a origem do Voltar errada.
+            y = y.max(self.page_offset(page));
+        }
+        y
+    }
+
     /// Avisa que a origem do retorno saiu do documento (o reload zerou o
     /// histórico): o Voltar não pode saltar para conteúdo trocado (F-NAV-01).
     fn report_invalid_origin(&mut self, origin: u32) {
@@ -11574,13 +11666,19 @@ impl PageCatalog {
         let total = engine.page_count();
         let mut media: Vec<Option<MediaBox>> = vec![None; total as usize];
         let text: Vec<Option<TextLayer>> = vec![None; total as usize];
+        let links: Vec<Vec<PageLink>> = vec![Vec::new(); total as usize];
         if total > 0 {
             let first_media = engine
                 .media(PageNo::first())
                 .map_err(|e: EngineError| OpenError::Engine(e.to_string()))?;
             media[0] = Some(first_media);
         }
-        Ok(PageCatalog { total, media, text })
+        Ok(PageCatalog {
+            total,
+            media,
+            text,
+            links,
+        })
     }
 }
 
@@ -11782,6 +11880,7 @@ pub(crate) mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::LinkDest;
 
     #[test]
     fn outline_keyboard_scroll_tracks_row_positions() {
@@ -12953,6 +13052,188 @@ mod tests {
             assert_eq!(ready.history.len(), 2, "voltar não empilha");
             assert!(!ready.can_history_back());
         });
+    }
+
+    /// Link interno (CLA-149): o clique salta para a página do destino pela
+    /// navegação existente, com a origem no histórico; o Voltar devolve
+    /// página e rolagem da origem.
+    #[test]
+    fn link_click_jumps_with_the_origin_in_history() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(ready.page_count() >= 3, "o salto precisa de 3 páginas");
+        ready.view_mode = ViewMode::Continuous;
+        ready.doc_scroll_y = 120.0;
+        ready.history.reset(ready.live_entry());
+        ready.pages.links[0] = vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(2),
+                top: Some(200.0),
+            },
+        }];
+        with_temp_positions("link-click", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let pt = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: pt,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            apply(&mut session, Message::PointerUp { page, page_pt: pt });
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(
+                        ready.visible,
+                        PageNo::from_index(2),
+                        "o clique leva à página do destino"
+                    );
+                    assert!(ready.can_history_back(), "a origem entra no histórico");
+                    assert_eq!(
+                        ready.back_hint.map(|hint| hint.origin),
+                        Some(1),
+                        "a pílula nomeia a origem"
+                    );
+                    assert!(
+                        ready.doc_scroll_y >= ready.page_offset(ready.visible),
+                        "o salto não rola para fora da página do destino"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            apply(&mut session, Message::HistoryBack);
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first());
+                    assert_eq!(
+                        ready.doc_scroll_y, 120.0,
+                        "o Voltar devolve a rolagem da origem"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// O arrasto sobre o link continua selecionando: só o clique (sem
+    /// extensão) ativa o link.
+    #[test]
+    fn link_drag_selects_instead_of_jumping() {
+        let mut ready = tool_ready();
+        assert!(ready.page_count() >= 2, "o destino precisa de outra página");
+        ready.pages.links[0] = vec![PageLink {
+            rect: Quad::from_rect(10.0, 0.0, 70.0, 10.0),
+            dest: LinkDest {
+                page: PageNo::from_index(1),
+                top: None,
+            },
+        }];
+        ready.history.reset(ready.live_entry());
+        with_temp_positions("link-drag", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            drag_a_to_c(&mut session);
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first(), "arrasto não navega");
+                    assert!(!ready.can_history_back(), "arrasto não empilha histórico");
+                    let selection = ready.selection.as_ref().expect("o arrasto seleciona");
+                    assert_eq!(selection.page, PageNo::first());
+                    assert_eq!(selection.range.end - selection.range.start, 3, "abc");
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// Destino fora do documento (link quebrado) não navega nem empilha.
+    #[test]
+    fn broken_link_destination_does_not_navigate() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        ready.view_mode = ViewMode::Continuous;
+        ready.doc_scroll_y = 90.0;
+        ready.history.reset(ready.live_entry());
+        let total = ready.pages.total;
+        ready.pages.links[0] = vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(total + 5),
+                top: Some(10.0),
+            },
+        }];
+        with_temp_positions("link-broken", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let pt = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: pt,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            apply(&mut session, Message::PointerUp { page, page_pt: pt });
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first());
+                    assert_eq!(ready.doc_scroll_y, 90.0);
+                    assert!(!ready.can_history_back());
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// O topo do `/XYZ` cai dentro da vista nas quatro rotações, nos dois
+    /// modos, sem rolar por cima da página do destino no contínuo.
+    #[test]
+    fn link_scroll_brings_the_destination_top_into_view() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(ready.page_count() >= 6, "a prova precisa de página longe");
+        let page = PageNo::from_index(5);
+        let top = 200.0;
+        for mode in [ViewMode::Continuous, ViewMode::Single] {
+            for rotation in 0..4u8 {
+                ready.view_mode = mode;
+                ready.view_rotation = rotation;
+                ready.doc_scroll_y = 0.0;
+                let y = ready.link_scroll(page, top);
+                assert!(y >= 0.0, "{mode:?}/{rotation}: rolagem negativa");
+                let [sw, sh] = ready.sheet_size(page);
+                let [_, dy, _, _] = display_rect(
+                    Quad::from_rect(0.0, top, 0.0, top),
+                    ready.media(page),
+                    rotation,
+                    sw,
+                    sh,
+                );
+                let stage_top = match mode {
+                    ViewMode::Continuous => ready.page_offset(page) + ready.doc_cell_pad_top(page),
+                    ViewMode::Single => DOC_PAD_TOP,
+                };
+                let view = ready.doc_content_height();
+                assert!(
+                    stage_top + dy >= y - 0.5 && stage_top + dy <= y + view + 0.5,
+                    "{mode:?}/{rotation}: destino fora da vista (y {y}, ponto {})",
+                    stage_top + dy
+                );
+                if mode == ViewMode::Continuous {
+                    assert!(
+                        y >= ready.page_offset(page),
+                        "{rotation}: rolar acima da página leria a origem errada"
+                    );
+                }
+            }
+        }
     }
 
     /// Saltos encadeados: cada Voltar anda um passo e devolve o contexto
@@ -20728,7 +21009,7 @@ mod tests {
                 .get(page.index() as usize)
                 .is_none_or(Option::is_none)
             {
-                let Ok((_, text)) = ready.engine.page_data(page) else {
+                let Ok((_, text, _)) = ready.engine.page_data(page) else {
                     return;
                 };
                 ready.pages.text[page.index() as usize] = Some(text);
@@ -21353,7 +21634,7 @@ mod tests {
         let bytes = std::fs::read(&path).ok()?;
         let mut ready =
             Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)).ok()?;
-        let (_, text) = ready.engine.page_data(PageNo::first()).ok()?;
+        let (_, text, _) = ready.engine.page_data(PageNo::first()).ok()?;
         ready.pages.text[0] = Some(text);
         Some(ready)
     }
@@ -23931,6 +24212,7 @@ mod tests {
                         height: 1.0,
                     },
                     TextLayer::new(stale_page, "velho".into(), Vec::new()),
+                    Vec::new(),
                 )),
             },
         );

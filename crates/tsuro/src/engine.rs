@@ -7,8 +7,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::labels::PageLabels;
 use crate::page::{
-    Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
-    PixelRect, Quad, Scale, TextLayer,
+    Bitmap, EngineError, Glyph, LinkDest, MediaBox, Outline, OutlineItem, PageEngine, PageLink,
+    PageNo, PageSurface, PixelRect, Quad, Scale, TextLayer,
 };
 use crate::session::{AnnotKind, Annotation};
 
@@ -147,7 +147,7 @@ enum Request {
     PageData {
         doc_id: u64,
         page: PageNo,
-        reply: mpsc::Sender<Result<(MediaBox, TextLayer), EngineError>>,
+        reply: mpsc::Sender<Result<(MediaBox, TextLayer, Vec<PageLink>), EngineError>>,
     },
     /// Prévia do topo da 1ª página de um arquivo no disco (cartões do Início).
     /// O Pdfium lê do arquivo só o que precisa e o documento não fica aberto.
@@ -453,8 +453,11 @@ impl PdfiumEngine {
         rx.recv().map_err(|_| EngineError(WORKER_GONE.into()))?
     }
 
-    // Media + texto numa única ida à worker (antes eram dois reloads).
-    pub fn page_data(&self, page: PageNo) -> Result<(MediaBox, TextLayer), EngineError> {
+    // Media + texto + links numa única ida à worker (antes eram dois reloads).
+    pub fn page_data(
+        &self,
+        page: PageNo,
+    ) -> Result<(MediaBox, TextLayer, Vec<PageLink>), EngineError> {
         self.call(|reply| Request::PageData {
             doc_id: self.doc_id,
             page,
@@ -618,21 +621,84 @@ impl PageEngine for PdfiumEngine {
     }
 
     fn text_layer(&self, page: PageNo) -> Result<TextLayer, EngineError> {
-        self.page_data(page).map(|(_, text)| text)
+        self.page_data(page).map(|(_, text, _)| text)
     }
 }
 
 fn page_data_from_doc(
     document: &PdfDocument<'_>,
     page: PageNo,
-) -> Result<(MediaBox, TextLayer), EngineError> {
+) -> Result<(MediaBox, TextLayer, Vec<PageLink>), EngineError> {
     let pdf_page = document
         .pages()
         .get(page_index(page)?)
         .map_err(|e| EngineError(e.to_string()))?;
     let media = media_of(&pdf_page);
     let text = text_layer_from_page(&pdf_page, page)?;
-    Ok((media, text))
+    let links = links_from_page(&pdf_page, document.pages().len() as u32);
+    Ok((media, text, links))
+}
+
+/// Links da página que apontam para dentro do próprio documento, no espaço
+/// **do arquivo** (sem `/Rotate`), como o texto. `URI`, `Launch`,
+/// `RemoteGoTo` e JavaScript ficam de fora: nada aqui abre o mundo externo.
+/// Destino fora do documento é descartado — o clique num link quebrado não
+/// navega, em vez de cair na última página.
+fn links_from_page(page: &PdfPage<'_>, total: u32) -> Vec<PageLink> {
+    let annotations = page.annotations();
+    let mut out = Vec::new();
+    for index in 0..annotations.len() {
+        let Ok(annotation) = annotations.get(index) else {
+            continue;
+        };
+        let PdfPageAnnotation::Link(link_annotation) = &annotation else {
+            continue;
+        };
+        let Ok(link) = link_annotation.link() else {
+            continue;
+        };
+        let Some(action) = link.action() else {
+            continue;
+        };
+        let Some(local) = action.as_local_destination_action() else {
+            continue;
+        };
+        let Ok(dest) = local.destination() else {
+            continue;
+        };
+        let Ok(page_index) = dest.page_index() else {
+            continue;
+        };
+        if page_index as u32 >= total {
+            continue;
+        }
+        let Ok(rect) = link.rect() else {
+            continue;
+        };
+        out.push(PageLink {
+            rect: Quad::from_rect(
+                rect.left().value,
+                rect.bottom().value,
+                rect.right().value,
+                rect.top().value,
+            ),
+            dest: LinkDest {
+                page: PageNo::from_index(page_index as u32),
+                top: dest_top(&dest),
+            },
+        });
+    }
+    out
+}
+
+/// Topo do destino em espaço PDF, quando o `/XYZ` (ou o `/FitH`) traz a
+/// coordenada. Sem ela o salto vai ao topo da página.
+fn dest_top(dest: &PdfDestination<'_>) -> Option<f32> {
+    match dest.view_settings().ok()? {
+        PdfDestinationViewSettings::SpecificCoordinatesAndZoom(_, Some(y), _) => Some(y.value),
+        PdfDestinationViewSettings::FitPageHorizontallyToWindow(Some(y)) => Some(y.value),
+        _ => None,
+    }
 }
 
 /// `FPDF_GetPageSizeByIndexF` lê só o dicionário da página: carregar cada
@@ -1668,7 +1734,7 @@ mod tests {
         assert!(engine.page_count() > 1);
         assert_eq!(boxes.len() as u32, engine.page_count());
         for (index, box_) in boxes.iter().enumerate() {
-            let (media, _) = engine
+            let (media, ..) = engine
                 .page_data(PageNo::from_index(index as u32))
                 .expect("page data");
             assert!((box_.width - media.width).abs() < 0.01);
@@ -1705,6 +1771,93 @@ mod tests {
             pdf.stream(content_id, &content.finish());
         }
         Arc::from(pdf.finish())
+    }
+
+    /// PDF gerado no teste com três links na página 1: salto interno para a
+    /// página 2 (`/XYZ` com topo), `/URI` e destino nomeado inexistente. Só o
+    /// primeiro pode chegar à sessão.
+    fn synthetic_link_pdf() -> Arc<[u8]> {
+        use pdf_writer::types::{ActionType, AnnotationType};
+        use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
+        let mut pdf = Pdf::new();
+        let catalog = Ref::new(1);
+        let tree = Ref::new(2);
+        let (page1, content1) = (Ref::new(3), Ref::new(4));
+        let (page2, content2) = (Ref::new(5), Ref::new(6));
+        let (inner, web, broken) = (Ref::new(7), Ref::new(8), Ref::new(9));
+        pdf.catalog(catalog).pages(tree);
+        pdf.pages(tree).kids([page1, page2]).count(2);
+        let mut page = pdf.page(page1);
+        page.media_box(Rect::new(0.0, 0.0, 612.0, 792.0))
+            .parent(tree)
+            .contents(content1)
+            .annotations([inner, web, broken]);
+        page.finish();
+        let mut second = pdf.page(page2);
+        second
+            .media_box(Rect::new(0.0, 0.0, 612.0, 792.0))
+            .parent(tree)
+            .contents(content2);
+        second.finish();
+        for content_id in [content1, content2] {
+            let mut content = Content::new();
+            content.set_fill_rgb(1.0, 1.0, 1.0);
+            content.rect(0.0, 0.0, 612.0, 792.0);
+            content.fill_nonzero();
+            pdf.stream(content_id, &content.finish());
+        }
+        let mut link = pdf.annotation(inner);
+        link.subtype(AnnotationType::Link)
+            .rect(Rect::new(72.0, 750.0, 260.0, 772.0));
+        link.action()
+            .action_type(ActionType::GoTo)
+            .destination()
+            .page(page2)
+            .xyz(0.0, 700.0, None);
+        link.finish();
+        let mut link = pdf.annotation(web);
+        link.subtype(AnnotationType::Link)
+            .rect(Rect::new(72.0, 700.0, 260.0, 722.0));
+        link.action()
+            .action_type(ActionType::Uri)
+            .uri(Str(b"https://example.com"));
+        link.finish();
+        let mut link = pdf.annotation(broken);
+        link.subtype(AnnotationType::Link)
+            .rect(Rect::new(72.0, 650.0, 260.0, 672.0));
+        link.action()
+            .action_type(ActionType::GoTo)
+            .destination_named(Name(b"nope"));
+        link.finish();
+        Arc::from(pdf.finish())
+    }
+
+    #[test]
+    fn internal_links_come_with_target_page_and_top() {
+        let Ok(engine) = PdfiumEngine::open(synthetic_link_pdf()) else {
+            return; // sem Pdfium ao lado do binário de teste
+        };
+        let (_, _, links) = engine.page_data(PageNo::first()).expect("page data");
+        assert_eq!(links.len(), 1, "só o salto interno vira link: {links:?}");
+        let link = links[0];
+        assert_eq!(link.dest.page, PageNo::from_index(1));
+        assert_eq!(link.dest.top, Some(700.0));
+        assert!((link.rect.x0 - 72.0).abs() < 0.01, "{link:?}");
+        assert!((link.rect.y2 - 772.0).abs() < 0.01, "{link:?}");
+        let (_, _, second) = engine.page_data(PageNo::from_index(1)).expect("página 2");
+        assert!(second.is_empty(), "página sem link: {second:?}");
+        // Nenhuma fixture do repo tem link: o caminho novo não muda nada nelas.
+        for name in [
+            "guia-folio.pdf",
+            "sumario-folio.pdf",
+            "contrato-assinado.pdf",
+        ] {
+            let Some(sample) = sample_engine(name) else {
+                continue;
+            };
+            let (_, _, links) = sample.page_data(PageNo::first()).expect("page data");
+            assert!(links.is_empty(), "{name} ganhou link: {links:?}");
+        }
     }
 
     /// PDF gerado no teste com `/PageLabels`: cada seção é
@@ -1818,7 +1971,7 @@ mod tests {
         let boxes = engine.media_boxes().expect("caixas");
         assert_eq!(boxes.len(), pages.len());
         for (index, box_) in boxes.iter().enumerate() {
-            let (media, _) = engine
+            let (media, ..) = engine
                 .page_data(PageNo::from_index(index as u32))
                 .expect("page data");
             assert!((box_.width - media.width).abs() < 0.01, "página {index}");
@@ -1850,7 +2003,7 @@ mod tests {
                 return; // sem Pdfium ao lado do binário de teste
             };
             let page = PageNo::first();
-            let (media, layer) = engine.page_data(page).expect("page data");
+            let (media, layer, _) = engine.page_data(page).expect("page data");
             assert!(!layer.glyphs.is_empty(), "/Rotate {rotate}: sem texto");
             for step in 0..4u8 {
                 let surface = engine
@@ -1912,7 +2065,7 @@ mod tests {
             let Ok(engine) = PdfiumEngine::open(synthetic_rotated_text_pdf(rotate)) else {
                 return; // sem Pdfium ao lado do binário de teste
             };
-            let (_, text) = engine.page_data(page).expect("page data");
+            let (_, text, _) = engine.page_data(page).expect("page data");
             // O Pdfium não lista as linhas na mesma ordem em toda rotação: no
             // 0 e no 180 os três primeiros glifos vêm da linha de y ≈ 760, no
             // 90 da de y ≈ 724, no 270 voltam à de 760. Não importa qual linha
@@ -2055,7 +2208,7 @@ mod tests {
         let Some(engine) = sample_engine("guia-folio.pdf") else {
             return;
         };
-        let (_, layer) = engine.page_data(PageNo::first()).expect("texto");
+        let (_, layer, _) = engine.page_data(PageNo::first()).expect("texto");
         assert!(!layer.glyphs.is_empty());
         let total: usize = layer.glyphs.iter().map(Glyph::byte_len).sum();
         assert_eq!(total, layer.plain.len(), "cada byte do plain é de um glifo");
@@ -2088,7 +2241,7 @@ mod tests {
         for index in 0..pages.len() as u32 {
             let page = PageNo::from_index(index);
             let media = engine.media(page).expect("tamanho");
-            let (loaded, _) = engine.page_data(page).expect("page data");
+            let (loaded, ..) = engine.page_data(page).expect("page data");
             assert!((media.width - loaded.width).abs() < 0.01);
             assert!((media.height - loaded.height).abs() < 0.01);
         }
@@ -2221,7 +2374,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (media, text) = engine.page_data(page).expect("page data");
+        let (media, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let Some(first) = quads.first().copied() else {
             return;
@@ -2333,7 +2486,7 @@ mod tests {
         let reopened =
             PdfiumEngine::open(Arc::from(saved)).expect("o motor precisa reabrir a cópia salva");
         assert_eq!(reopened.page_count(), pages);
-        let (re_media, _) = reopened.page_data(page).expect("media da cópia");
+        let (re_media, ..) = reopened.page_data(page).expect("media da cópia");
         assert!((re_media.width - media.width).abs() < 0.5);
         assert!((re_media.height - media.height).abs() < 0.5);
 
@@ -2453,7 +2606,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let annotations = vec![Annotation {
             id: 1,
@@ -2497,7 +2650,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let annotations: Vec<Annotation> = [
             AnnotKind::Highlight,
@@ -2551,7 +2704,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let phrase = "leitor de PDF ";
         let Some(start) = text.plain.find(phrase) else {
             return;
@@ -2650,7 +2803,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(2).map(|g| g.quad()).collect();
         let Some(first) = quads.first().copied() else {
             return;
@@ -2712,7 +2865,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         let annotations = vec![Annotation {
             id: 1,
@@ -2819,7 +2972,7 @@ mod tests {
             return;
         };
         let page = PageNo::first();
-        let (_, text) = engine.page_data(page).expect("page data");
+        let (_, text, _) = engine.page_data(page).expect("page data");
         let quads: Vec<Quad> = text.glyphs.iter().take(3).map(|g| g.quad()).collect();
         if quads.is_empty() {
             return;
