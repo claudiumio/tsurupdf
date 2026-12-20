@@ -1214,6 +1214,16 @@ impl Clone for NoteDraft {
     }
 }
 
+/// Editor da nota de um marcador pessoal (#221, F-MARC-08): página dona e o
+/// texto em edição. `existed` diz se a página já tinha marcador ao abrir —
+/// decide se salvar com texto vazio apenas limpa a nota ou não faz nada.
+#[derive(Debug, Clone)]
+pub(crate) struct BookmarkNoteDraft {
+    pub(crate) page: PageNo,
+    pub(crate) text: String,
+    pub(crate) existed: bool,
+}
+
 /// Arrasto do marcador de uma nota em curso (press no marcador + arrasto além
 /// do limiar): posição do marcador no press + deslocamento em pontos de
 /// página. Só o ícone amarelo anda; o trecho marcado fica onde está.
@@ -1282,6 +1292,8 @@ pub(crate) enum PaletteAction {
     FocusSearch,
     /// Toggle bookmark na página atual (#134, F-MARC-07).
     ToggleBookmark,
+    /// Nota curta do marcador da página atual (#221, F-MARC-08).
+    EditBookmarkNote,
     /// Entra no escopo de marcações, só a página visível (#130, F-MARC-03).
     FindAnnotsPage,
     /// Entra no escopo de marcações, todas as abas abertas (#130, F-MARC-03).
@@ -1293,7 +1305,7 @@ pub(crate) enum PaletteAction {
 }
 
 impl PaletteAction {
-    pub(crate) const ALL: [PaletteAction; 14] = [
+    pub(crate) const ALL: [PaletteAction; 15] = [
         PaletteAction::OpenFile,
         PaletteAction::GoToPage,
         PaletteAction::ZoomIn,
@@ -1304,6 +1316,7 @@ impl PaletteAction {
         PaletteAction::TogglePages,
         PaletteAction::FocusSearch,
         PaletteAction::ToggleBookmark,
+        PaletteAction::EditBookmarkNote,
         PaletteAction::FindAnnotsPage,
         PaletteAction::FindAnnotsDocs,
         PaletteAction::ToggleTool,
@@ -1335,6 +1348,7 @@ impl PaletteAction {
             PaletteAction::TogglePages => Message::TogglePages,
             PaletteAction::FocusSearch => Message::FocusSearch,
             PaletteAction::ToggleBookmark => Message::ToggleBookmark,
+            PaletteAction::EditBookmarkNote => Message::EditBookmarkNote,
             PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => return None,
             PaletteAction::ToggleTool => Message::ToggleTool,
             PaletteAction::ToggleFocusMode => Message::ToggleFocusMode,
@@ -1456,7 +1470,9 @@ pub(crate) enum PaletteItem {
     /// Marcador pessoal do documento ativo (#134, F-MARC-07).
     BookmarkHit {
         page: PageNo,
-        /// "Marcador · 5" — a linha única do item, sem segunda linha.
+        /// Nota curta do marcador; `None` = sem nota (#221).
+        note: Option<String>,
+        /// "Marcador · 5" — título quando não há nota, segunda linha quando há.
         label: String,
     },
 }
@@ -1479,6 +1495,7 @@ impl PaletteItem {
             PaletteAction::TogglePages => lang.pick("Painel de páginas", "Pages panel"),
             PaletteAction::FocusSearch => lang.pick("Buscar no documento", "Find in document"),
             PaletteAction::ToggleBookmark => lang.pick("Alternar marcador", "Toggle bookmark"),
+            PaletteAction::EditBookmarkNote => lang.pick("Nota do marcador…", "Bookmark note…"),
             PaletteAction::FindAnnotsPage => {
                 lang.pick("Marcações nesta página", "Annotations on this page")
             }
@@ -1525,7 +1542,7 @@ impl PaletteItem {
                 label,
                 ..
             } => note.as_deref().or(excerpt.as_deref()).unwrap_or(label),
-            Self::BookmarkHit { label, .. } => label,
+            Self::BookmarkHit { note, label, .. } => note.as_deref().unwrap_or(label),
         }
     }
 
@@ -1540,8 +1557,9 @@ impl PaletteItem {
                 excerpt,
                 ..
             } => (note.is_some() || excerpt.is_some()).then_some(label.as_str()),
-            Self::BookmarkHit { .. }
-            | Self::DocHit { .. }
+            // Com nota o título é a nota; o rótulo ("Marcador · 5") desce.
+            Self::BookmarkHit { note, label, .. } => note.as_ref().map(|_| label.as_str()),
+            Self::DocHit { .. }
             | Self::OutlineRow { .. }
             | Self::Recent { .. }
             | Self::File { .. } => None,
@@ -1988,18 +2006,24 @@ impl PaletteContext {
                     (None, None) => None,
                 };
                 score.map(|s| {
-                    let label = match note.as_deref() {
-                        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-                        _ => format!(
-                            "{} · {}",
-                            self.lang.pick("Marcador", "Bookmark"),
-                            page.index() + 1
-                        ),
-                    };
+                    let note = note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string);
+                    let label = format!(
+                        "{} · {}",
+                        self.lang.pick("Marcador", "Bookmark"),
+                        page.index() + 1
+                    );
                     (
                         s,
                         SourceRank::Bookmark,
-                        PaletteItem::BookmarkHit { page: *page, label },
+                        PaletteItem::BookmarkHit {
+                            page: *page,
+                            note,
+                            label,
+                        },
                     )
                 })
             })
@@ -3054,6 +3078,8 @@ pub struct Ready {
     recents: Vec<PathBuf>,
     /// Marcadores pessoais do documento (#134, F-MARC-07); carregados ao abrir.
     bookmarks: Vec<crate::bookmarks::Bookmark>,
+    /// Editor da nota de um marcador (#221): `None` = fechado.
+    pub(crate) bookmark_note: Option<BookmarkNoteDraft>,
     /// DPR da janela: bitmap sai em px físicos (zoom CSS × isto).
     pub render_scale: f32,
     open_gen: u64,
@@ -3780,6 +3806,11 @@ pub enum Message {
     FocusSearch,
     /// Toggle bookmark na página atual (#134, F-MARC-07).
     ToggleBookmark,
+    /// Abre o editor da nota curta do marcador da página atual (#221).
+    EditBookmarkNote,
+    BookmarkNoteChanged(String),
+    BookmarkNoteSave,
+    BookmarkNoteCancel,
     /// Gira a vista 90° no sentido horário (ciclo 0→1→2→3→0).
     RotateView,
     SetViewport(Viewport),
@@ -4801,6 +4832,37 @@ impl Session {
                 }
                 Task::none()
             }
+            Message::EditBookmarkNote => {
+                let _ = self.palette_close();
+                if let Session::Ready(ready) = self {
+                    if ready.open_bookmark_note() {
+                        return iced::widget::operation::focus(
+                            crate::view::bookmark_note_input_id(),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::BookmarkNoteChanged(text) => {
+                if let Session::Ready(ready) = self {
+                    if let Some(draft) = ready.bookmark_note.as_mut() {
+                        draft.text = text;
+                    }
+                }
+                Task::none()
+            }
+            Message::BookmarkNoteSave => {
+                if let Session::Ready(ready) = self {
+                    ready.save_bookmark_note();
+                }
+                Task::none()
+            }
+            Message::BookmarkNoteCancel => {
+                if let Session::Ready(ready) = self {
+                    ready.bookmark_note = None;
+                }
+                Task::none()
+            }
             Message::RotateView => {
                 let follow = if let Session::Ready(ready) = self {
                     ready.view_rotation = (ready.view_rotation + 1) & 3;
@@ -5641,9 +5703,13 @@ impl Session {
             }
             Message::EscapeCaptured => {
                 // Esc veio de um campo focado (o iced capturou para desfocar).
-                // Só o cartão de impressão, que é modal, fecha com ele; sem
-                // cartão, nenhum rascunho, painel, paleta ou busca é tocado,
-                // e o campo apenas perde o foco (#CLA-70, #288).
+                // Só os modais (cartão de impressão, editor da nota do
+                // marcador) fecham com ele; sem eles, nenhum rascunho, painel,
+                // paleta ou busca é tocado, e o campo apenas perde o foco
+                // (#CLA-70, #288, #221).
+                if matches!(self, Session::Ready(tabs) if tabs.bookmark_note.is_some()) {
+                    return self.update(Message::BookmarkNoteCancel);
+                }
                 if matches!(self, Session::Ready(tabs) if tabs.print_dialog.is_some()) {
                     return self.update(Message::ClosePrintDialog);
                 }
@@ -5672,6 +5738,14 @@ impl Session {
                         ready.print_dialog = None;
                         ready.print_preview = None;
                         ready.drop_print_marks();
+                        return Task::none();
+                    }
+                }
+                // Editor da nota do marcador (#221): modal também, e fecha
+                // antes de qualquer outra camada.
+                if let Session::Ready(ready) = self {
+                    if ready.bookmark_note.is_some() {
+                        ready.bookmark_note = None;
                         return Task::none();
                     }
                 }
@@ -6843,7 +6917,20 @@ impl Session {
         tabs.select(index);
         let ready = tabs.active_mut();
         ready.overflow_open = false;
+        // Nota do marcador digitada é texto que "Salvar" tem de gravar: sem
+        // isto o aviso de fechar só teria Descartar como saída.
+        let had_note = ready.bookmark_note.is_some();
+        if had_note && ready.bookmark_note_dirty() && !ready.save_bookmark_note() {
+            // Erro de gravação: o status já diz o que houve; não fecha.
+            return Task::none();
+        }
+        if had_note {
+            ready.bookmark_note = None;
+        }
         if ready.annotations.is_empty() {
+            if had_note {
+                return self.finish_pending_close();
+            }
             ready.save_status = Some(
                 ready
                     .lang
@@ -6981,7 +7068,9 @@ impl Session {
     fn modal_open(&self) -> bool {
         self.blocks_close()
             || self.settings().open
-            || matches!(self, Session::Ready(tabs) if tabs.note_draft.is_some() || tabs.close_prompt())
+            || matches!(self, Session::Ready(tabs) if tabs.note_draft.is_some()
+                || tabs.bookmark_note.is_some()
+                || tabs.close_prompt())
     }
 
     /// `nav_follow` do documento ativo (sem aba aberta é `Task::none`).
@@ -7955,6 +8044,7 @@ fn acts_on_active_document(message: &Message) -> bool {
             | Message::SetViewMode(_)
             | Message::TogglePages
             | Message::ToggleBookmark
+            | Message::EditBookmarkNote
             | Message::ToggleFocusMode
     )
 }
@@ -9021,7 +9111,23 @@ impl Ready {
     }
 
     fn unsaved(&self) -> bool {
-        self.marks_dirty() || self.note_draft.is_some()
+        self.marks_dirty() || self.note_draft.is_some() || self.bookmark_note_dirty()
+    }
+
+    /// O editor aberto não é trabalho não salvo por si: só o texto que difere
+    /// da nota guardada na página. Abrir e fechar sem digitar, ou reescrever a
+    /// mesma nota (espaço a mais não conta), não pergunta nada.
+    fn bookmark_note_dirty(&self) -> bool {
+        let Some(draft) = self.bookmark_note.as_ref() else {
+            return false;
+        };
+        let stored = self
+            .bookmarks
+            .iter()
+            .find(|bookmark| bookmark.page == draft.page)
+            .and_then(|bookmark| bookmark.note.as_deref())
+            .unwrap_or("");
+        draft.text.trim() != stored
     }
 
     pub(crate) fn selected_annot(&self) -> Option<u64> {
@@ -9692,6 +9798,116 @@ impl Ready {
         self.annot_undo.push(AnnotAction::Add(annot));
         self.annot_redo.clear();
         true
+    }
+
+    /// Abre o editor da nota do marcador da página visível (#221). Salvar cria
+    /// o marcador quando a página ainda não tem um e a nota não está vazia.
+    /// Store ilegível não vira "sem nota": reporta e não abre, senão salvar
+    /// reescreveria a lista a partir de algo que não foi lido.
+    pub(crate) fn open_bookmark_note(&mut self) -> bool {
+        let page = self.visible;
+        let path = self.source.path().to_path_buf();
+        if file_identity(&path).is_none() {
+            self.save_status = Some(
+                self.lang
+                    .pick("Arquivo indisponível", "File unavailable")
+                    .to_string(),
+            );
+            return false;
+        }
+        let live = match crate::bookmarks::read_bookmarks() {
+            Ok(all) => crate::bookmarks::find_bookmarks(&all, &path)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang
+                        .pick("Erro ao ler marcador", "Failed to read bookmark")
+                ));
+                return false;
+            }
+        };
+        let on_page = live.iter().find(|bookmark| bookmark.page == page).cloned();
+        // O que acabou de ser lido passa a ser a referência da comparação de
+        // "mudou algo" — `bookmark_note_dirty` lê esta lista.
+        self.bookmarks = live;
+        self.bookmark_note = Some(BookmarkNoteDraft {
+            page,
+            text: on_page
+                .as_ref()
+                .and_then(|bookmark| bookmark.note.clone())
+                .unwrap_or_default(),
+            existed: on_page.is_some(),
+        });
+        true
+    }
+
+    /// Grava a nota do rascunho no store de marcadores. Falha mantém o editor
+    /// aberto com o texto digitado e a linha de status diz que não gravou —
+    /// nada aqui afirma sucesso sem `save_bookmarks` ter voltado `Ok`.
+    pub(crate) fn save_bookmark_note(&mut self) -> bool {
+        let Some(draft) = self.bookmark_note.as_ref() else {
+            return false;
+        };
+        let page = draft.page;
+        let existed = draft.existed;
+        let text = draft.text.trim().to_string();
+        let path = self.source.path().to_path_buf();
+        let note = (!text.is_empty()).then(|| text.clone());
+        if note.is_none() && !existed {
+            self.bookmark_note = None;
+            return true;
+        }
+        let Some(identity) = file_identity(&path) else {
+            self.save_status = Some(
+                self.lang
+                    .pick("Arquivo indisponível", "File unavailable")
+                    .to_string(),
+            );
+            return false;
+        };
+        let all = match crate::bookmarks::read_bookmarks() {
+            Ok(all) => all,
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang
+                        .pick("Erro ao ler marcador", "Failed to read bookmark")
+                ));
+                return false;
+            }
+        };
+        let updated = crate::bookmarks::set_note(all, path.clone(), page, note.clone(), identity);
+        match crate::bookmarks::save_bookmarks(&updated) {
+            Ok(()) => {
+                self.bookmarks = crate::bookmarks::find_bookmarks(&updated, &path)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                self.bookmark_note = None;
+                self.save_status = Some(
+                    match note {
+                        Some(_) => self
+                            .lang
+                            .pick("Nota do marcador salva", "Bookmark note saved"),
+                        None => self
+                            .lang
+                            .pick("Nota do marcador removida", "Bookmark note removed"),
+                    }
+                    .to_string(),
+                );
+                true
+            }
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang.pick("Erro ao salvar nota", "Failed to save note")
+                ));
+                false
+            }
+        }
     }
 
     /// Abre o rascunho de nota da seleção atual (N / menu ⋯); `false` sem
@@ -11252,6 +11468,7 @@ impl Document {
                     .cloned()
                     .collect()
             },
+            bookmark_note: None,
             render_scale: 1.0,
             theme: Theme::Dark,
             lang: Lang::Pt,
@@ -13462,7 +13679,7 @@ mod tests {
         apply(&mut session, Message::OpenPalette);
         let palette = home_palette(&session).expect("paleta aberta");
         // Abrir e as fontes do Início primeiro (o recente não se repete como
-        // PDF da pasta, pastas não entram); depois as 13 ações de documento,
+        // PDF da pasta, pastas não entram); depois as 14 ações de documento,
         // bloqueadas e com a condição no lugar do atalho.
         let kinds = palette_kinds(palette);
         assert_eq!(
@@ -13473,7 +13690,7 @@ mod tests {
                 "file balanco.pdf".to_string(),
             ]
         );
-        assert_eq!(kinds.len(), 16, "abrir + 13 bloqueadas + 2 arquivos");
+        assert_eq!(kinds.len(), 17, "abrir + 14 bloqueadas + 2 arquivos");
         // A condição vale para todas: uma linha acima do campo, e cada linha
         // bloqueada segue mostrando o atalho que passa a valer com o PDF.
         assert_eq!(
@@ -23859,11 +24076,23 @@ mod tests {
     fn bookmark_palette_row_titles_from_its_label() {
         let item = PaletteItem::BookmarkHit {
             page: PageNo::from_index(4),
+            note: None,
             label: "Marcador · 5".into(),
         };
         assert_eq!(item.title(), "Marcador · 5", "sem nota, a linha tem título");
         assert_eq!(item.subtitle(), None, "o rótulo não se repete embaixo");
         assert_eq!(item.icon(), "pages");
+
+        // Com nota (#221) a nota é o título e o rótulo desce para a 2ª linha:
+        // a linha nunca fica vazia e nunca perde a página.
+        let item = PaletteItem::BookmarkHit {
+            page: PageNo::from_index(4),
+            note: Some("Revisar o capítulo 2".into()),
+            label: "Marcador · 5".into(),
+        };
+        assert_eq!(item.title(), "Revisar o capítulo 2");
+        assert_eq!(item.subtitle(), Some("Marcador · 5"));
+        assert!(item.has_sub_line());
     }
 
     #[test]
@@ -23885,6 +24114,501 @@ mod tests {
         });
         assert!(store.is_dir(), "o store não virou arquivo");
         let _ = std::fs::remove_dir(&store);
+    }
+
+    /// #221: o leitor cria a nota, ela persiste e volta na reabertura; depois a
+    /// mesma página é editada e a nota nova é a que volta do disco.
+    #[test]
+    fn bookmark_note_is_created_edited_and_survives_reopen() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-session",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            {
+                let doc = active_ready(&session);
+                let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+                assert_eq!(draft.page, doc.visible);
+                assert!(!draft.existed, "a página ainda não tinha marcador");
+                assert_eq!(draft.text, "", "sem nota, o campo abre vazio");
+            }
+
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("Rever o anexo".into()),
+            );
+            apply(&mut session, Message::BookmarkNoteSave);
+            {
+                let doc = active_ready(&session);
+                assert!(doc.bookmark_note.is_none(), "salvar fecha o editor");
+                assert_eq!(doc.bookmarks.len(), 1);
+                assert_eq!(doc.bookmarks[0].note.as_deref(), Some("Rever o anexo"));
+                let status = doc.save_status.clone().unwrap_or_default();
+                assert!(status.contains("Nota do marcador salva"), "{status}");
+            }
+
+            // Reabrir o mesmo arquivo: a nota vem do store, com a página.
+            let Some(reopened) = sample_ready() else {
+                return;
+            };
+            assert_eq!(reopened.source.path(), path);
+            assert_eq!(reopened.bookmarks.len(), 1, "o marcador voltou");
+            assert_eq!(reopened.bookmarks[0].note.as_deref(), Some("Rever o anexo"));
+
+            // Editar: o editor abre com a nota atual e a substitui.
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::EditBookmarkNote);
+            {
+                let doc = active_ready(&session);
+                let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+                assert!(draft.existed, "a página já tinha marcador");
+                assert_eq!(draft.text, "Rever o anexo");
+            }
+            apply(&mut session, Message::BookmarkNoteChanged("Anexo 2".into()));
+            apply(&mut session, Message::BookmarkNoteSave);
+            {
+                let doc = active_ready(&session);
+                assert_eq!(doc.bookmarks[0].note.as_deref(), Some("Anexo 2"));
+            }
+            let back = crate::bookmarks::read_bookmarks().unwrap();
+            let found = crate::bookmarks::find_bookmarks(&back, &path);
+            assert_eq!(found.len(), 1, "editar não duplica o marcador");
+            assert_eq!(found[0].note.as_deref(), Some("Anexo 2"));
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: o editor lê o store na hora de abrir, não o cache da abertura do
+    /// documento — outra instância que grave no meio aparece no campo.
+    #[test]
+    fn bookmark_note_opens_with_the_note_another_instance_wrote() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-other", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            // Outra instância grava entre a abertura e o clique no comando.
+            let written = crate::bookmarks::set_note(
+                crate::bookmarks::read_bookmarks().unwrap(),
+                path.clone(),
+                page,
+                Some("do disco".into()),
+                identity,
+            );
+            crate::bookmarks::save_bookmarks(&written).unwrap();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            let doc = active_ready(&session);
+            let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+            assert_eq!(draft.text, "do disco");
+            assert!(draft.existed, "o marcador já existia no store");
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: a nota salva na página 2 volta depois de reabrir o arquivo, e
+    /// ativar a linha da paleta leva à página exata dela — o índice do store
+    /// é físico (base 0), o rótulo da linha é `Marcador · 2` (base 1).
+    #[test]
+    fn bookmark_note_row_reopens_and_jumps_back_to_its_page() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-row", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            ready.visible = PageNo::from_index(1);
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("Revisar o anexo".into()),
+            );
+            apply(&mut session, Message::BookmarkNoteSave);
+            let raw = std::fs::read_to_string(&store).unwrap();
+            assert_eq!(raw.lines().count(), 1, "uma linha só: {raw:?}");
+            assert!(raw.starts_with("1\tRevisar o anexo\t"), "{raw:?}");
+
+            // Reabrir: o marcador volta na página 2, com a nota.
+            let Some(reopened) = sample_ready() else {
+                return;
+            };
+            assert_eq!(reopened.visible, PageNo::first(), "o doc abre na 1");
+            assert_eq!(reopened.bookmarks.len(), 1);
+            assert_eq!(reopened.bookmarks[0].page, PageNo::from_index(1));
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::PaletteQuery("Revisar".into()));
+            if let Session::Ready(tabs) = &mut session {
+                let palette = tabs.palette.as_mut().expect("paleta aberta");
+                let row = palette
+                    .items
+                    .iter()
+                    .find(|item| matches!(item, PaletteItem::BookmarkHit { .. }))
+                    .expect("linha do marcador na paleta");
+                assert_eq!(row.title(), "Revisar o anexo");
+                assert_eq!(row.subtitle(), Some("Marcador · 2"));
+                let index = palette
+                    .items
+                    .iter()
+                    .position(|item| matches!(item, PaletteItem::BookmarkHit { .. }))
+                    .unwrap();
+                palette.selected = Some(index);
+            }
+            apply(&mut session, Message::PaletteConfirm);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert!(!tabs.palette_open());
+                    assert_eq!(tabs.visible, PageNo::from_index(1), "voltou à página 2");
+                }
+                other => panic!("esperava Ready, veio {other:?}"),
+            }
+            assert!(path.exists());
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: nota do marcador no campo é trabalho não salvo: fechar pede
+    /// confirmação (`CloseAsk`) em vez de jogar o texto fora, como o rascunho
+    /// de nota da seleção já fazia.
+    #[test]
+    fn close_with_bookmark_note_draft_asks() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-modal", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("ainda digitando".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert_eq!(tabs.close_ask, Some(CloseTarget::Document));
+                    let draft = tabs
+                        .bookmark_note
+                        .as_ref()
+                        .expect("o editor continua aberto");
+                    assert_eq!(draft.text, "ainda digitando");
+                }
+                other => panic!("nota digitada pede confirmação, veio {other:?}"),
+            }
+            apply(&mut session, Message::CloseCancel);
+            let doc = active_ready(&session);
+            assert!(doc.bookmark_note.is_some());
+            assert_eq!(
+                doc.bookmark_note.as_ref().unwrap().text,
+                "ainda digitando",
+                "cancelar não mexe no texto"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: a comparação de "mudou algo" usa a página do rascunho, não a
+    /// visível — o leitor pode navegar com o editor aberto, e a nota guardada
+    /// de outra página não pode fazer o editor intocado parecer sujo.
+    #[test]
+    fn untouched_note_stays_clean_after_navigating_away() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-navigated",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut entries = crate::bookmarks::read_bookmarks().unwrap();
+            for (index, note) in [(0u32, "primeira"), (1, "segunda")] {
+                entries = crate::bookmarks::set_note(
+                    entries,
+                    path.clone(),
+                    PageNo::from_index(index),
+                    Some(note.to_string()),
+                    identity,
+                );
+            }
+            crate::bookmarks::save_bookmarks(&entries).unwrap();
+            ready.visible = PageNo::first();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            {
+                let doc = active_ready(&session);
+                let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+                assert_eq!(draft.page, PageNo::first());
+                assert_eq!(draft.text, "primeira");
+            }
+            // O leitor rola para a página 2 com o editor aberto: o rascunho
+            // continua sendo o da página 1.
+            apply(&mut session, Message::Nav(NavCmd::Next));
+            assert_eq!(active_ready(&session).visible, PageNo::from_index(1));
+            apply(&mut session, Message::CloseTabActive);
+            assert!(
+                matches!(session, Session::Empty(_)),
+                "nota intocada da página 1 continua limpa com a página 2 na tela"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: abrir o editor e fechar sem digitar não é trabalho não salvo —
+    /// nada mudou em relação ao que está no store, então o documento fecha.
+    #[test]
+    fn opening_the_note_editor_without_typing_closes_the_document() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-clean", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            assert!(matches!(&session, Session::Ready(tabs) if tabs.bookmark_note.is_some()));
+            apply(&mut session, Message::CloseTabActive);
+            assert!(
+                matches!(session, Session::Empty(_)),
+                "editor intocado não pode pedir confirmação"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: reescrever a mesma nota que já está no disco também não conta
+    /// como mudança.
+    #[test]
+    fn unchanged_note_closes_without_asking() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-same", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let written = crate::bookmarks::set_note(
+                crate::bookmarks::read_bookmarks().unwrap(),
+                path.clone(),
+                page,
+                Some("revisar o anexo".into()),
+                identity,
+            );
+            crate::bookmarks::save_bookmarks(&written).unwrap();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("  revisar o anexo  ".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            assert!(
+                matches!(session, Session::Empty(_)),
+                "nota igual ao disco, só com espaço a mais, não pergunta"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: "Salvar" no aviso de fechar grava a nota do marcador e fecha —
+    /// e um segundo Salvar não repete a gravação nem diz "Nada para salvar".
+    #[test]
+    fn close_save_writes_the_bookmark_note_and_closes() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-save", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("anotar no fechamento".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            apply(&mut session, Message::CloseSave);
+            assert!(matches!(session, Session::Empty(_)), "Salvar fecha");
+            let back = crate::bookmarks::read_bookmarks().unwrap();
+            let found = crate::bookmarks::find_bookmarks(&back, &path);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].page, page);
+            assert_eq!(found[0].note.as_deref(), Some("anotar no fechamento"));
+            apply(&mut session, Message::CloseSave);
+            assert!(matches!(session, Session::Empty(_)));
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: com marcação e nota juntas, o Salvar do aviso grava a nota antes
+    /// de abrir o diálogo de cópia marcada; cancelar o diálogo não a perde.
+    #[test]
+    fn close_save_writes_the_note_before_the_markup_dialog() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        ready.annotations.push(unsaved_mark());
+        // Documento assinado: o Salvar para no aviso de assinatura, antes do
+        // diálogo de arquivo (que não abre fora de uma janela real).
+        ready.signatures = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: vec![one_signature()],
+        });
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-markup",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("antes do diálogo".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            apply(&mut session, Message::CloseSave);
+            let back = crate::bookmarks::read_bookmarks().unwrap();
+            let found = crate::bookmarks::find_bookmarks(&back, &path);
+            assert_eq!(
+                found.first().and_then(|b| b.note.as_deref()),
+                Some("antes do diálogo"),
+                "a nota já está no store antes do diálogo"
+            );
+            assert_eq!(found[0].page, page);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert!(tabs.marks_dirty(), "a marcação ainda espera o Salvar");
+                    assert!(tabs.save_warning, "o aviso de assinatura segura o Salvar");
+                    assert_eq!(tabs.close_ask, Some(CloseTarget::Document));
+                    assert!(tabs.bookmark_note.is_none(), "a nota já foi gravada");
+                }
+                other => panic!("esperava o documento aberto, veio {other:?}"),
+            }
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: falha ao gravar não pode fechar o editor nem dizer que guardou.
+    #[test]
+    fn bookmark_note_unreadable_store_keeps_the_draft_and_reports() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-broken",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        let _ = std::fs::remove_dir(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("rascunho".into()),
+            );
+            // O store vira diretório: gravar ali falha de verdade.
+            std::fs::create_dir_all(&store).unwrap();
+            apply(&mut session, Message::BookmarkNoteSave);
+            let doc = active_ready(&session);
+            let draft = doc
+                .bookmark_note
+                .as_ref()
+                .expect("editor continua aberto com o texto");
+            assert_eq!(draft.text, "rascunho");
+            assert!(doc.bookmarks.is_empty());
+            let status = doc.save_status.clone().unwrap_or_default();
+            assert!(status.contains("Erro ao ler marcador"), "{status}");
+            assert!(
+                !status.contains("salva"),
+                "sem gravação não há promessa de salvamento: {status}"
+            );
+        });
+        let _ = std::fs::remove_dir(&store);
+    }
+
+    /// Store legível e gravação impossível: a leitura passa, quem falha é
+    /// `save_bookmarks`. O editor continua aberto com o texto digitado, o
+    /// status diz que não gravou e o arquivo fica intacto.
+    #[cfg(unix)]
+    #[test]
+    fn bookmark_note_write_failure_keeps_the_draft_and_reports() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-readonly",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("bookmarks");
+        std::fs::write(&store, "").unwrap();
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("rascunho".into()),
+            );
+            let open = std::fs::metadata(&dir).unwrap().permissions();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // Raiz ignora o bit de escrita do dono: sem como forçar a falha.
+            let forced = std::fs::write(dir.join("probe"), b"x").is_err();
+            let _ = std::fs::remove_file(dir.join("probe"));
+            if !forced {
+                std::fs::set_permissions(&dir, open).unwrap();
+                return;
+            }
+            apply(&mut session, Message::BookmarkNoteSave);
+            std::fs::set_permissions(&dir, open).unwrap();
+            let doc = active_ready(&session);
+            let draft = doc
+                .bookmark_note
+                .as_ref()
+                .expect("editor continua aberto com o texto");
+            assert_eq!(draft.text, "rascunho");
+            assert!(doc.bookmarks.is_empty());
+            let status = doc.save_status.clone().unwrap_or_default();
+            assert!(status.contains("Erro ao salvar nota"), "{status}");
+            assert!(
+                !status.contains("Nota do marcador salva"),
+                "sem gravação não há promessa de salvamento: {status}"
+            );
+            assert_eq!(std::fs::read_to_string(&store).unwrap(), "", "nada gravado");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -24108,13 +24832,14 @@ mod tests {
                 "Painel de páginas",
                 "Buscar no documento",
                 "Alternar marcador",
+                "Nota do marcador…",
                 "Marcações nesta página",
                 "Marcações em todos os PDFs abertos",
                 "Alternar ferramenta",
                 "Modo foco",
             ])
         );
-        assert_eq!(PaletteAction::ALL.len(), 14);
+        assert_eq!(PaletteAction::ALL.len(), 15);
         // Toda ação registrada entra na lista — descoberta não depende de
         // uma segunda tabela — e carrega uma segunda linha útil.
         let mut palette = PaletteState::fresh(PaletteContext::default());
