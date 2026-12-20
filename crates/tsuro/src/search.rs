@@ -149,121 +149,49 @@ pub struct Hit {
     pub quad: Quad,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LowerChar {
-    lower: char,
-    byte_start: usize,
-    byte_end: usize,
-}
-
-fn lower_plain_map(plain: &str) -> Vec<LowerChar> {
-    // NFC antes de minusculizar (#79b): o Pdfium entrega um `char` por
-    // `unicode_string`, então o `plain` pode guardar NFD (`e` + combining)
-    // enquanto o teclado entrega NFC (`é`). Compor aqui alinha os dois
-    // lados sem mexer nos bytes — `byte_start/end` continuam no `plain`.
-    //
-    // ASCII é o caminho quente (documento inteiro por tecla): o `char` já
-    // está em NFC e cabe em um byte, então não há o que compor nem alocar.
-    // Só o caminho não-ASCII paga a composição abaixo.
-    let mut mapped = Vec::with_capacity(plain.chars().count());
-    let mut cursor = plain;
-    for ch in plain.chars().nfc() {
-        let byte_start = plain.len() - cursor.len();
-        if ch.is_ascii() {
-            // NFC de um ASCII é ele mesmo (a exceção, KELVIN SIGN, também
-            // mede 3 bytes no primeiro char cru, então o range é exato).
-            let width = cursor.chars().next().map_or(0, char::len_utf8);
-            mapped.push(LowerChar {
-                lower: ch.to_ascii_lowercase(),
-                byte_start,
-                byte_end: byte_start + width,
-            });
-            cursor = &cursor[width..];
-            continue;
-        }
-        // Consome do `plain` os chars que compõem `ch`: 1 em NFC, 2+ em
-        // NFD (`e` + combining). O range cobre os bytes originais.
-        let mut width = 0usize;
-        let mut composed: String = String::new();
-        for raw in cursor.chars() {
-            width += raw.len_utf8();
-            composed.push(raw);
-            if composed.chars().nfc().collect::<String>() == ch.to_string() {
-                break;
-            }
-        }
-        cursor = &cursor[width.min(cursor.len())..];
-        let byte_end = byte_start + width;
-        for lower in ch.to_lowercase() {
-            mapped.push(LowerChar {
-                lower,
-                byte_start,
-                byte_end,
-            });
-        }
-    }
-    mapped
+/// Agulha na mesma forma do dobrado da página: NFC e minúscula. Regra única
+/// para ASCII e texto misto — a página inteira já chega dobrada, então o que
+/// sobra por tecla é só esta dobra curta e o `str::find`.
+fn fold_query(query: &str) -> String {
+    query
+        .chars()
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
 }
 
 fn case_insensitive_byte_ranges(
-    plain: &str,
+    layer: &TextLayer,
     needle: &str,
     cap: usize,
 ) -> (Vec<(usize, usize)>, bool) {
-    let needle_nfc: String = needle.chars().nfc().collect();
-    // Caminho rápido ASCII: sem NFC a fazer em nenhum dos lados, os offsets
-    // de `to_ascii_lowercase` coincidem byte a byte com o `plain` original.
-    // Varre sobreposto como o laço Unicode (`aaa` casa `aa` duas vezes).
-    if plain.is_ascii() && needle_nfc.is_ascii() {
-        let lower = plain.to_ascii_lowercase();
-        let needle_lower = needle_nfc.to_ascii_lowercase();
-        if needle_lower.is_empty() {
-            return (Vec::new(), false);
-        }
-        let mut out = Vec::new();
-        let mut from = 0usize;
-        while let Some(rel) = lower[from..].find(&needle_lower) {
-            if out.len() == cap {
-                return (out, true);
-            }
-            let start = from + rel;
-            let end = start + needle_lower.len();
-            out.push((start, end));
-            from = start + 1;
-        }
-        return (out, false);
-    }
-    let needle_chars: Vec<char> = needle_nfc
-        .chars()
-        .flat_map(|ch| ch.to_lowercase())
-        .collect();
-    if needle_chars.is_empty() {
+    let needle_fold = fold_query(needle);
+    if needle_fold.is_empty() {
         return (Vec::new(), false);
     }
-    let mapped = lower_plain_map(plain);
-    if mapped.len() < needle_chars.len() {
-        return (Vec::new(), false);
-    }
+    let hay = layer.folded();
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i + needle_chars.len() <= mapped.len() {
-        if mapped[i..i + needle_chars.len()]
-            .iter()
-            .zip(&needle_chars)
-            .all(|(entry, &nc)| entry.lower == nc)
-        {
-            if out.len() == cap {
-                return (out, true);
-            }
-            let start = mapped[i].byte_start;
-            let end = mapped[i + needle_chars.len() - 1].byte_end;
-            out.push((start, end));
-            i += 1;
-        } else {
-            i += 1;
+    let mut from = 0usize;
+    while let Some(rel) = hay[from..].find(&needle_fold) {
+        if out.len() == cap {
+            return (out, true);
         }
+        let start = from + rel;
+        // Solapado como o caminho ASCII antigo (`aaa` casa `aa` duas vezes),
+        // agora pulando char a char: o dobrado é UTF-8 e cortar em
+        // `start + 1` pode cair no meio de um char.
+        from = next_boundary(hay, start + 1);
+        out.push(layer.plain_range(start, start + needle_fold.len()));
     }
     (out, false)
+}
+
+fn next_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
 }
 
 /// Sem teto, só para os testes: o código de produção sempre passa um `cap`.
@@ -275,7 +203,7 @@ fn find_hits(query: &str, layer: &TextLayer) -> Vec<Hit> {
 /// Varre a página e para em `cap` hits; o `bool` diz se ela tinha mais.
 /// O teto vale desde a varredura: nenhum range além dele é materializado.
 fn find_hits_capped(query: &str, layer: &TextLayer, cap: usize) -> (Vec<Hit>, bool) {
-    let (ranges, more) = case_insensitive_byte_ranges(&layer.plain, query, cap);
+    let (ranges, more) = case_insensitive_byte_ranges(layer, query, cap);
     let mut hits = Vec::with_capacity(ranges.len());
     let mut glyph_idx = 0usize;
     let mut byte_cursor = 0usize;
@@ -331,14 +259,14 @@ mod tests {
 
     #[test]
     fn search_keeps_portuguese_accents() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "texto ação extra".into(),
-            glyphs: vec![Glyph::new(
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "texto ação extra".into(),
+            vec![Glyph::new(
                 "texto ação extra",
                 Quad::from_rect(0.0, 0.0, 10.0, 10.0),
             )],
-        };
+        );
         let hits = Search::derive("ação", &[Some(layer.clone())]);
         assert_eq!(hits.hits().len(), 1);
         let none = Search::derive("acao", &[Some(layer)]);
@@ -347,14 +275,14 @@ mod tests {
 
     #[test]
     fn lazy_search_skips_unloaded_pages() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "texto ação extra".into(),
-            glyphs: vec![Glyph::new(
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "texto ação extra".into(),
+            vec![Glyph::new(
                 "texto ação extra",
                 Quad::from_rect(0.0, 0.0, 10.0, 10.0),
             )],
-        };
+        );
         let mut pages: Vec<Option<TextLayer>> = vec![None; 200];
         pages[0] = Some(layer);
         let hits = Search::derive("ação", &pages);
@@ -370,25 +298,21 @@ mod tests {
             plain.push_str("ação ");
             glyphs.push(Glyph::new("ação ", Quad::from_rect(0.0, 0.0, 10.0, 10.0)));
         }
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain,
-            glyphs,
-        };
+        let layer = TextLayer::new(PageNo::first(), plain, glyphs);
         let hits = find_hits("ação", &layer);
         assert_eq!(hits.len(), 50);
     }
 
     #[test]
     fn search_overlapping_ranges_keep_glyph_quads() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "aa".into(),
-            glyphs: vec![
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "aa".into(),
+            vec![
                 Glyph::new("a", Quad::from_rect(0.0, 0.0, 1.0, 1.0)),
                 Glyph::new("a", Quad::from_rect(1.0, 0.0, 2.0, 1.0)),
             ],
-        };
+        );
         let hits = find_hits("aa", &layer);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].quad.x1 > 1.0);
@@ -396,11 +320,11 @@ mod tests {
 
     #[test]
     fn step_wraps_and_first_prev_goes_last() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "a a a".into(),
-            glyphs: vec![Glyph::new("a a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-        };
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "a a a".into(),
+            vec![Glyph::new("a a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+        );
         let mut search = Search::derive("a", &[Some(layer)]);
         assert_eq!(search.hits().len(), 3);
         assert_eq!(search.current(), None);
@@ -416,11 +340,11 @@ mod tests {
         assert_eq!(search.current(), Some(2), "wrap no início");
         let mut fresh = Search::derive(
             "a",
-            &[Some(TextLayer {
-                page: PageNo::first(),
-                plain: "a a".into(),
-                glyphs: vec![Glyph::new("a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            })],
+            &[Some(TextLayer::new(
+                PageNo::first(),
+                "a a".into(),
+                vec![Glyph::new("a a", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ))],
         );
         fresh.step(-1);
         assert_eq!(fresh.current(), Some(1), "Shift+Enter abre no último");
@@ -431,37 +355,37 @@ mod tests {
 
     #[test]
     fn extend_page_preserves_current_hit() {
-        let first = TextLayer {
-            page: PageNo::first(),
-            plain: "nada aqui".into(),
-            glyphs: vec![Glyph::new(
+        let first = TextLayer::new(
+            PageNo::first(),
+            "nada aqui".into(),
+            vec![Glyph::new(
                 "nada aqui",
                 Quad::from_rect(0.0, 0.0, 10.0, 10.0),
             )],
-        };
+        );
         let mut search = Search::derive("alvo", &[Some(first)]);
         assert!(search.hits().is_empty());
-        let second = TextLayer {
-            page: PageNo::from_index(1),
-            plain: "um alvo só".into(),
-            glyphs: vec![Glyph::new(
+        let second = TextLayer::new(
+            PageNo::from_index(1),
+            "um alvo só".into(),
+            vec![Glyph::new(
                 "um alvo só",
                 Quad::from_rect(0.0, 0.0, 10.0, 10.0),
             )],
-        };
+        );
         search.extend_page(&second);
         assert_eq!(search.hits().len(), 1);
         search.step(1);
         assert_eq!(search.current(), Some(0));
         // Página anterior chega depois: o hit atual segue o mesmo trecho.
-        let zero = TextLayer {
-            page: PageNo::first(),
-            plain: "alvo no início".into(),
-            glyphs: vec![Glyph::new(
+        let zero = TextLayer::new(
+            PageNo::first(),
+            "alvo no início".into(),
+            vec![Glyph::new(
                 "alvo no início",
                 Quad::from_rect(0.0, 0.0, 10.0, 10.0),
             )],
-        };
+        );
         search.extend_page(&zero);
         assert_eq!(search.hits().len(), 2);
         assert_eq!(search.current(), Some(1));
@@ -478,15 +402,15 @@ mod tests {
         let e = Quad::from_rect(0.0, 0.0, 10.0, 10.0);
         let accent = Quad::from_rect(10.0, 0.0, 20.0, 10.0);
         let x = Quad::from_rect(20.0, 0.0, 30.0, 10.0);
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "e\u{301}x".into(),
-            glyphs: vec![
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "e\u{301}x".into(),
+            vec![
                 Glyph::new("e", e),
                 Glyph::new("\u{301}", accent),
                 Glyph::new("x", x),
             ],
-        };
+        );
         assert_eq!(layer.plain.len(), 4, "sem NFC o plain soma os clusters");
         let hits = find_hits("x", &layer);
         assert_eq!(hits.len(), 1);
@@ -495,39 +419,39 @@ mod tests {
 
     #[test]
     fn nfc_query_matches_nfd_text() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "e\u{301}x".into(),
-            glyphs: vec![Glyph::new(
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "e\u{301}x".into(),
+            vec![Glyph::new(
                 "e\u{301}x",
                 Quad::from_rect(0.0, 0.0, 30.0, 10.0),
             )],
-        };
+        );
         let hits = find_hits("\u{e9}", &layer);
         assert_eq!(hits.len(), 1, "NFC é vs NFD e+combining");
     }
 
     #[test]
     fn nfd_query_matches_nfc_text() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "\u{e9}x".into(),
-            glyphs: vec![Glyph::new("\u{e9}x", Quad::from_rect(0.0, 0.0, 30.0, 10.0))],
-        };
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "\u{e9}x".into(),
+            vec![Glyph::new("\u{e9}x", Quad::from_rect(0.0, 0.0, 30.0, 10.0))],
+        );
         let hits = find_hits("e\u{301}", &layer);
         assert_eq!(hits.len(), 1, "NFD e+combining vs NFC é");
     }
 
     #[test]
     fn ascii_case_insensitive_uses_plain_byte_offsets() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "The the THE".into(),
-            glyphs: vec![Glyph::new(
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "The the THE".into(),
+            vec![Glyph::new(
                 "The the THE",
                 Quad::from_rect(0.0, 0.0, 30.0, 10.0),
             )],
-        };
+        );
         let ranges: Vec<(usize, usize)> = find_hits("the", &layer)
             .iter()
             .map(|hit| (hit.range.start, hit.range.end))
@@ -542,11 +466,11 @@ mod tests {
 
     #[test]
     fn ascii_fast_path_keeps_overlapping_matches() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "aaaa".into(),
-            glyphs: vec![Glyph::new("aaaa", Quad::from_rect(0.0, 0.0, 4.0, 10.0))],
-        };
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "aaaa".into(),
+            vec![Glyph::new("aaaa", Quad::from_rect(0.0, 0.0, 4.0, 10.0))],
+        );
         let ranges: Vec<(usize, usize)> = find_hits("aa", &layer)
             .iter()
             .map(|hit| (hit.range.start, hit.range.end))
@@ -556,14 +480,14 @@ mod tests {
 
     #[test]
     fn unicode_fallback_matches_uppercase_accents() {
-        let layer = TextLayer {
-            page: PageNo::first(),
-            plain: "AÇÃO ação AÇÃO".into(),
-            glyphs: vec![Glyph::new(
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "AÇÃO ação AÇÃO".into(),
+            vec![Glyph::new(
                 "AÇÃO ação AÇÃO",
                 Quad::from_rect(0.0, 0.0, 30.0, 10.0),
             )],
-        };
+        );
         let ranges: Vec<(usize, usize)> = find_hits("ação", &layer)
             .iter()
             .map(|hit| (hit.range.start, hit.range.end))
@@ -571,15 +495,133 @@ mod tests {
         assert_eq!(ranges, vec![(0, 6), (7, 13), (14, 20)]);
     }
 
+    fn mixed_layer(plain: &str) -> TextLayer {
+        TextLayer::new(
+            PageNo::first(),
+            plain.into(),
+            vec![Glyph::new(plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+        )
+    }
+
+    fn ranges_of(query: &str, layer: &TextLayer) -> Vec<(usize, usize)> {
+        find_hits(query, layer)
+            .iter()
+            .map(|hit| (hit.range.start, hit.range.end))
+            .collect()
+    }
+
+    #[test]
+    fn mixed_page_hit_ranges_land_on_the_original_bytes() {
+        let layer = mixed_layer("Résumé ÉTÉ ação");
+        let hits = find_hits("été", &layer);
+        assert_eq!(hits.len(), 1, "caixa da agulha não muda o resultado");
+        let hit = &hits[0];
+        assert_eq!(
+            &layer.plain[hit.range.start..hit.range.end],
+            "ÉTÉ",
+            "o range fica nos bytes do plain, com o acento junto"
+        );
+        let folded = find_hits("résumé", &layer);
+        assert_eq!(
+            &layer.plain[folded[0].range.start..folded[0].range.end],
+            "Résumé"
+        );
+    }
+
+    #[test]
+    fn nfd_page_range_covers_the_decomposed_cluster() {
+        let layer = mixed_layer("e\u{301}x e\u{301} fim");
+        let ranges = ranges_of("\u{e9}", &layer);
+        assert_eq!(ranges.len(), 2);
+        for (start, end) in ranges {
+            assert_eq!(&layer.plain[start..end], "e\u{301}");
+        }
+    }
+
+    #[test]
+    fn multibyte_needle_keeps_overlapping_matches() {
+        // Solapado como no caminho ASCII: cada passo avança um caractere e
+        // nunca corta um char UTF-8 ao meio.
+        let layer = mixed_layer("ããã");
+        assert_eq!(ranges_of("ãã", &layer), vec![(0, 4), (2, 6)]);
+        let layer = mixed_layer("çãoção");
+        assert_eq!(ranges_of("ção", &layer).len(), 2);
+    }
+
+    #[test]
+    fn expanded_lowercase_keeps_the_offsets_after_it() {
+        // O minúsculo de `İ` tem dois chars no dobrado: um hit depois dele
+        // continua caindo no byte certo do `plain`.
+        let layer = mixed_layer("\u{130}x");
+        assert_eq!(layer.plain.len(), 3);
+        assert_eq!(ranges_of("x", &layer), vec![(2, 3)]);
+        let dotted = find_hits("i", &layer);
+        assert_eq!(dotted.len(), 1);
+        assert_eq!(
+            &layer.plain[dotted[0].range.start..dotted[0].range.end],
+            "\u{130}"
+        );
+    }
+
+    #[test]
+    fn expanded_lowercase_hit_covers_the_whole_original_char() {
+        // `İ` vira `i` + marca: uma agulha que casa só o começo do minúsculo
+        // continua destacando o char original inteiro.
+        let layer = mixed_layer("a\u{130}");
+        assert_eq!(ranges_of("ai", &layer), vec![(0, 3)]);
+        let dotted = find_hits("i\u{307}", &layer);
+        assert_eq!(dotted.len(), 1);
+        assert_eq!(
+            &layer.plain[dotted[0].range.start..dotted[0].range.end],
+            "\u{130}"
+        );
+    }
+
+    #[test]
+    fn reordered_marks_keep_the_next_char_on_its_byte() {
+        // `A` + acento + ponto recompoõe na ordem das marcas: o `b` depois do
+        // cluster fica no byte 6 do plain, não no 7.
+        let plain = "xA\u{301}\u{323}b";
+        let layer = mixed_layer(plain);
+        assert_eq!(ranges_of("b", &layer), vec![(6, 7)]);
+        assert_eq!(&layer.plain[6..7], "b");
+        let cluster = find_hits("\u{1ea1}\u{301}", &layer);
+        assert_eq!(cluster.len(), 1);
+        assert_eq!(
+            &layer.plain[cluster[0].range.start..cluster[0].range.end],
+            "A\u{301}\u{323}"
+        );
+    }
+
+    #[test]
+    fn fold_is_built_once_per_layer() {
+        let layer = mixed_layer("AÇÃO aç");
+        assert_eq!(layer.folded(), "ação aç", "o dobrado já nasce com a camada");
+        let first = ranges_of("ação", &layer);
+        let second = ranges_of("AÇÃO", &layer);
+        assert_eq!(first, second, "a mesma varredura para as duas caixas");
+    }
+
+    #[test]
+    fn already_folded_ascii_page_holds_no_copy() {
+        let layer = mixed_layer("texto ja minusculo");
+        assert_eq!(layer.fold_bytes(), 0, "sem dobra não há cópia a reter");
+        let upper = mixed_layer("Texto JA minusculo");
+        assert!(upper.fold_bytes() > 0);
+        assert_eq!(ranges_of("texto", &upper), vec![(0, 5)]);
+    }
+
     #[test]
     fn derive_capped_stops_at_cap_in_page_order() {
-        let layer = |index: u32| TextLayer {
-            page: PageNo::from_index(index),
-            plain: "alvo e alvo".into(),
-            glyphs: vec![Glyph::new(
-                "alvo e alvo",
-                Quad::from_rect(0.0, 0.0, 10.0, 10.0),
-            )],
+        let layer = |index: u32| {
+            TextLayer::new(
+                PageNo::from_index(index),
+                "alvo e alvo".into(),
+                vec![Glyph::new(
+                    "alvo e alvo",
+                    Quad::from_rect(0.0, 0.0, 10.0, 10.0),
+                )],
+            )
         };
         let pages = vec![Some(layer(0)), None, Some(layer(2)), Some(layer(3))];
         let capped = Search::derive_capped("alvo", &pages, 5);
@@ -600,11 +642,11 @@ mod tests {
 
     fn hits_layer(index: u32, count: usize) -> TextLayer {
         let plain = "a ".repeat(count);
-        TextLayer {
-            page: PageNo::from_index(index),
-            glyphs: vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            plain,
-        }
+        TextLayer::new(
+            PageNo::from_index(index),
+            plain.clone(),
+            vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+        )
     }
 
     #[test]
@@ -663,11 +705,8 @@ mod tests {
 
         // O mesmo vale no caminho Unicode (plain com acento).
         let plain = "ação ".repeat(100);
-        let accented = TextLayer {
-            page: PageNo::first(),
-            glyphs: vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            plain,
-        };
+        let glyphs = vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))];
+        let accented = TextLayer::new(PageNo::first(), plain, glyphs);
         let (hits, more) = find_hits_capped("ação", &accented, 10);
         assert_eq!(hits.len(), 10);
         assert!(more);
@@ -683,11 +722,8 @@ mod tests {
     fn derive_capped_caps_accented_hits() {
         let accented = |index: u32| {
             let plain = "ação ".repeat(4);
-            TextLayer {
-                page: PageNo::from_index(index),
-                glyphs: vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-                plain,
-            }
+            let glyphs = vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))];
+            TextLayer::new(PageNo::from_index(index), plain, glyphs)
         };
         let pages = vec![Some(accented(0)), Some(accented(1))];
         let capped = Search::derive_capped("ação", &pages, 5);

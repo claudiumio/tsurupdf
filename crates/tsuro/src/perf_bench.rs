@@ -163,6 +163,25 @@ fn bench_search(name: &str, layers: &[crate::page::TextLayer]) {
         elapsed.as_secs_f64() * 1e3,
         search.hits().len()
     );
+    // A memória que a dobra acrescenta à camada de texto: `plain` é o que já
+    // existia, `folded` é o que a busca passou a reter para não refazer NFC +
+    // minúsculo por tecla.
+    let plain: usize = layers.iter().map(|layer| layer.plain.len()).sum();
+    let folded: usize = layers.iter().map(|layer| layer.fold_bytes()).sum();
+    println!(
+        "bench,{name},search_fold_memory,pages={},plain_bytes={plain},fold_bytes={folded}",
+        layers.len()
+    );
+    // Uma tecla por vez, como o `update` pede: o documento já chega dobrado.
+    for query in ["a", "ac", "ação", "ação d"] {
+        let start = Instant::now();
+        let search = crate::search::Search::derive(query, &pages);
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "bench,{name},search_keystroke,query={query},mean_ms={ms:.3},hits={}",
+            search.hits().len()
+        );
+    }
 }
 
 /// O que uma escala de render produziu. É a única dona do contador de
@@ -622,6 +641,140 @@ fn bench_many_docs_rss(name: &str, path: &Path, docs: usize) {
         capped as f64 / 1_048_576.0,
         rss_mib()
     );
+}
+
+/// Documento sintético para a busca: 2.000 páginas A4 de texto, 3.150
+/// caracteres por página, sem PDF no meio (o mesmo número em qualquer máquina).
+fn search_bench_text(accented: bool) -> String {
+    const CHARS: usize = 3_150;
+    let base = if accented {
+        "A ação do coração não é só ilusão, é razão; a ação do coração não é ilusão. "
+    } else {
+        "A acao do coracao nao e so ilusao, e razao; a acao do coracao nao e ilusao. "
+    };
+    let mut text = String::with_capacity(CHARS + base.len());
+    while text.len() < CHARS {
+        text.push_str(base);
+    }
+    let mut cut = CHARS.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text
+}
+
+fn search_bench_layer(index: u32, plain: String) -> crate::page::TextLayer {
+    let mut glyphs = Vec::with_capacity(plain.chars().count());
+    let mut x = 0.0f32;
+    let mut buf = [0u8; 4];
+    for ch in plain.chars() {
+        let piece = ch.encode_utf8(&mut buf);
+        glyphs.push(crate::page::Glyph::with_len(
+            piece.len(),
+            crate::page::Quad::from_rect(x, 0.0, x + 5.0, 10.0),
+        ));
+        x += 5.0;
+    }
+    crate::page::TextLayer::new(PageNo::from_index(index), plain, glyphs)
+}
+
+/// Uma tecla por linha: o giro que o `update` faz a cada `SearchChanged`,
+/// sobre páginas que já chegaram dobradas. `mean_ms` é o melhor de três.
+///
+/// `cargo test -p tsuro --release search_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
+fn search_bench() {
+    const PAGES: u32 = 2_000;
+    for accented in [true, false] {
+        let text = search_bench_text(accented);
+        let start = Instant::now();
+        let pages: Vec<Option<crate::page::TextLayer>> = (0..PAGES)
+            .map(|index| Some(search_bench_layer(index, text.clone())))
+            .collect();
+        let build_ms = start.elapsed().as_secs_f64() * 1e3;
+        let plain_bytes: usize = pages.iter().flatten().map(|page| page.plain.len()).sum();
+        let fold_bytes: usize = pages.iter().flatten().map(|page| page.fold_bytes()).sum();
+        let kind = if accented { "accented" } else { "ascii" };
+        println!(
+            "bench,synthetic-{kind},build,pages={PAGES},build_ms={build_ms:.1},\
+             plain_bytes={plain_bytes},fold_bytes={fold_bytes}"
+        );
+        let mut total = 0.0;
+        for query in ["a", "ac", "aç", "ação", "ação d", "ação do"] {
+            let (mut best, mut hits) = (f64::MAX, 0usize);
+            for _ in 0..3 {
+                let start = Instant::now();
+                let search = crate::search::Search::derive(query, &pages);
+                best = best.min(start.elapsed().as_secs_f64() * 1e3);
+                hits = search.hits().len();
+            }
+            total += best;
+            println!("bench,synthetic-{kind},key,query={query},mean_ms={best:.3},hits={hits}");
+        }
+        println!("bench,synthetic-{kind},typing,keys=6,total_ms={total:.1}");
+    }
+}
+
+/// O custo que a dobra paga na extração, **sem busca**: uma passada por
+/// página, dentro da worker do Pdfium, então o pior caso bloqueia render.
+/// `cluster` é a página adversarial: um cluster só, base + k marcas que a
+/// ordem canônica reordena — NFC precisa ler a run inteira antes do primeiro
+/// char, e a dobra antiga testava cada largura candidata (O(k²)).
+///
+/// `cargo test -p tsuro --release fold_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
+fn fold_bench() {
+    let mut cases: Vec<(String, String)> = vec![
+        ("page".to_string(), search_bench_text(true)),
+        ("large".to_string(), search_bench_text(true).repeat(64)),
+        ("jamo".to_string(), "\u{1100}\u{1161}".repeat(5_000)),
+    ];
+    for k in [1_000usize, 5_000, 20_000, 50_000] {
+        let mut text = String::from("Ação ");
+        for _ in 0..k {
+            text.push('\u{301}');
+        }
+        for _ in 0..k {
+            text.push('\u{323}');
+        }
+        text.push('b');
+        cases.push((format!("cluster-k{k}"), text));
+    }
+    // As formas exatas que o review de `a03e3e6` mediu.
+    let mut dot = String::from("a");
+    for _ in 0..10_000 {
+        dot.push('\u{301}');
+    }
+    dot.push('\u{323}');
+    cases.push(("marks-10k-dot".to_string(), dot));
+    let mut alt = String::from("a");
+    for i in 0..50_000u32 {
+        alt.push(if i % 2 == 0 { '\u{323}' } else { '\u{301}' });
+    }
+    cases.push(("alt-50k".to_string(), alt));
+    for (kind, plain) in cases {
+        let mut best = f64::MAX;
+        let mut fold_bytes = 0usize;
+        let rounds = if kind.starts_with("cluster-k50000") {
+            1
+        } else {
+            3
+        };
+        for _ in 0..rounds {
+            let start = Instant::now();
+            let layer = search_bench_layer(0, plain.clone());
+            best = best.min(start.elapsed().as_secs_f64() * 1e3);
+            fold_bytes = layer.fold_bytes();
+        }
+        println!(
+            "bench,fold,kind={kind},chars={},plain_bytes={},fold_bytes={fold_bytes},fold_ms={best:.3}",
+            plain.chars().count(),
+            plain.len()
+        );
+    }
 }
 
 #[test]
