@@ -533,6 +533,15 @@ pub struct LinkDest {
     pub top: Option<f32>,
 }
 
+/// O que o motor devolve de uma página numa ida só: mídia, texto e os links
+/// declarados (já resolvidos para destinos internos).
+#[derive(Debug, Clone)]
+pub struct PageData {
+    pub media: MediaBox,
+    pub text: TextLayer,
+    pub links: Vec<PageLink>,
+}
+
 /// Link cujo retângulo cobre o ponto, no mesmo espaço PDF do `page_pt` que a
 /// camada da folha publica — rotação e zoom da vista ficam fora da conta.
 pub fn link_at(links: &[PageLink], pt: [f32; 2]) -> Option<PageLink> {
