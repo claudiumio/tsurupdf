@@ -2997,6 +2997,11 @@ pub struct Ready {
     next_annot_id: u64,
     /// Âncora do press (click-vs-drag no PointerUp); zera ao trocar de documento.
     press_anchor: Option<PressAnchor>,
+    /// Onde o press começou (espaço PDF) e se o gesto já andou além de
+    /// `NOTE_DRAG_MIN_PX`: é o que separa clique de arrasto num link mesmo
+    /// onde não há texto para a seleção estender (imagem, área branca).
+    press_from: Option<[f32; 2]>,
+    press_dragged: bool,
     /// Marcação escolhida pelo clique. Delete/Backspace remove. Clique não apaga.
     selected_annot: Option<u64>,
     annot_undo: Vec<AnnotAction>,
@@ -4945,6 +4950,8 @@ impl Session {
                     // post-it que o clique pode abrir logo abaixo.
                     ready.sheet_at = sheet;
                     ready.sheet_scroll = ready.doc_scroll_y;
+                    ready.press_from = Some(page_pt);
+                    ready.press_dragged = false;
                     // Press sobre uma nota: candidato a arrasto. O clique
                     // (sem arrasto) abre a edição no PointerUp; a seleção
                     // fica de fora para o arrasto não estender texto.
@@ -4995,6 +5002,13 @@ impl Session {
                     if ready.update_note_drag(page, page_pt) {
                         return Task::none();
                     }
+                    // O gesto andou: volta ao ponto de partida não o torna
+                    // clique de novo, então o link não dispara no soltar.
+                    if let Some(from) = ready.press_from {
+                        if ready.press_px(page, from, page_pt) >= NOTE_DRAG_MIN_PX {
+                            ready.press_dragged = true;
+                        }
+                    }
                     if let Some(sel) = ready.selection.as_mut() {
                         if sel.page == page {
                             if let Some(Some(layer)) = ready.pages.text.get(page.index() as usize) {
@@ -5027,12 +5041,13 @@ impl Session {
                         return crate::view::focus_postit();
                     }
                     // Clique num link declarado no PDF: salta para o destino
-                    // interno com a origem no histórico. Um arrasto estendido
-                    // (seleção maior que o press) vence o clique.
-                    let clicked = ready
-                        .press_anchor
-                        .as_ref()
-                        .is_none_or(|anchor| Some(anchor.sel.clone()) == ready.selection);
+                    // interno com a origem no histórico. Arrasto vence o
+                    // clique, com ou sem texto por baixo.
+                    let clicked = !ready.press_dragged
+                        && ready
+                            .press_anchor
+                            .as_ref()
+                            .is_none_or(|anchor| Some(anchor.sel.clone()) == ready.selection);
                     if clicked {
                         if let Some(hit) = ready.link_at(page, page_pt) {
                             ready.press_anchor = None;
@@ -5096,6 +5111,7 @@ impl Session {
                         }
                     }
                     ready.press_anchor = None;
+                    ready.press_from = None;
                 }
                 if let Some(link) = link {
                     return self.link_jump(link);
@@ -5264,6 +5280,7 @@ impl Session {
             Message::DragCancelled => {
                 if let Session::Ready(ready) = self {
                     ready.press_anchor = None;
+                    ready.press_from = None;
                     // A folha perdeu o mouse (solta fora dela, janela sem
                     // foco): soltar fora da página cancela o arrasto.
                     ready.note_drag = None;
@@ -10228,6 +10245,14 @@ impl Ready {
 
     /// Delta do arrasto em px CSS na escala atual (limiar clique-vs-arrasto):
     /// pontos de página → px acompanham o zoom da folha.
+    /// Distância do press na tela (px CSS) entre dois pontos em pt de página,
+    /// com o mesmo fator de `drag_px`.
+    fn press_px(&self, page: PageNo, from: [f32; 2], to: [f32; 2]) -> f32 {
+        let scale = self.doc_content_width() / self.rotated_media(page).width.max(1.0);
+        let (dx, dy) = ((to[0] - from[0]) * scale, (to[1] - from[1]) * scale);
+        (dx * dx + dy * dy).sqrt()
+    }
+
     fn drag_px(&self, drag: &NoteDrag) -> f32 {
         let scale = self.doc_content_width() / self.rotated_media(drag.page).width.max(1.0);
         let (dx, dy) = (drag.delta[0] * scale, drag.delta[1] * scale);
@@ -11529,6 +11554,8 @@ impl Document {
             annotations: Vec::new(),
             next_annot_id: 0,
             press_anchor: None,
+            press_from: None,
+            press_dragged: false,
             selected_annot: None,
             annot_undo: Vec::new(),
             annot_redo: Vec::new(),
@@ -13144,6 +13171,150 @@ mod tests {
                     let selection = ready.selection.as_ref().expect("o arrasto seleciona");
                     assert_eq!(selection.page, PageNo::first());
                     assert_eq!(selection.range.end - selection.range.start, 3, "abc");
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// Arrasto sobre um link sem texto por baixo (imagem, área branca) é
+    /// arrasto, não clique: sair e voltar ao ponto inicial não o torna clique,
+    /// e soltar fora da folha cancela o gesto.
+    #[test]
+    fn link_drag_without_text_does_not_navigate() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        ready.view_mode = ViewMode::Continuous;
+        ready.pages.links[0] = vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(2),
+                top: None,
+            },
+        }];
+        ready.history.reset(ready.live_entry());
+        with_temp_positions("link-drag-blank", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let from = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: from,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            // Sai e volta ao ponto de partida: o gesto continua arrasto.
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: [160.0, 315.0],
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: from,
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerUp {
+                    page,
+                    page_pt: from,
+                },
+            );
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first(), "arrasto não navega");
+                    assert!(!ready.can_history_back());
+                }
+                _ => unreachable!(),
+            }
+            // Soltar fora da folha: `DragCancelled`, nada de link.
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: from,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: [260.0, 315.0],
+                },
+            );
+            apply(&mut session, Message::DragCancelled);
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first(), "soltar fora não navega");
+                    assert!(!ready.can_history_back());
+                    assert!(ready.press_from.is_none(), "o press é esquecido");
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// Clique simples numa área do link sem texto por baixo (imagem) navega:
+    /// o gesto curto continua sendo clique.
+    #[test]
+    fn link_click_on_image_area_navigates() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(ready.page_count() >= 2);
+        ready.view_mode = ViewMode::Continuous;
+        assert!(
+            ready.pages.text[0].is_none(),
+            "a prova precisa de área sem texto"
+        );
+        ready.pages.links[0] = vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(1),
+                top: None,
+            },
+        }];
+        ready.history.reset(ready.live_entry());
+        with_temp_positions("link-click-image", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let pt = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: pt,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            // Tremer um pixel não é arrasto (abaixo de `NOTE_DRAG_MIN_PX`).
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: [101.0, 315.0],
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerUp {
+                    page,
+                    page_pt: [101.0, 315.0],
+                },
+            );
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::from_index(1));
+                    assert!(ready.can_history_back());
                 }
                 _ => unreachable!(),
             }

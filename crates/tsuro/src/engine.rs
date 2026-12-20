@@ -657,24 +657,28 @@ fn links_from_page(page: &PdfPage<'_>, total: u32) -> Vec<PageLink> {
         let Ok(link) = link_annotation.link() else {
             continue;
         };
-        let Some(action) = link.action() else {
-            continue;
-        };
-        let Some(local) = action.as_local_destination_action() else {
-            continue;
-        };
-        let Ok(dest) = local.destination() else {
-            continue;
-        };
-        let Ok(page_index) = dest.page_index() else {
-            continue;
-        };
-        if page_index as u32 >= total {
-            continue;
-        }
         let Ok(rect) = link.rect() else {
             continue;
         };
+        // O destino vem na ação `/A` (o caso comum) ou direto no `/Dest` do
+        // link, sem ação nenhuma. `Some(None)` = ação que não vai para dentro
+        // do documento (URI, Launch, RemoteGoTo, JS) e o `/Dest` não conta.
+        let action = link.action();
+        let local = action
+            .as_ref()
+            .and_then(|it| it.as_local_destination_action());
+        let resolved = match local {
+            // Ação presente: só o destino dela; `/Dest` junto é lixo.
+            Some(local) => local.destination().ok().and_then(|dest| dest_target(&dest)),
+            None if action.is_some() => None,
+            None => link.destination().and_then(|dest| dest_target(&dest)),
+        };
+        let Some((page, top)) = resolved else {
+            continue;
+        };
+        if page >= total {
+            continue;
+        }
         out.push(PageLink {
             rect: Quad::from_rect(
                 rect.left().value,
@@ -683,12 +687,19 @@ fn links_from_page(page: &PdfPage<'_>, total: u32) -> Vec<PageLink> {
                 rect.top().value,
             ),
             dest: LinkDest {
-                page: PageNo::from_index(page_index as u32),
-                top: dest_top(&dest),
+                page: PageNo::from_index(page),
+                top,
             },
         });
     }
     out
+}
+
+/// Página (0-based) e topo de um destino, em espaço PDF. `None` quando a
+/// página não é resolvível (destino nomeado inexistente, por exemplo).
+fn dest_target(dest: &PdfDestination<'_>) -> Option<(u32, Option<f32>)> {
+    let page = dest.page_index().ok()?;
+    Some((page as u32, dest_top(dest)))
 }
 
 /// Topo do destino em espaço PDF, quando o `/XYZ` (ou o `/FitH`) traz a
@@ -1773,9 +1784,10 @@ mod tests {
         Arc::from(pdf.finish())
     }
 
-    /// PDF gerado no teste com três links na página 1: salto interno para a
-    /// página 2 (`/XYZ` com topo), `/URI` e destino nomeado inexistente. Só o
-    /// primeiro pode chegar à sessão.
+    /// PDF gerado no teste com quatro links na página 1: salto interno pela
+    /// ação `/A` (página 2, `/XYZ` com topo), salto interno declarado direto
+    /// no `/Dest` (sem `/A`), `/URI` e destino nomeado inexistente. Os dois
+    /// últimos não podem chegar à sessão.
     fn synthetic_link_pdf() -> Arc<[u8]> {
         use pdf_writer::types::{ActionType, AnnotationType};
         use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
@@ -1784,14 +1796,14 @@ mod tests {
         let tree = Ref::new(2);
         let (page1, content1) = (Ref::new(3), Ref::new(4));
         let (page2, content2) = (Ref::new(5), Ref::new(6));
-        let (inner, web, broken) = (Ref::new(7), Ref::new(8), Ref::new(9));
+        let (inner, web, broken, direct) = (Ref::new(7), Ref::new(8), Ref::new(9), Ref::new(10));
         pdf.catalog(catalog).pages(tree);
         pdf.pages(tree).kids([page1, page2]).count(2);
         let mut page = pdf.page(page1);
         page.media_box(Rect::new(0.0, 0.0, 612.0, 792.0))
             .parent(tree)
             .contents(content1)
-            .annotations([inner, web, broken]);
+            .annotations([inner, web, broken, direct]);
         page.finish();
         let mut second = pdf.page(page2);
         second
@@ -1829,6 +1841,17 @@ mod tests {
             .action_type(ActionType::GoTo)
             .destination_named(Name(b"nope"));
         link.finish();
+        // Sem `/A`: o salto mora no `/Dest` do próprio link, como escrevem
+        // geradores mais antigos.
+        let mut link = pdf.annotation(direct);
+        link.subtype(AnnotationType::Link)
+            .rect(Rect::new(72.0, 600.0, 260.0, 622.0));
+        link.insert(Name(b"Dest"))
+            .array()
+            .item(page2)
+            .item(Name(b"XYZ"))
+            .items([0.0, 400.0, 0.0]);
+        link.finish();
         Arc::from(pdf.finish())
     }
 
@@ -1838,12 +1861,21 @@ mod tests {
             return; // sem Pdfium ao lado do binário de teste
         };
         let (_, _, links) = engine.page_data(PageNo::first()).expect("page data");
-        assert_eq!(links.len(), 1, "só o salto interno vira link: {links:?}");
-        let link = links[0];
-        assert_eq!(link.dest.page, PageNo::from_index(1));
-        assert_eq!(link.dest.top, Some(700.0));
-        assert!((link.rect.x0 - 72.0).abs() < 0.01, "{link:?}");
-        assert!((link.rect.y2 - 772.0).abs() < 0.01, "{link:?}");
+        assert_eq!(
+            links.len(),
+            2,
+            "só os dois saltos internos viram link: {links:?}"
+        );
+        // Ordem de criação: `/A /GoTo` primeiro, `/Dest` direto depois.
+        let action = links[0];
+        assert_eq!(action.dest.page, PageNo::from_index(1));
+        assert_eq!(action.dest.top, Some(700.0));
+        assert!((action.rect.x0 - 72.0).abs() < 0.01, "{action:?}");
+        assert!((action.rect.y2 - 772.0).abs() < 0.01, "{action:?}");
+        let direct = links[1];
+        assert_eq!(direct.dest.page, PageNo::from_index(1), "/Dest sem /A");
+        assert_eq!(direct.dest.top, Some(400.0), "/XYZ do /Dest");
+        assert!((direct.rect.y0 - 600.0).abs() < 0.01, "{direct:?}");
         let (_, _, second) = engine.page_data(PageNo::from_index(1)).expect("página 2");
         assert!(second.is_empty(), "página sem link: {second:?}");
         // Nenhuma fixture do repo tem link: o caminho novo não muda nada nelas.
