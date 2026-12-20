@@ -1300,10 +1300,12 @@ pub(crate) enum PaletteAction {
     FindAnnotsDocs,
     /// Alterna Selecionar ↔ Marcador (tecla T, F-NAV-04).
     ToggleTool,
+    /// Entra ou sai do modo foco (#322, #153): a mesma linha do ⋯, tecla F.
+    ToggleFocusMode,
 }
 
 impl PaletteAction {
-    pub(crate) const ALL: [PaletteAction; 14] = [
+    pub(crate) const ALL: [PaletteAction; 15] = [
         PaletteAction::OpenFile,
         PaletteAction::GoToPage,
         PaletteAction::ZoomIn,
@@ -1318,6 +1320,7 @@ impl PaletteAction {
         PaletteAction::FindAnnotsPage,
         PaletteAction::FindAnnotsDocs,
         PaletteAction::ToggleTool,
+        PaletteAction::ToggleFocusMode,
     ];
 
     /// Escopo de marcações que a ação abre; `None` é ação comum.
@@ -1348,6 +1351,7 @@ impl PaletteAction {
             PaletteAction::EditBookmarkNote => Message::EditBookmarkNote,
             PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => return None,
             PaletteAction::ToggleTool => Message::ToggleTool,
+            PaletteAction::ToggleFocusMode => Message::ToggleFocusMode,
         })
     }
 
@@ -1500,6 +1504,7 @@ impl PaletteItem {
                 "Annotations in all open PDFs",
             ),
             PaletteAction::ToggleTool => lang.pick("Alternar ferramenta", "Switch tool"),
+            PaletteAction::ToggleFocusMode => lang.pick("Modo foco", "Focus mode"),
         };
         let hint = id.shortcut().or(match id {
             PaletteAction::GoToPage => Some(lang.pick("Digite o número", "Type a number")),
@@ -3758,8 +3763,8 @@ pub enum Message {
     HudTick,
     /// Cursor entrou/saiu da pílula do HUD.
     HudHover(bool),
-    /// Modo foco (issue #153): entra ou sai (`F` no documento, item do ⋯ e
-    /// Esc na cascata).
+    /// Modo foco (issue #153): entra ou sai (`F` no documento, item do ⋯, a
+    /// paleta e Esc na cascata).
     ToggleFocusMode,
     /// Cursor entrou (`true`)/saiu (`false`) da faixa do topo onde o chrome do
     /// modo foco volta por cima da página.
@@ -8040,6 +8045,7 @@ fn acts_on_active_document(message: &Message) -> bool {
             | Message::TogglePages
             | Message::ToggleBookmark
             | Message::EditBookmarkNote
+            | Message::ToggleFocusMode
     )
 }
 
@@ -13673,7 +13679,7 @@ mod tests {
         apply(&mut session, Message::OpenPalette);
         let palette = home_palette(&session).expect("paleta aberta");
         // Abrir e as fontes do Início primeiro (o recente não se repete como
-        // PDF da pasta, pastas não entram); depois as 13 ações de documento,
+        // PDF da pasta, pastas não entram); depois as 14 ações de documento,
         // bloqueadas e com a condição no lugar do atalho.
         let kinds = palette_kinds(palette);
         assert_eq!(
@@ -13684,7 +13690,7 @@ mod tests {
                 "file balanco.pdf".to_string(),
             ]
         );
-        assert_eq!(kinds.len(), 16, "abrir + 13 bloqueadas + 2 arquivos");
+        assert_eq!(kinds.len(), 17, "abrir + 14 bloqueadas + 2 arquivos");
         // A condição vale para todas: uma linha acima do campo, e cada linha
         // bloqueada segue mostrando o atalho que passa a valer com o PDF.
         assert_eq!(
@@ -24011,8 +24017,8 @@ mod tests {
             palette_hit(2, "c"),
         ];
         palette.selected = Some(2);
-        palette.set_query("foo".into());
-        assert_eq!(palette.query(), "foo");
+        palette.set_query("xyzzy".into());
+        assert_eq!(palette.query(), "xyzzy");
         assert!(palette.items().is_empty());
         assert_eq!(palette.selected(), None);
         assert!(palette.selected_item().is_none());
@@ -24021,8 +24027,8 @@ mod tests {
     #[test]
     fn palette_move_wraps_and_noops_when_empty() {
         let mut palette = PaletteState::fresh(PaletteContext::default());
-        // "foo" não casa nada: lista vazia, move é no-op.
-        palette.set_query("foo".into());
+        // "xyzzy" não casa nada: lista vazia, move é no-op.
+        palette.set_query("xyzzy".into());
         palette.move_by(1);
         palette.move_by(-1);
         assert_eq!(palette.selected(), None);
@@ -24842,9 +24848,10 @@ mod tests {
                 "Marcações nesta página",
                 "Marcações em todos os PDFs abertos",
                 "Alternar ferramenta",
+                "Modo foco",
             ])
         );
-        assert_eq!(PaletteAction::ALL.len(), 14);
+        assert_eq!(PaletteAction::ALL.len(), 15);
         // Toda ação registrada entra na lista — descoberta não depende de
         // uma segunda tabela — e carrega uma segunda linha útil.
         let mut palette = PaletteState::fresh(PaletteContext::default());
@@ -24958,6 +24965,7 @@ mod tests {
             PaletteAction::ZoomOut,
             PaletteAction::RotateView,
             PaletteAction::ToggleTool,
+            PaletteAction::ToggleFocusMode,
         ];
         isolated(|| {
             for id in probed {
@@ -24988,7 +24996,7 @@ mod tests {
                 return;
             };
             let base = palette_state(&Session::Ready(Tabs::single(fresh)));
-            let run = |id: PaletteAction| -> (f32, u8, String, bool, usize) {
+            let run = |id: PaletteAction| -> (f32, u8, String, bool, usize, bool) {
                 let Some(fresh) = sample_ready() else {
                     return base.clone();
                 };
@@ -25024,6 +25032,63 @@ mod tests {
             let doc = tabs.active();
             assert!(!doc.pages_open, "painel não abre com o Início na tela");
             assert!(doc.bookmarks.is_empty(), "marcador não nasce escondido");
+            // O modo foco não tem guarda própria no handler — `set_focus`
+            // já recusa o Início —, então quem carrega a disponibilidade é o
+            // router: sem `Message::ToggleFocusMode` em
+            // `acts_on_active_document` a linha seguiria despachável aqui e o
+            // Enter fecharia a paleta.
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::PaletteQuery("Modo foco".into()));
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            let row = tabs
+                .home()
+                .and_then(|home| home.palette.as_ref())
+                .expect("paleta do Início aberta")
+                .selected_item()
+                .expect("linha do modo foco");
+            assert_eq!(row.title(), "Modo foco");
+            assert!(row.blocked(), "no Início a linha espera um documento");
+            apply(&mut session, Message::PaletteConfirm);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            assert!(
+                tabs.home().is_some_and(|home| home.palette.is_some()),
+                "comando de documento não despacha no Início"
+            );
+        });
+    }
+
+    /// O modo foco é comando de documento como a linha do ⋯: rótulo nos dois
+    /// idiomas, tecla F e, sem PDF aberto, barrado em vez de no-op.
+    #[test]
+    fn palette_offers_focus_mode_like_the_menu() {
+        let id = PaletteAction::ToggleFocusMode;
+        for (lang, title) in [(Lang::Pt, "Modo foco"), (Lang::En, "Focus mode")] {
+            let item = PaletteItem::action(id, lang, false);
+            assert_eq!(item.title(), title, "{lang:?}");
+            assert_eq!(item.subtitle(), Some("F"), "{lang:?} não mostra a tecla");
+            assert!(!item.blocked(), "{lang:?}: com documento na tela vale");
+        }
+        let home = PaletteItem::action(id, Lang::Pt, true);
+        assert!(home.blocked(), "sem PDF a linha é descoberta, não despacho");
+        isolated(|| {
+            let Some(fresh) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(fresh));
+            confirm_palette_action(&mut session, id);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            assert!(tabs.focus_active(), "a paleta entra no modo foco");
+            confirm_palette_action(&mut session, id);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            assert!(!tabs.focus_active(), "a segunda vez sai do modo foco");
         });
     }
 
@@ -25054,7 +25119,7 @@ mod tests {
 
     /// Estado observável que os comandos globais mexem, para comparar dois
     /// caminhos de despacho.
-    fn palette_state(session: &Session) -> (f32, u8, String, bool, usize) {
+    fn palette_state(session: &Session) -> (f32, u8, String, bool, usize, bool) {
         match session {
             Session::Ready(tabs) => {
                 let ready = tabs.active();
@@ -25064,6 +25129,7 @@ mod tests {
                     format!("{:?}", ready.tool),
                     ready.pages_open,
                     ready.bookmarks.len(),
+                    tabs.focus_active(),
                 )
             }
             other => panic!("esperava Ready, veio {other:?}"),
