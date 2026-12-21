@@ -25,9 +25,9 @@ use crate::session::{
     display_pt, display_rect, is_step_back, marker_side, page_pt_at, AnnotColor, AnnotKind,
     AnnotScope, AnnotationRow, BookmarkNoteDraft, MenuCommand, MenuEntry, Message, NavCmd,
     NoteDraft, OpenSource, PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode,
-    Ready, RecoveryState, Session, SettingsPanel, SettingsSection, Signatures, StepBackAsk, Tabs,
-    Tool, UpdateState, ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP,
-    DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
+    Ready, RecoveryState, Session, SettingsPanel, SettingsSection, SignaturePresence, Signatures,
+    StepBackAsk, Tabs, Tool, UpdateState, ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM,
+    DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
@@ -209,16 +209,19 @@ pub(crate) fn focus_rows(ready: &Ready) -> ChromeRows {
 
 /// A barra de estado do modo foco carrega aviso que não pode desaparecer? Vale
 /// para qualquer severidade que o selo pinte fora do verde — assinatura
-/// alterada (`Failure`), atenção e parse ilegível. É a mesma régua do selo,
-/// que já usa a pior verificação; sem assinatura não há aviso.
+/// alterada (`Failure`), atenção, parse ilegível e falha de detecção
+/// (`Unavailable`). É a mesma régua do selo, que já usa a pior verificação; sem
+/// assinatura confirmada nem falha de detecção não há aviso.
 pub(crate) fn focus_status(ready: &Ready) -> bool {
     match &ready.signatures {
         Signatures::Unreadable { .. } => true,
+        Signatures::Pending(SignaturePresence::Unavailable) => true,
         Signatures::Read(analysis) => analysis
             .signatures
             .iter()
             .flat_map(|sig| sig_rows(sig, ready.lang))
             .any(|row| row.severity != CheckSeverity::Passed),
+        Signatures::Pending(_) | Signatures::Verifying(_) => false,
     }
 }
 
@@ -456,7 +459,7 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         bookmark_note_layer(tabs, t)
     } else if tabs.save_warning {
         // Aviso de documento assinado (⋯ → Salvar cópia): captura tudo.
-        save_warning_layer(t)
+        save_warning_layer(tabs.active(), t)
     } else if tabs.about_open {
         // Sobre (Ajuda): cartão de versão; fundo e Esc fecham.
         about_layer(t)
@@ -1480,7 +1483,7 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 .iter()
                 .flat_map(|s| sig_rows(s, t.lang).map(|r| r.severity)),
         ),
-        Signatures::Unreadable { .. } => None,
+        Signatures::Pending(_) | Signatures::Verifying(_) | Signatures::Unreadable { .. } => None,
     };
     let Some(dot) = dot else {
         return tip(
@@ -1812,6 +1815,16 @@ pub(crate) fn status_page_text(ready: &Ready, t: Tokens) -> String {
 /// falha (issue #153).
 pub(crate) fn signature_badge(ready: &Ready, t: Tokens) -> (&'static str, Color) {
     match &ready.signatures {
+        Signatures::Pending(presence) => match presence {
+            SignaturePresence::Indicated => (t.lang.pick("ASSINATURA", "SIGNATURE"), t.muted),
+            SignaturePresence::NoneDetected => {
+                (t.lang.pick("NENHUMA DETECTADA", "NONE DETECTED"), t.muted)
+            }
+            SignaturePresence::Unavailable => {
+                (t.lang.pick("DETECÇÃO FALHOU", "DETECTION FAILED"), t.warn)
+            }
+        },
+        Signatures::Verifying(_) => (t.lang.pick("VERIFICANDO", "CHECKING"), t.muted),
         Signatures::Unreadable { .. } => (t.lang.pick("ILEGÍVEL", "UNREADABLE"), t.warn),
         Signatures::Read(analysis) if analysis.signatures.is_empty() => {
             (t.lang.pick("SEM ASSINATURA", "UNSIGNED"), t.muted)
@@ -3745,7 +3758,7 @@ fn recovery_failed_row(t: Tokens) -> Element<'static, Message> {
 /// Aviso de documento assinado antes de salvar a cópia (⋯ → Salvar cópia):
 /// mesmo padrão do popover de nota — fundo escurece e cancela no clique,
 /// cartão engole o clique (`PrintNop` é no-op).
-fn save_warning_layer(t: Tokens) -> Element<'static, Message> {
+fn save_warning_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -3753,7 +3766,7 @@ fn save_warning_layer(t: Tokens) -> Element<'static, Message> {
             background: Some(Background::Color(kiri::scrim())),
             ..container::Style::default()
         });
-    let card = container(mouse_area(save_warning_card(t)).on_press(Message::PrintNop))
+    let card = container(mouse_area(save_warning_card(ready, t)).on_press(Message::PrintNop))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
@@ -5037,17 +5050,39 @@ fn palette_card(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
         .into()
 }
 
+/// Texto do aviso de cópia: só a verificação lida afirma documento assinado;
+/// indício pendente, verificação em curso ou ilegível fala em possibilidade e
+/// verificação não concluída.
+pub(crate) fn save_warning_copy(
+    signatures: &Signatures,
+    lang: crate::i18n::Lang,
+) -> (&'static str, &'static str) {
+    match signatures {
+        Signatures::Read(analysis) if !analysis.signatures.is_empty() => (
+            lang.pick("Documento assinado", "Signed document"),
+            lang.pick(
+                "Salvar marcações invalida a assinatura digital. Continuar?",
+                "Saving marks invalidates the digital signature. Continue?",
+            ),
+        ),
+        _ => (
+            lang.pick("Possível assinatura, ainda não verificada", "Possible signature, not verified yet"),
+            lang.pick(
+                "A verificação de assinaturas não foi concluída. Salvar marcações pode invalidar uma assinatura digital. Continuar?",
+                "Signature verification has not been completed. Saving marks may invalidate a digital signature. Continue?",
+            ),
+        ),
+    }
+}
+
 /// Pergunta sim/não do aviso de assinatura; "Salvar mesmo assim" segue para o
 /// diálogo de destino.
-fn save_warning_card(t: Tokens) -> Element<'static, Message> {
+fn save_warning_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
+    let (title, body) = save_warning_copy(&ready.signatures, t.lang);
     container(
         column![
-            text(t.lang.pick("Documento assinado", "Signed document")).size(16),
-            text(t.lang.pick(
-                "Salvar marcações invalida a assinatura digital. Continuar?",
-                "Saving marks invalidates the digital signature. Continue?"
-            ))
-            .size(13),
+            text(title).size(16),
+            text(body).size(13),
             row![
                 Space::new().width(Length::Fill),
                 crate::ui::action::ghost(t, text(t.lang.pick("Voltar", "Back")).size(13))
@@ -6817,9 +6852,59 @@ fn stroke_selected(frame: &mut Frame, rect: &Path) {
     );
 }
 
+/// Escopo do veredito: bytes como abertos, não o disco atual nem as marcações
+/// desta sessão.
+pub(crate) fn signature_scope_note(lang: crate::i18n::Lang) -> &'static str {
+    lang.pick(
+        "Vale para o arquivo como foi aberto, sem as marcações da sessão.",
+        "Applies to the file as it was opened, without this session's marks.",
+    )
+}
+
 fn signatures_panel(ready: &Ready, t: Tokens) -> Element<'_, Message> {
-    let mut col = column![section_title(t.lang.pick("Assinaturas", "Signatures"), t)].spacing(8);
+    let lang = t.lang;
+    let mut col = column![section_title(lang.pick("Assinaturas", "Signatures"), t)].spacing(8);
     match &ready.signatures {
+        Signatures::Pending(presence) => {
+            let message = match presence {
+                SignaturePresence::Indicated => lang.pick(
+                    "Assinatura detectada. Ainda não verificada.",
+                    "Signature detected. Not verified yet.",
+                ),
+                SignaturePresence::NoneDetected => {
+                    lang.pick("Nenhuma assinatura detectada.", "No signatures detected.")
+                }
+                SignaturePresence::Unavailable => lang.pick(
+                    "Não foi possível detectar assinaturas neste arquivo.",
+                    "Could not detect signatures in this file.",
+                ),
+            };
+            col = col
+                .push(text(message).size(12).color(t.ink))
+                .push(
+                    crate::ui::action::primary(
+                        t,
+                        text(lang.pick("Verificar assinaturas", "Verify signatures")).size(12),
+                    )
+                    .size(crate::ui::Size::Regular)
+                    .width(Length::Fill)
+                    .on_press(Message::VerifySignatures)
+                    .view(),
+                )
+                .push(text(signature_scope_note(lang)).size(10).color(t.muted));
+        }
+        Signatures::Verifying(_) => {
+            col = col.push(
+                crate::ui::action::primary(
+                    t,
+                    text(lang.pick("Verificando assinaturas…", "Verifying signatures…")).size(12),
+                )
+                .size(crate::ui::Size::Regular)
+                .width(Length::Fill)
+                .busy(true)
+                .view(),
+            );
+        }
         Signatures::Unreadable { reason, .. } => {
             col = col
                 .push(
@@ -6833,14 +6918,16 @@ fn signatures_panel(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 .push(text(reason).size(10).color(t.muted));
         }
         Signatures::Read(analysis) if analysis.signatures.is_empty() => {
-            col = col.push(
-                text(t.lang.pick(
-                    "Nenhuma assinatura neste arquivo.",
-                    "No signatures in this file.",
-                ))
-                .size(12)
-                .color(t.muted),
-            );
+            col = col
+                .push(
+                    text(t.lang.pick(
+                        "Nenhuma assinatura neste arquivo.",
+                        "No signatures in this file.",
+                    ))
+                    .size(12)
+                    .color(t.muted),
+                )
+                .push(text(signature_scope_note(t.lang)).size(10).color(t.muted));
         }
         Signatures::Read(analysis) => {
             for sig in &analysis.signatures {
@@ -6870,6 +6957,7 @@ fn signatures_panel(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                         .style(kiri::panel_card_style(t)),
                 );
             }
+            col = col.push(text(signature_scope_note(t.lang)).size(10).color(t.muted));
         }
     }
     container(scrollable(col).height(Length::Fill))

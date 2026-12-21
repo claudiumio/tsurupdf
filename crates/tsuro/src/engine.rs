@@ -142,6 +142,11 @@ enum Request {
         bytes: Arc<[u8]>,
         reply: mpsc::Sender<Result<(u64, u32), EngineError>>,
     },
+    /// Contagem leve de campos de assinatura pelo Pdfium; indício apenas.
+    SignatureCount {
+        doc_id: u64,
+        reply: mpsc::Sender<Result<usize, EngineError>>,
+    },
     /// Esquece o documento (aba fechada). Sem resposta: é limpeza.
     Close { doc_id: u64 },
     PageData {
@@ -325,6 +330,11 @@ fn serve(shared: &Shared) {
                     }
                 }
             }
+            Request::SignatureCount { doc_id, reply } => {
+                let _ = reply.send(with_doc(&documents, doc_id, |doc| {
+                    Ok(doc.signatures().len() as usize)
+                }));
+            }
             Request::Close { doc_id } => {
                 documents.remove(&doc_id);
             }
@@ -481,6 +491,17 @@ impl PdfiumEngine {
     /// Largura e altura de cada página, sem extrair texto.
     pub fn media_boxes(&self) -> Result<Vec<MediaBox>, EngineError> {
         self.call(|reply| Request::MediaBoxes {
+            doc_id: self.doc_id,
+            reply,
+        })
+    }
+
+    /// Quantos campos de assinatura o Pdfium enxerga no documento aberto
+    /// (`FPDF_GetSignatureCount`). É só indício: conta campos `/FT /Sig` de
+    /// primeiro nível em `/AcroForm /Fields`, inclusive vazios e invisíveis;
+    /// não confirma assinatura nem ausência. Read-only sobre `PdfDocument`.
+    pub fn signature_count(&self) -> Result<usize, EngineError> {
+        self.call(|reply| Request::SignatureCount {
             doc_id: self.doc_id,
             reply,
         })
