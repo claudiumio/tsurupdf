@@ -2957,7 +2957,8 @@ impl Signatures {
 
 /// `/ByteRange` em claro é o marcador de valor de assinatura que os produtores
 /// comuns deixam no arquivo. Sozinho não prova assinatura (pode cair num
-/// stream ou comentário); serve de indício, como o contador do Pdfium.
+/// stream, comentário ou string `/Contents`); serve de indício, como o
+/// contador do Pdfium.
 fn has_byte_range_marker(bytes: &[u8]) -> bool {
     bytes
         .windows(b"/ByteRange".len())
@@ -2968,6 +2969,14 @@ fn has_byte_range_marker(bytes: &[u8]) -> bool {
 /// `Ok(0)` sem marcador vira `NoneDetected` (indício nenhum, não ausência
 /// confirmada); falha do Pdfium sem marcador vira `Unavailable`, distinta de
 /// nada encontrado.
+///
+/// `/ObjStm` sozinho fica de fora: é comum em PDF moderno e não é assinatura.
+/// O Pdfium resolve campos `/FT /Sig` de `/AcroForm /Fields` dentro de object
+/// stream (medido: contagem 1 com o campo e a assinatura comprimidos), então o
+/// caso normal continua indicado. Só escapa uma assinatura fora do AcroForm com
+/// `/ByteRange` comprimido, que o scan cru não descomprime; `NoneDetected`
+/// continua sendo detecção, não ausência, e o painel oferece a verificação
+/// explícita.
 fn signature_presence(
     pdfium_count: Result<usize, crate::page::EngineError>,
     bytes: &[u8],
@@ -12150,6 +12159,16 @@ mod tests {
         ])
     }
 
+    fn byte_range_text_pdf() -> Vec<u8> {
+        pdf_with_objects(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [5 0 R] >>",
+            b"<< /Length 0 >>\nstream\n\nendstream",
+            b"<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /Contents (nota com /ByteRange no texto) /P 3 0 R >>",
+        ])
+    }
+
     #[test]
     fn opening_signed_pdf_detects_presence_without_full_analysis() {
         let _guard = lock_signature_tests();
@@ -12335,6 +12354,10 @@ mod tests {
             Signatures::Pending(SignaturePresence::NoneDetected)
         ));
         assert_eq!(analyses_ran(), 0);
+        assert!(
+            !needs_sign_warning(&ready.signatures),
+            "/ObjStm sozinho não vira aviso de assinatura"
+        );
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::VerifySignatures);
         let message = run_verification(active_ready(&session));
@@ -12390,6 +12413,18 @@ mod tests {
             ready.signatures,
             Signatures::Pending(SignaturePresence::Indicated)
         ));
+        assert!(needs_sign_warning(&ready.signatures));
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) = crate::view::save_warning_copy(&ready.signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert!(body.contains(lang.pick("não foi concluída", "not been completed")));
+        }
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::VerifySignatures);
         let message = run_verification(active_ready(&session));
@@ -12399,6 +12434,54 @@ mod tests {
             Signatures::Read(analysis) => assert!(analysis.signatures.is_empty()),
             other => panic!("esperava assinaturas lidas, veio {other:?}"),
         }
+    }
+
+    #[test]
+    fn byte_range_text_without_signature_is_only_indication_and_warns_conditionally() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-byte-range-text.pdf"),
+            byte_range_text_pdf(),
+        ) else {
+            return;
+        };
+        assert_eq!(ready.engine.signature_count().expect("contagem"), 0);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        assert!(
+            needs_sign_warning(&ready.signatures),
+            "o aviso de cópia continua antes da verificação"
+        );
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) = crate::view::save_warning_copy(&ready.signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert_eq!(
+                body,
+                lang.pick(
+                    "A verificação de assinaturas não foi concluída. Salvar marcações pode invalidar uma assinatura digital. Continuar?",
+                    "Signature verification has not been completed. Saving marks may invalidate a digital signature. Continue?",
+                )
+            );
+        }
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        match &active_ready(&session).signatures {
+            Signatures::Read(analysis) => assert!(analysis.signatures.is_empty()),
+            other => panic!("esperava assinaturas lidas vazias, veio {other:?}"),
+        }
+        assert!(!needs_sign_warning(&active_ready(&session).signatures));
     }
     use crate::page::Glyph;
 
@@ -24108,11 +24191,20 @@ mod tests {
     }
 
     #[test]
-    fn signatures_pending_do_not_keep_the_status_bar_in_focus_mode() {
+    fn focus_status_keeps_only_detection_failure_visible_before_verification() {
         let mut pending = tool_ready();
         pending.signatures = Signatures::Pending(SignaturePresence::Indicated);
         assert!(!crate::view::focus_status(&pending));
+        pending.signatures = Signatures::Pending(SignaturePresence::NoneDetected);
+        assert!(!crate::view::focus_status(&pending));
+        pending.signatures = Signatures::Pending(SignaturePresence::Unavailable);
+        assert!(
+            crate::view::focus_status(&pending),
+            "DETECÇÃO FALHOU fica visível no foco"
+        );
         pending.signatures = Signatures::Verifying(SignaturePresence::Indicated);
+        assert!(!crate::view::focus_status(&pending));
+        pending.signatures = Signatures::Verifying(SignaturePresence::Unavailable);
         assert!(!crate::view::focus_status(&pending));
         let mut verified = tool_ready();
         verified.signatures = Signatures::Read(PdfAnalysis {
@@ -24145,6 +24237,69 @@ mod tests {
         ready.signatures = Signatures::Verifying(SignaturePresence::Indicated);
         assert_eq!(badge(&ready, Lang::Pt), "VERIFICANDO");
         assert_eq!(badge(&ready, Lang::En), "CHECKING");
+    }
+
+    #[test]
+    fn signature_scope_note_names_opened_file_and_excludes_session_marks() {
+        for lang in [Lang::Pt, Lang::En] {
+            let note = crate::view::signature_scope_note(lang);
+            assert_eq!(
+                note,
+                lang.pick(
+                    "Vale para o arquivo como foi aberto, sem as marcações da sessão.",
+                    "Applies to the file as it was opened, without this session's marks.",
+                )
+            );
+            assert!(note.contains(lang.pick("como foi aberto", "as it was opened")));
+            assert!(note.contains(lang.pick("marcações", "marks")));
+        }
+    }
+
+    #[test]
+    fn save_warning_copy_never_confirms_presence_before_verification() {
+        let pending = [
+            Signatures::Pending(SignaturePresence::Indicated),
+            Signatures::Verifying(SignaturePresence::Indicated),
+            Signatures::Unreadable {
+                reason: "xref".into(),
+                maybe_signed: true,
+            },
+        ];
+        for lang in [Lang::Pt, Lang::En] {
+            for signatures in &pending {
+                let (title, body) = crate::view::save_warning_copy(signatures, lang);
+                assert_eq!(
+                    title,
+                    lang.pick(
+                        "Possível assinatura, ainda não verificada",
+                        "Possible signature, not verified yet"
+                    )
+                );
+                assert_eq!(
+                    body,
+                    lang.pick(
+                        "A verificação de assinaturas não foi concluída. Salvar marcações pode invalidar uma assinatura digital. Continuar?",
+                        "Signature verification has not been completed. Saving marks may invalidate a digital signature. Continue?",
+                    )
+                );
+            }
+        }
+        let verified = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: vec![one_signature()],
+        });
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) = crate::view::save_warning_copy(&verified, lang);
+            assert_eq!(title, lang.pick("Documento assinado", "Signed document"));
+            assert_eq!(
+                body,
+                lang.pick(
+                    "Salvar marcações invalida a assinatura digital. Continuar?",
+                    "Saving marks invalidates the digital signature. Continue?",
+                )
+            );
+        }
     }
 
     #[test]
