@@ -164,6 +164,26 @@ pub fn analyze_pdf(bytes: &[u8]) -> Result<PdfAnalysis, SigError> {
     })
 }
 
+/// Indício de assinatura vinculada pelo catálogo (`/Perms /DocMDP` ou `/UR3`),
+/// inclusive quando o catálogo e o dicionário estão em object stream
+/// comprimido. Não valida CMS nem substitui `analyze_pdf`; serve à consulta
+/// conservadora do fluxo de salvar cópia. Erro de parse é incerteza, não
+/// ausência.
+pub fn linked_perms_signature(bytes: &[u8]) -> Result<bool, SigError> {
+    let document = Document::load_mem(bytes).map_err(|e| SigError::Pdf(e.to_string()))?;
+    let catalog = document
+        .catalog()
+        .map_err(|e| SigError::Pdf(e.to_string()))?;
+    let Ok(perms) = catalog.get(b"Perms") else {
+        return Ok(false);
+    };
+    let perms = deref_dict(&document, perms)
+        .ok_or_else(|| SigError::Pdf("catálogo /Perms inválido".into()))?;
+    Ok(perms.iter().any(|(_, value)| {
+        deref_dict(&document, value).is_some_and(|dict| looks_like_sig_dict(&dict))
+    }))
+}
+
 pub fn verify_cms_b64(pkcs7_b64: &str, sha256_hex: &str) -> Result<SignatureInfo, SigError> {
     let pkcs7 = B64
         .decode(pkcs7_b64)
@@ -709,6 +729,52 @@ mod tests {
             "{:?}",
             sig.signing_time
         );
+    }
+
+    #[test]
+    fn linked_perms_signature_only_recognizes_catalog_links() {
+        let sig = b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>";
+        let build = |catalog: &[u8], sig_body: Option<&[u8]>| {
+            let mut objects: Vec<&[u8]> = vec![catalog, b"<< /Type /Pages /Kids [] /Count 0 >>"];
+            if let Some(body) = sig_body {
+                objects.push(body);
+            }
+            let mut out = b"%PDF-1.7\n".to_vec();
+            let mut offsets = Vec::new();
+            for (index, body) in objects.iter().enumerate() {
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref = out.len();
+            out.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+            );
+            for offset in offsets {
+                out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        let linked = build(
+            b"<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 3 0 R >> >>",
+            Some(sig),
+        );
+        let orphan = build(b"<< /Type /Catalog /Pages 2 0 R >>", Some(sig));
+        let unsigned = build(b"<< /Type /Catalog /Pages 2 0 R >>", None);
+
+        assert!(linked_perms_signature(&linked).expect("parse"));
+        assert!(!linked_perms_signature(&orphan).expect("parse"));
+        assert!(!linked_perms_signature(&unsigned).expect("parse"));
+        assert!(linked_perms_signature(b"%PDF-1.7 truncado").is_err());
     }
 
     #[test]

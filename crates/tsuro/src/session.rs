@@ -3339,13 +3339,47 @@ fn print_job_title(ready: &Ready) -> String {
 
 /// Puro: o documento tem assinatura digital que a cópia marcada invalidaria?
 /// (Decisão separada do modal para poder testar sem rfd.) Com assinaturas
-/// ilegíveis, o aviso depende de os bytes carregarem `/ByteRange`.
+/// ilegíveis, o aviso depende de os bytes carregarem `/ByteRange`. Pendente
+/// `Unavailable` também avisa: falha de detecção não é ausência.
 fn needs_sign_warning(signatures: &Signatures) -> bool {
     match signatures {
         Signatures::Read(analysis) => !analysis.signatures.is_empty(),
         Signatures::Unreadable { maybe_signed, .. } => *maybe_signed,
         Signatures::Pending(presence) | Signatures::Verifying(presence) => {
-            *presence == SignaturePresence::Indicated
+            !matches!(presence, SignaturePresence::NoneDetected)
+        }
+    }
+}
+
+/// Decide o aviso de assinatura no fluxo de salvar cópia, antes da confirmação
+/// e da escrita. Só aqui, nunca na abertura, consulta `/Perms` vinculado em
+/// object stream comprimido via `tsuro-sign`. Em `Pending(NoneDetected)` move
+/// para `Indicated`/`Unavailable`; em `Verifying(NoneDetected)` consulta sem
+/// descartar a verificação em andamento. Falha da consulta avisa, sem afirmar
+/// ausência.
+fn save_copy_signature_warning(ready: &mut Ready) -> bool {
+    if needs_sign_warning(&ready.signatures) {
+        return true;
+    }
+    match ready.signatures {
+        Signatures::Pending(SignaturePresence::NoneDetected) => {}
+        Signatures::Verifying(SignaturePresence::NoneDetected) => {
+            return match linked_perms_check_for_save(ready.bytes.as_ref()) {
+                Ok(true) | Err(_) => true,
+                Ok(false) => false,
+            };
+        }
+        _ => return false,
+    }
+    match linked_perms_check_for_save(ready.bytes.as_ref()) {
+        Ok(true) => {
+            ready.signatures = Signatures::Pending(SignaturePresence::Indicated);
+            true
+        }
+        Ok(false) => false,
+        Err(_) => {
+            ready.signatures = Signatures::Pending(SignaturePresence::Unavailable);
+            true
         }
     }
 }
@@ -6370,7 +6404,7 @@ impl Session {
                 }
                 // Assinado: o aviso vem antes do diálogo (a cópia com
                 // marcações invalida a assinatura).
-                if needs_sign_warning(&ready.signatures) {
+                if save_copy_signature_warning(ready) {
                     ready.save_warning = true;
                     return Task::none();
                 }
@@ -7056,7 +7090,7 @@ impl Session {
             );
             return Task::none();
         }
-        if needs_sign_warning(&ready.signatures) {
+        if save_copy_signature_warning(ready) {
             ready.save_warning = true;
             return Task::none();
         }
@@ -8255,6 +8289,16 @@ fn labels_task(engine: PdfiumEngine, doc_gen: u64) -> Task<Message> {
 
 #[cfg(test)]
 static VERIFY_ANALYSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static LINKED_PERMS_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Consulta leve de vínculo `/Perms` usada só pelo fluxo de salvar cópia.
+fn linked_perms_check_for_save(bytes: &[u8]) -> Result<bool, String> {
+    #[cfg(test)]
+    LINKED_PERMS_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    tsuro_sign::linked_perms_signature(bytes).map_err(|err| err.to_string())
+}
 
 /// Roda o verificador completo nos bytes originais. Fora do `#[cfg(test)]` é
 /// só o `analyze_pdf`; o contador dá a prova direta de quantas vezes a
@@ -12069,6 +12113,14 @@ mod tests {
         VERIFY_ANALYSES.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
+    fn linked_checks() -> usize {
+        LINKED_PERMS_CHECKS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reset_linked_checks() {
+        LINKED_PERMS_CHECKS.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn open_bytes(path: PathBuf, bytes: Vec<u8>) -> Option<Ready> {
         match Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)) {
             Ok(ready) => Some(ready),
@@ -12167,6 +12219,96 @@ mod tests {
             b"<< /Length 0 >>\nstream\n\nendstream",
             b"<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /Contents (nota com /ByteRange no texto) /P 3 0 R >>",
         ])
+    }
+
+    /// Catálogo (e assinatura) dentro de `/ObjStm` Flate, com xref stream:
+    /// os bytes crus não mostram `/ByteRange` nem `/Perms`.
+    fn compressed_objstm_pdf(linked: bool, with_signature: bool) -> Vec<u8> {
+        use miniz_oxide::deflate::compress_to_vec_zlib;
+        let catalog: &[u8] = if linked {
+            b"<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 5 0 R >> >>"
+        } else {
+            b"<< /Type /Catalog /Pages 2 0 R >>"
+        };
+        let sig = b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>";
+        let count = if with_signature { 2 } else { 1 };
+        let header = if with_signature {
+            format!("1 0 5 {} ", catalog.len() + 1)
+        } else {
+            "1 0 ".to_string()
+        };
+        let first = header.len();
+        let mut inner = header.into_bytes();
+        inner.extend_from_slice(catalog);
+        if with_signature {
+            inner.push(b'\n');
+            inner.extend_from_slice(sig);
+        }
+        let compressed = compress_to_vec_zlib(&inner, 6);
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = [0usize; 8];
+        let append_direct =
+            |out: &mut Vec<u8>, num: usize, body: &[u8], offsets: &mut [usize; 8]| {
+                offsets[num] = out.len();
+                out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            };
+        append_direct(
+            &mut out,
+            2,
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &mut offsets,
+        );
+        append_direct(
+            &mut out,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>",
+            &mut offsets,
+        );
+        append_direct(
+            &mut out,
+            4,
+            b"<< /Length 0 >>\nstream\n\nendstream",
+            &mut offsets,
+        );
+        let mut objstm = format!(
+            "<< /Type /ObjStm /N {count} /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        objstm.extend_from_slice(&compressed);
+        objstm.extend_from_slice(b"\nendstream");
+        append_direct(&mut out, 6, &objstm, &mut offsets);
+        offsets[7] = out.len();
+        let mut xref = Vec::with_capacity(8 * 7);
+        let mut push_entry = |kind: u8, field2: u32, field3: u16| {
+            xref.push(kind);
+            xref.extend_from_slice(&field2.to_be_bytes());
+            xref.extend_from_slice(&field3.to_be_bytes());
+        };
+        push_entry(0, 0, 0xffff);
+        push_entry(2, 6, 0);
+        push_entry(1, offsets[2] as u32, 0);
+        push_entry(1, offsets[3] as u32, 0);
+        push_entry(1, offsets[4] as u32, 0);
+        if with_signature {
+            push_entry(2, 6, 1);
+        } else {
+            push_entry(0, 0, 0);
+        }
+        push_entry(1, offsets[6] as u32, 0);
+        push_entry(1, offsets[7] as u32, 0);
+        let mut xref_obj = format!(
+            "<< /Type /XRef /Size 8 /W [1 4 2] /Index [0 8] /Root 1 0 R /Length {} >>\nstream\n",
+            xref.len()
+        )
+        .into_bytes();
+        xref_obj.extend_from_slice(&xref);
+        xref_obj.extend_from_slice(b"\nendstream");
+        append_direct(&mut out, 7, &xref_obj, &mut offsets);
+        out.extend_from_slice(format!("startxref\n{}\n%%EOF\n", offsets[7]).as_bytes());
+        out
     }
 
     #[test]
@@ -24097,7 +24239,7 @@ mod tests {
         assert!(!needs_sign_warning(&Signatures::Pending(
             SignaturePresence::NoneDetected
         )));
-        assert!(!needs_sign_warning(&Signatures::Pending(
+        assert!(needs_sign_warning(&Signatures::Pending(
             SignaturePresence::Unavailable
         )));
         assert!(needs_sign_warning(&Signatures::Verifying(
@@ -24105,6 +24247,9 @@ mod tests {
         )));
         assert!(!needs_sign_warning(&Signatures::Verifying(
             SignaturePresence::NoneDetected
+        )));
+        assert!(needs_sign_warning(&Signatures::Verifying(
+            SignaturePresence::Unavailable
         )));
     }
 
@@ -24319,6 +24464,320 @@ mod tests {
             active_ready(&session).save_warning,
             "o aviso de cópia vale antes da verificação"
         );
+    }
+
+    #[test]
+    fn compressed_linked_perms_warns_only_on_save_and_cancel_keeps_indication() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-linked.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0, "abrir não consulta o vínculo /Perms");
+        assert_eq!(analyses_ran(), 0, "abrir não roda verificação");
+        ready.annotations.push(unsaved_mark());
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1, "salvar consulta o vínculo uma vez");
+        assert_eq!(analyses_ran(), 0);
+        assert!(active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) =
+                crate::view::save_warning_copy(&active_ready(&session).signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert_eq!(
+                body,
+                lang.pick(
+                    "A verificação de assinaturas não foi concluída. Salvar marcações pode invalidar uma assinatura digital. Continuar?",
+                    "Signature verification has not been completed. Saving marks may invalidate a digital signature. Continue?",
+                )
+            );
+        }
+        apply(&mut session, Message::SaveCopyCancelled);
+        assert!(!active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(
+            linked_checks(),
+            1,
+            "pedido repetido usa o indício já encontrado sem nova consulta"
+        );
+        assert_eq!(analyses_ran(), 0);
+    }
+
+    #[test]
+    fn compressed_linked_perms_warns_on_close_save_before_dialog() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-linked-close.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        ready.annotations.push(unsaved_mark());
+        let doc_gen = ready.open_gen;
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::Close);
+        assert!(matches!(&session, Session::Ready(tabs) if tabs.close_prompt()));
+        assert_eq!(linked_checks(), 0, "pedir para fechar ainda não consulta");
+        apply(&mut session, Message::CloseSave);
+        assert_eq!(linked_checks(), 1);
+        assert_eq!(analyses_ran(), 0);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(active_ready(&session).open_gen, doc_gen);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+    }
+
+    #[test]
+    fn compressed_linked_perms_warns_during_explicit_verification_without_clobbering_it() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-linked-verifying.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        ready.annotations.push(unsaved_mark());
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Verifying(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0);
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1);
+        assert!(active_ready(&session).save_warning);
+        assert!(
+            matches!(
+                active_ready(&session).signatures,
+                Signatures::Verifying(SignaturePresence::NoneDetected)
+            ),
+            "o aviso não descarta a verificação explícita em andamento"
+        );
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Read(ref analysis) if analysis.signatures.len() == 1
+        ));
+        assert_eq!(linked_checks(), 1);
+    }
+
+    #[test]
+    fn compressed_orphan_signature_does_not_warn_on_save() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-orphan.pdf"),
+            compressed_objstm_pdf(false, true),
+        ) else {
+            return;
+        };
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0);
+        assert_eq!(analyses_ran(), 0);
+        ready.annotations.push(unsaved_mark());
+        assert!(!save_copy_signature_warning(&mut ready));
+        assert_eq!(linked_checks(), 1);
+        assert_eq!(analyses_ran(), 0);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!needs_sign_warning(&ready.signatures));
+    }
+
+    #[test]
+    fn unsigned_controls_do_not_warn_on_save_query() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut guide) = open_fixture("guia-folio.pdf") else {
+            return;
+        };
+        assert!(matches!(
+            guide.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0);
+        guide.annotations.push(unsaved_mark());
+        assert!(!save_copy_signature_warning(&mut guide));
+        assert_eq!(linked_checks(), 1);
+        assert_eq!(analyses_ran(), 0);
+        assert!(matches!(
+            guide.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+
+        let Some(mut objstm) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-unsigned.pdf"),
+            compressed_objstm_pdf(false, false),
+        ) else {
+            return;
+        };
+        assert!(matches!(
+            objstm.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 1, "abrir o controle não consulta");
+        objstm.annotations.push(unsaved_mark());
+        assert!(!save_copy_signature_warning(&mut objstm));
+        assert_eq!(linked_checks(), 2);
+        assert_eq!(analyses_ran(), 0);
+    }
+
+    #[test]
+    fn linked_perms_query_failure_warns_without_claiming_absence() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_fixture("guia-folio.pdf") else {
+            return;
+        };
+        ready.bytes = Arc::from(&b"%PDF-1.7 truncado"[..]);
+        ready.signatures = Signatures::Pending(SignaturePresence::NoneDetected);
+        ready.annotations.push(unsaved_mark());
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1);
+        assert_eq!(analyses_ran(), 0);
+        assert!(active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Unavailable)
+        ));
+        assert!(needs_sign_warning(&active_ready(&session).signatures));
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) =
+                crate::view::save_warning_copy(&active_ready(&session).signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert!(body.contains(lang.pick("não foi concluída", "not been completed")));
+        }
+    }
+
+    #[test]
+    fn linked_perms_save_warning_is_isolated_per_document() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut linked) = open_bytes(
+            PathBuf::from("/tmp/tsuro-isolated-linked.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        let Some(mut orphan) = open_bytes(
+            PathBuf::from("/tmp/tsuro-isolated-orphan.pdf"),
+            compressed_objstm_pdf(false, true),
+        ) else {
+            return;
+        };
+        linked.open_gen = 1;
+        orphan.open_gen = 2;
+        linked.annotations.push(unsaved_mark());
+        let mut tabs = Tabs::single(linked);
+        tabs.push(orphan);
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::SelectTab(0));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1);
+        assert!(active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+
+        // O aviso é modal: cancelar no documento vinculado não apaga o indício.
+        apply(&mut session, Message::SaveCopyCancelled);
+        assert!(!active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        apply(&mut session, Message::SelectTab(1));
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        assert!(!tabs.active().save_warning);
+        assert!(matches!(
+            tabs.active().signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!save_copy_signature_warning(tabs.active_mut()));
+        assert_eq!(linked_checks(), 2);
+        assert_eq!(analyses_ran(), 0);
+        assert!(matches!(
+            tabs.active().signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!tabs.active().save_warning);
+        let linked_tab = tabs.docs().iter().find(|doc| doc.open_gen == 1).unwrap();
+        assert!(!linked_tab.save_warning);
+        assert!(matches!(
+            linked_tab.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+
+        apply(&mut session, Message::SelectTab(0));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(
+            linked_checks(),
+            2,
+            "o indício do vínculo não se perde ao consultar outra aba"
+        );
+        let Session::Ready(tabs) = &session else {
+            unreachable!()
+        };
+        let orphan_tab = tabs.docs().iter().find(|doc| doc.open_gen == 2).unwrap();
+        assert!(!orphan_tab.save_warning);
+        assert!(matches!(
+            orphan_tab.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 2);
+        assert_eq!(analyses_ran(), 0);
     }
 
     #[test]
