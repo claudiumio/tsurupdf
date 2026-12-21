@@ -604,11 +604,7 @@ mod tests {
                 x += advance;
             }
         }
-        TextLayer {
-            page: PageNo::first(),
-            plain,
-            glyphs,
-        }
+        TextLayer::new(PageNo::first(), plain, glyphs)
     }
 
     fn all(layer: &TextLayer) -> TextRange {
@@ -823,11 +819,7 @@ mod tests {
 
     #[test]
     fn no_geometry_falls_back() {
-        let empty = TextLayer {
-            page: PageNo::first(),
-            plain: "texto".to_string(),
-            glyphs: Vec::new(),
-        };
+        let empty = TextLayer::new(PageNo::first(), "texto".to_string(), Vec::new());
         assert!(paragraph(&empty, all(&empty)).is_none());
         let empty_range = layer(&[(72.0, 700.0, "texto")]);
         assert!(paragraph(&empty_range, TextRange { start: 2, end: 2 }).is_none());

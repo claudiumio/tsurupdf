@@ -256,6 +256,42 @@ pub fn toggle_bookmark(
     }
 }
 
+/// Grava a nota de `page` (#221, F-MARC-08): reescreve a entrada existente no
+/// lugar, ou cria no topo se a página ainda não tem marcador. Nota vazia num
+/// marcador existente limpa a nota e mantém o marcador; numa página sem
+/// marcador não cria nada.
+pub fn set_note(
+    mut entries: Vec<BookmarkEntry>,
+    path: PathBuf,
+    page: PageNo,
+    note: Option<String>,
+    identity: (u64, u64),
+) -> Vec<BookmarkEntry> {
+    let note = note
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let existing = entries.iter().position(|e| {
+        e.path == path && e.bookmark.page == page && identity_matches(e, Some(identity))
+    });
+    match (existing, note) {
+        (Some(index), note) => entries[index].bookmark.note = note,
+        (None, Some(note)) => entries.insert(
+            0,
+            BookmarkEntry {
+                path,
+                size: identity.0,
+                mtime: identity.1,
+                bookmark: Bookmark {
+                    page,
+                    note: Some(note),
+                },
+            },
+        ),
+        (None, None) => {}
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +455,92 @@ mod tests {
         for pdf in &pdfs {
             let _ = std::fs::remove_file(&pdf.0);
         }
+    }
+
+    #[test]
+    fn set_note_creates_edits_and_clears_without_reordering() {
+        let path = PathBuf::from("/doc/a.pdf");
+        let identity = (100u64, 200u64);
+        let entries = vec![
+            entry("/doc/a.pdf", 2, None),
+            entry("/doc/a.pdf", 7, Some("antiga")),
+        ];
+
+        // Página sem marcador: nasce no topo com a nota.
+        let updated = set_note(
+            entries.clone(),
+            path.clone(),
+            PageNo::from_index(4),
+            Some("  nova  ".to_string()),
+            identity,
+        );
+        assert_eq!(updated.len(), 3);
+        assert_eq!(updated[0].bookmark.page, PageNo::from_index(4));
+        assert_eq!(updated[0].bookmark.note.as_deref(), Some("nova"));
+
+        // Marcador existente: a nota é reescrita no lugar (sem reordenar).
+        let updated = set_note(
+            updated,
+            path.clone(),
+            PageNo::from_index(7),
+            Some("editada".to_string()),
+            identity,
+        );
+        assert_eq!(updated[2].bookmark.page, PageNo::from_index(7));
+        assert_eq!(updated[2].bookmark.note.as_deref(), Some("editada"));
+        assert_eq!(
+            updated.iter().map(|e| e.bookmark.page).collect::<Vec<_>>(),
+            [4, 2, 7].map(PageNo::from_index),
+            "editar não reordena: as páginas ficam onde estavam"
+        );
+
+        // Nota vazia limpa a nota e mantém o marcador.
+        let updated = set_note(updated, path.clone(), PageNo::from_index(7), None, identity);
+        assert_eq!(updated.len(), 3);
+        assert_eq!(updated[2].bookmark.page, PageNo::from_index(7));
+        assert_eq!(updated[2].bookmark.note, None);
+
+        // Nota vazia numa página sem marcador não cria marcador nenhum.
+        let updated = set_note(updated, path, PageNo::from_index(9), None, identity);
+        assert_eq!(updated.len(), 3);
+    }
+
+    /// Reabrir o arquivo: a nota gravada por `set_note` volta do disco.
+    #[test]
+    fn set_note_survives_the_reopen_roundtrip() {
+        let store = temp_bookmarks("note-roundtrip");
+        let _ = std::fs::remove_file(&store);
+        let pdf = temp_pdf("note-roundtrip");
+        with_bookmarks_path(store.clone(), || {
+            let (updated, _) = toggle_bookmark(
+                read_bookmarks().unwrap(),
+                pdf.0.clone(),
+                Bookmark {
+                    page: PageNo::from_index(3),
+                    note: None,
+                },
+                (pdf.1, pdf.2),
+            );
+            save_bookmarks(&updated).unwrap();
+
+            let updated = set_note(
+                read_bookmarks().unwrap(),
+                pdf.0.clone(),
+                PageNo::from_index(3),
+                Some("Revisar o capítulo 2".to_string()),
+                (pdf.1, pdf.2),
+            );
+            save_bookmarks(&updated).unwrap();
+
+            // Leitura nova é o que a reabertura faz (`find_bookmarks`).
+            let all = read_bookmarks().unwrap();
+            let found = find_bookmarks(&all, &pdf.0);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].page, PageNo::from_index(3));
+            assert_eq!(found[0].note.as_deref(), Some("Revisar o capítulo 2"));
+        });
+        let _ = std::fs::remove_file(&store);
+        let _ = std::fs::remove_file(&pdf.0);
     }
 
     /// O teto tem que valer sobre linhas vivas: cortar antes de podar deixa a
