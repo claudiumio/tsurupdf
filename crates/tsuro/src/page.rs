@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use unicode_normalization::char::canonical_combining_class;
+use unicode_normalization::UnicodeNormalization;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageNo(u32);
 
@@ -174,14 +177,245 @@ impl Glyph {
     }
 }
 
+/// Dobra do texto para a busca: NFC + minúscula, montada uma vez quando a
+/// camada nasce. A busca procura no dobrado com `str::find` e volta aos bytes
+/// do `plain` por `chars`, então o hit continua no lugar original — o
+/// destaque, a cópia e o trecho leem o `plain`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Folded {
+    /// `None` = o `plain` já é o dobrado (ASCII minúsculo, sem cópia).
+    text: Option<String>,
+    /// Cluster do dobrado cujo recorte no `plain` não é o próprio cluster:
+    /// acento composto (`e` + marca vira `é`), minúsculo que expande (`İ` vira
+    /// `i` + marca) e marca reordenada. Fora deles os dois textos andam juntos
+    /// byte a byte. Um recorte por cluster, não por char.
+    chars: Vec<Span>,
+}
+
+/// Recorte de um char do dobrado no `plain`: `fold_start..fold_end` é o char
+/// no texto dobrado, `plain_start..plain_end` são os bytes originais.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    fold_start: u32,
+    fold_end: u32,
+    plain_start: u32,
+    plain_end: u32,
+}
+
+impl Folded {
+    pub(crate) fn of(plain: &str) -> Self {
+        if !plain
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase() || !byte.is_ascii())
+        {
+            return Self::default();
+        }
+        let composed: Vec<char> = plain.chars().nfc().collect();
+        let mut text = String::with_capacity(plain.len());
+        let mut chars = Vec::new();
+        let mut lowers = String::new();
+        let mut rest = composed.as_slice();
+        let mut cursor = plain;
+        while !rest.is_empty() {
+            let plain_at = plain.len() - cursor.len();
+            // Do menor recorte do `plain` cujo NFC abre o resto composto. O
+            // char base sozinho vale primeiro — marca que não compõe (`X` +
+            // acento) fica com o recorte de um byte, então um casamento no `x`
+            // não puxa a marca junto. Se o base não abre, o cluster inteiro
+            // (base + marcas seguintes) entra numa passada só: uma run de
+            // marcas longa custava O(k²), porque o iterador NFC relê a run a
+            // cada largura candidata, e a extração roda na worker do Pdfium.
+            let mut width = 0usize;
+            let mut covered = 0usize;
+            let base = cursor.chars().next().map_or(0, char::len_utf8);
+            if base > 0 {
+                covered = nfc_prefix_len(&cursor[..base], rest);
+                width = if covered > 0 { base } else { 0 };
+            }
+            if covered == 0 {
+                width = cluster_end(cursor);
+                covered = nfc_prefix_len(&cursor[..width], rest);
+            }
+            // Composto que atravessa a fronteira do cluster (jamo consoante e
+            // vogal, que têm classe zero): alarga um char por vez, como antes.
+            if covered == 0 {
+                for raw in cursor[width..].chars() {
+                    width += raw.len_utf8();
+                    covered = nfc_prefix_len(&cursor[..width], rest);
+                    if covered > 0 {
+                        break;
+                    }
+                }
+            }
+            // NFC bem formado sempre cobre ao menos um char; o corte é só
+            // para não laçar para sempre se algum dia não cobrir.
+            if width == 0 || covered == 0 {
+                break;
+            }
+            cursor = &cursor[width.min(cursor.len())..];
+            let plain_end = plain_at + width;
+            // Cluster que não vira os mesmos bytes precisa do mapa: os chars do
+            // dobrado que saem dele apontam para o recorte inteiro. Um recorte
+            // por cluster, não por char — 20.000 marcas numa run guardam um
+            // recorte, e não 160 KB de mapa por página.
+            let fold_start = text.len();
+            for &ch in &rest[..covered] {
+                lowers.clear();
+                lowers.extend(ch.to_lowercase());
+                text.push_str(&lowers);
+            }
+            let fold_end = text.len();
+            // Recorte só quando o recorte dobrado não é a minúscula no lugar:
+            // `A` vira `a` nos mesmos bytes (identidade, nada de mapa), `ç`
+            // idem, mas `İ` cresce, `e` + marca compõe e a marca reordenada
+            // troca de posição — esses precisam do mapa.
+            if !lowers_in_place(&plain[plain_at..plain_end], &text[fold_start..fold_end]) {
+                chars.push(Span {
+                    fold_start: fold_start as u32,
+                    fold_end: fold_end as u32,
+                    plain_start: plain_at as u32,
+                    plain_end: plain_end as u32,
+                });
+            }
+            rest = &rest[covered..];
+        }
+        if text == plain {
+            return Self::default();
+        }
+        Self {
+            text: Some(text),
+            chars,
+        }
+    }
+
+    /// O dobrado; sem cópia, o próprio `plain`.
+    pub(crate) fn text<'a>(&'a self, plain: &'a str) -> &'a str {
+        self.text.as_deref().unwrap_or(plain)
+    }
+
+    /// Byte do `plain` onde começa o char do dobrado que contém `fold_at`.
+    pub(crate) fn start(&self, fold_at: usize) -> usize {
+        let filled = self
+            .chars
+            .partition_point(|span| span.fold_start as usize <= fold_at);
+        match filled.checked_sub(1).map(|i| self.chars[i]) {
+            Some(span) if (span.fold_end as usize) > fold_at => span.plain_start as usize,
+            Some(span) => span.plain_end as usize + (fold_at - span.fold_end as usize),
+            None => fold_at,
+        }
+    }
+
+    /// Byte do `plain` onde termina o char do dobrado que acaba em `fold_at`.
+    pub(crate) fn end(&self, plain: &str, fold_at: usize) -> usize {
+        if fold_at >= self.text(plain).len() {
+            return plain.len();
+        }
+        let filled = self
+            .chars
+            .partition_point(|span| (span.fold_start as usize) < fold_at);
+        match filled.checked_sub(1).map(|i| self.chars[i]) {
+            Some(span) if (span.fold_end as usize) >= fold_at => span.plain_end as usize,
+            Some(span) => span.plain_end as usize + (fold_at - span.fold_end as usize),
+            None => fold_at,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.text.is_none()
+    }
+
+    /// Bytes retidos pelo dobrado (cada recorte conta 16).
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.text.as_ref().map_or(0, String::len) + self.chars.len() * 16
+    }
+}
+
+/// O recorte dobrado é a minúscula do recorte do `plain` char a char, nos
+/// mesmos bytes? Então a correspondência de offsets é a identidade e o mapa não
+/// precisa de recorte.
+fn lowers_in_place(plain: &str, folded: &str) -> bool {
+    let mut lower_chars = folded.chars();
+    plain.chars().all(|ch| {
+        lower_chars.next().is_some_and(|lower| {
+            let mut to_lower = ch.to_lowercase();
+            let one = to_lower.next() == Some(lower) && to_lower.next().is_none();
+            one && lower.len_utf8() == ch.len_utf8()
+        })
+    }) && lower_chars.next().is_none()
+}
+
+/// Bytes do cluster no começo de `text`: o char base e as marcas combinantes
+/// que o seguem. Página que abre com marca conta a marca como base.
+fn cluster_end(text: &str) -> usize {
+    let mut end = 0usize;
+    for ch in text.chars() {
+        if end > 0 && canonical_combining_class(ch) == 0 {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    end
+}
+
+/// Quantos chars do começo de `rest` o NFC de `piece` cobre (0 = não abre).
+fn nfc_prefix_len(piece: &str, rest: &[char]) -> usize {
+    let mut covered = 0usize;
+    for ch in piece.chars().nfc() {
+        if rest.get(covered) != Some(&ch) {
+            return 0;
+        }
+        covered += 1;
+    }
+    covered
+}
+
 #[derive(Debug, Clone)]
 pub struct TextLayer {
     pub page: PageNo,
     pub plain: String,
     pub glyphs: Vec<Glyph>,
+    fold: Folded,
 }
 
 impl TextLayer {
+    pub fn new(page: PageNo, plain: String, glyphs: Vec<Glyph>) -> Self {
+        let fold = Folded::of(&plain);
+        Self {
+            page,
+            plain,
+            glyphs,
+            fold,
+        }
+    }
+
+    /// Texto dobrado que a busca varre: NFC, minúsculo.
+    pub(crate) fn folded(&self) -> &str {
+        self.fold.text(&self.plain)
+    }
+
+    /// Bytes do `plain` que o trecho dobrado `fold_start..fold_end` cobre.
+    pub(crate) fn plain_range(&self, fold_start: usize, fold_end: usize) -> (usize, usize) {
+        let start = self.fold.start(fold_start);
+        let end = self.fold.end(&self.plain, fold_end);
+        // Trecho que termina no meio de um minúsculo expandido (`İ` vira
+        // `i` + acento) ainda cobre o char original inteiro.
+        (
+            start,
+            if end > start {
+                end
+            } else {
+                next_char_boundary(&self.plain, start + 1)
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fold_bytes(&self) -> usize {
+        self.fold.bytes()
+    }
+
     pub fn hit(&self, page_pt: [f32; 2]) -> Option<usize> {
         let [x, y] = page_pt;
         self.glyphs.iter().position(|g| g.quad().contains(x, y))
@@ -191,6 +425,19 @@ impl TextLayer {
     /// Para o arrasto acompanhar o cursor mesmo no vão entre linhas —
     /// equivale ao `FPDFText_GetCharIndexAtPos` com tolerância.
     pub fn hit_nearest(&self, page_pt: [f32; 2]) -> Option<usize> {
+        self.nearest(page_pt, f32::INFINITY)
+    }
+
+    /// `hit_nearest` com folga vertical de `reach` pt: ancora no vão logo
+    /// acima ou abaixo de uma linha, mas não no branco longe do texto. Sem o
+    /// teto, o press numa folha alta rolada — quase toda branca na tela —
+    /// puxava a linha mais próxima da página inteira e o arrasto selecionava
+    /// texto fora de vista (CLA-140).
+    pub fn hit_near(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
+        self.nearest(page_pt, reach)
+    }
+
+    fn nearest(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
         let [x, y] = page_pt;
         let mut best: Option<(f32, usize)> = None;
         for (i, glyph) in self.glyphs.iter().enumerate() {
@@ -199,17 +446,20 @@ impl TextLayer {
             let max_x = q.x0.max(q.x1).max(q.x2).max(q.x3);
             let min_y = q.y0.min(q.y1).min(q.y2).min(q.y3);
             let max_y = q.y0.max(q.y1).max(q.y2).max(q.y3);
-            let dx = if x < min_x {
-                min_x - x
-            } else if x > max_x {
-                x - max_x
-            } else {
-                0.0
-            };
             let dy = if y < min_y {
                 min_y - y
             } else if y > max_y {
                 y - max_y
+            } else {
+                0.0
+            };
+            if dy > reach {
+                continue;
+            }
+            let dx = if x < min_x {
+                min_x - x
+            } else if x > max_x {
+                x - max_x
             } else {
                 0.0
             };
@@ -263,6 +513,43 @@ pub struct PageSurface {
     /// a página inteira. Um recorte que começa em `(0, 0)` continua sendo
     /// recorte — a origem sozinha não diz se o bitmap chega ao fim da página.
     pub region: Option<PixelRect>,
+}
+
+/// Link declarado na página, já resolvido para um destino interno.
+/// `/URI`, `/Launch`, `/RemoteGoTo` e JavaScript nunca chegam aqui: o leitor
+/// não abre nada fora do documento.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageLink {
+    /// Área clicável, em espaço PDF (1 unidade = 1 pt, Y para cima).
+    pub rect: Quad,
+    pub dest: LinkDest,
+}
+
+/// Destino de um link interno: a página física (`PageNo`, 0-based) e, quando
+/// o `/XYZ`/`/FitH` traz a coordenada, o topo em espaço PDF (Y para cima).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkDest {
+    pub page: PageNo,
+    pub top: Option<f32>,
+}
+
+/// O que o motor devolve de uma página numa ida só: mídia, texto e os links
+/// declarados (já resolvidos para destinos internos).
+#[derive(Debug, Clone)]
+pub struct PageData {
+    pub media: MediaBox,
+    pub text: TextLayer,
+    pub links: Vec<PageLink>,
+}
+
+/// Link cujo retângulo cobre o ponto, no mesmo espaço PDF do `page_pt` que a
+/// camada da folha publica — rotação e zoom da vista ficam fora da conta.
+pub fn link_at(links: &[PageLink], pt: [f32; 2]) -> Option<PageLink> {
+    links
+        .iter()
+        .rev()
+        .find(|link| link.rect.contains(pt[0], pt[1]))
+        .copied()
 }
 
 /// Item de sumário (outline) do documento.
@@ -329,14 +616,14 @@ mod tests {
     use super::*;
 
     fn two_glyphs() -> TextLayer {
-        TextLayer {
-            page: PageNo::first(),
-            plain: "ab".to_string(),
-            glyphs: vec![
+        TextLayer::new(
+            PageNo::first(),
+            "ab".to_string(),
+            vec![
                 Glyph::new("a", Quad::from_rect(0.0, 0.0, 10.0, 10.0)),
                 Glyph::new("b", Quad::from_rect(20.0, 0.0, 30.0, 10.0)),
             ],
-        }
+        )
     }
 
     #[test]
@@ -350,11 +637,195 @@ mod tests {
         // Longe: ainda o mais próximo (sem teto, como os leitores).
         assert_eq!(layer.hit_nearest([1000.0, -500.0]), Some(1));
         // Vazio: nada.
-        let empty = TextLayer {
-            page: PageNo::first(),
-            plain: String::new(),
-            glyphs: Vec::new(),
-        };
+        let empty = TextLayer::new(PageNo::first(), String::new(), Vec::new());
         assert_eq!(empty.hit_nearest([0.0, 0.0]), None);
+    }
+
+    fn folded(plain: &str) -> Folded {
+        Folded::of(plain)
+    }
+
+    #[test]
+    fn folded_text_is_nfc_and_lowercase() {
+        assert_eq!(folded("AÇÃO Ação").text("AÇÃO Ação"), "ação ação");
+        assert_eq!(folded("e\u{301} x").text("e\u{301} x"), "\u{e9} x");
+        assert_eq!(folded("abc").text("abc"), "abc");
+        // Página ASCII já minúscula é o próprio dobrado: sem cópia.
+        assert!(folded("abc").is_identity());
+        assert!(!folded("Abc").is_identity());
+    }
+
+    #[test]
+    fn folded_maps_every_char_back_to_plain() {
+        for plain in [
+            "texto simples",
+            "AÇÃO ação",
+            "e\u{301}x e\u{301}",
+            "\u{130}stanbul K\u{212a}",
+            "Résumé ÉTÉ ação",
+            "a\u{130}",
+            "xA\u{301}\u{323}b",
+            "",
+        ] {
+            let folded = Folded::of(plain);
+            let text = folded.text(plain);
+            let (mut last_start, mut last_end) = (0usize, 0usize);
+            for (at, ch) in text.char_indices() {
+                let fold_end = at + ch.len_utf8();
+                let start = folded.start(at);
+                let end = folded.end(plain, fold_end);
+                assert!(
+                    start <= plain.len() && end <= plain.len(),
+                    "{plain:?}: {at} além do plain"
+                );
+                assert!(
+                    plain.is_char_boundary(start) && plain.is_char_boundary(end),
+                    "{plain:?}: {at} caiu no meio de um char"
+                );
+                assert!(
+                    start < end,
+                    "{plain:?}: o char {ch:?} do dobrado não cobre bytes do plain"
+                );
+                assert!(start >= last_start, "{plain:?}: {at} andou para trás");
+                assert!(end >= last_end, "{plain:?}: {at} encolheu");
+                // O recorte do plain, dobrado, contém o char do dobrado.
+                let piece: String = plain[start..end]
+                    .chars()
+                    .nfc()
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                assert!(
+                    piece.contains(ch),
+                    "{plain:?}: o recorte {piece:?} não cobre {ch:?}"
+                );
+                last_start = start;
+                last_end = end;
+            }
+            assert_eq!(
+                folded.end(plain, text.len()),
+                plain.len(),
+                "{plain:?}: o fim do dobrado é o fim do plain"
+            );
+            assert_eq!(folded.start(0), 0, "{plain:?}: o começo é o começo");
+        }
+    }
+
+    #[test]
+    fn folded_keeps_the_plain_range_of_a_composed_accent() {
+        let plain = "e\u{301}x";
+        let folded = Folded::of(plain);
+        // `é` ocupa 2 bytes no dobrado e 3 no plain; o `x` segue no byte 3.
+        assert_eq!(folded.text(plain), "\u{e9}x");
+        assert_eq!(folded.start(0), 0);
+        assert_eq!(folded.end(plain, 2), 3);
+        assert_eq!(folded.start(2), 3);
+        assert_eq!(folded.end(plain, 3), 4);
+    }
+
+    #[test]
+    fn folded_gives_the_whole_original_to_a_shared_span() {
+        // `İ` vira `i` + marca, e `A` + duas marcas vira `Ạ` + marca: o recorte
+        // de cada char do dobrado é o cluster inteiro no plain.
+        let plain = "a\u{130}";
+        let folded = Folded::of(plain);
+        assert_eq!(folded.text(plain), "ai\u{307}");
+        assert_eq!(folded.start(1), 1, "começo do `i` expandido");
+        assert_eq!(folded.end(plain, 2), 3, "fim do `i` expandido");
+
+        let plain = "xA\u{301}\u{323}b";
+        let folded = Folded::of(plain);
+        // `x` + `ạ` (1..4 no dobrado) + marca reordenada + `b`: os dois chars
+        // do cluster apontam para o recorte inteiro, e o `b` cai no byte 6.
+        assert_eq!(folded.text(plain), "x\u{1ea1}\u{301}b");
+        assert_eq!(folded.start(1), 1);
+        assert_eq!(folded.end(plain, 4), 6);
+        assert_eq!(folded.start(4), 1, "a marca é do mesmo recorte");
+        assert_eq!(folded.start(6), 6, "o `b` começa no byte 6 do plain");
+        assert_eq!(folded.end(plain, 7), 7);
+    }
+
+    #[test]
+    fn folded_keeps_a_mark_that_does_not_compose_apart() {
+        // `X` + acento não compõem: casar um `x` na página cobre o `X`, não a
+        // marca, e o `b` continua no byte dele.
+        let plain = "X\u{301}b";
+        let folded = Folded::of(plain);
+        assert_eq!(folded.text(plain), "x\u{301}b");
+        assert_eq!(folded.start(0), 0);
+        assert_eq!(folded.end(plain, 1), 1, "o `x` vale o `X` sozinho");
+        assert_eq!(folded.start(1), 1);
+        assert_eq!(folded.end(plain, 3), 3);
+        assert_eq!(folded.start(3), 3, "o `b` segue no byte 3");
+        assert_eq!(folded.end(plain, 4), 4);
+    }
+
+    #[test]
+    fn folded_takes_a_long_mark_run_in_one_pass() {
+        // Run de marcas adversarial: a ordem canônica faz o iterador NFC ler a
+        // run inteira antes de emitir o primeiro char, então testar cada
+        // largura candidata custava O(k²) — 2 s numa run de 20.000 marcas,
+        // dentro da worker do Pdfium. O cluster entra numa passada só.
+        let mut plain = String::from("A");
+        for _ in 0..10_000 {
+            plain.push('\u{301}');
+            plain.push('\u{323}');
+        }
+        plain.push('b');
+        let start = std::time::Instant::now();
+        let folded = Folded::of(&plain);
+        let elapsed = start.elapsed();
+        let text = folded.text(&plain);
+        assert!(text.starts_with('\u{1ea1}'), "a run vira `ạ` e as marcas");
+        assert!(
+            text.ends_with('b'),
+            "o `b` depois da run continua no dobrado"
+        );
+        assert_eq!(
+            text.chars().count(),
+            plain.chars().count() - 1,
+            "a composição junta o `A` com o ponto da run"
+        );
+        assert_eq!(
+            folded.start(text.len() - 1),
+            plain.len() - 1,
+            "o `b` segue no byte dele"
+        );
+        assert_eq!(folded.end(&plain, text.len()), plain.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "20.000 marcas levaram {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn hit_near_caps_the_reach_around_the_text() {
+        let layer = two_glyphs();
+        // Dentro e no vão da mesma linha: ancora (o alcance é vertical).
+        assert_eq!(layer.hit_near([5.0, 5.0], 12.0), Some(0));
+        assert_eq!(layer.hit_near([15.0, 5.0], 12.0), Some(0));
+        // Logo acima da linha: ancora, é o press que pega o vão entre linhas.
+        assert_eq!(layer.hit_near([5.0, 22.0], 12.0), Some(0));
+        // Branco longe do texto: sem âncora, por mais perto que o glifo esteja
+        // em x — a folha rolada é quase toda branco abaixo da última linha.
+        assert_eq!(layer.hit_near([5.0, -80.0], 12.0), None);
+        assert_eq!(layer.hit_near([1000.0, 5.0], 12.0), Some(1));
+    }
+
+    #[test]
+    fn link_at_hits_the_rect_in_pdf_space() {
+        let link = PageLink {
+            rect: Quad::from_rect(72.0, 750.0, 260.0, 772.0),
+            dest: LinkDest {
+                page: PageNo::from_index(1),
+                top: Some(700.0),
+            },
+        };
+        let links = [link];
+        assert_eq!(link_at(&links, [100.0, 760.0]), Some(link));
+        // Borda conta; vão de um ponto fora não.
+        assert_eq!(link_at(&links, [72.0, 750.0]), Some(link));
+        assert_eq!(link_at(&links, [100.0, 749.0]), None);
+        assert_eq!(link_at(&links, [261.0, 760.0]), None);
+        assert_eq!(link_at(&[], [100.0, 760.0]), None);
     }
 }

@@ -23,8 +23,8 @@ use crate::kiri::Theme;
 use crate::kiri::Tokens;
 use crate::labels::{PageLabels, PageQuery};
 use crate::page::{
-    Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
-    PixelRect, Quad, Scale, TextLayer, Viewport,
+    Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageData, PageEngine, PageLink,
+    PageNo, PageSurface, PixelRect, Quad, Scale, TextLayer, Viewport,
 };
 use crate::positions::{
     content_candidates, file_identity, find_position, migrate_position, read_positions,
@@ -177,6 +177,41 @@ impl HudState {
         self.hovered = hovered;
         if hovered {
             self.visible = true;
+        }
+    }
+}
+
+/// Modo foco (F-AMB-02, issue #153): a barra, a faixa de comandos, o
+/// progresso, a faixa de abas e a barra de estado saem, e o painel ganha a
+/// altura delas. O chrome volta por cima da página — sem recolher o painel —
+/// quando o ponteiro chega à faixa do topo; Esc sai do modo. É da janela, não
+/// da aba: trocar de documento no modo foco não devolve o chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FocusMode {
+    active: bool,
+    /// O chrome está por cima agora (só vale com `active`).
+    bar: bool,
+}
+
+impl FocusMode {
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+
+    fn bar(&self) -> bool {
+        self.bar
+    }
+
+    fn set(&mut self, active: bool) {
+        self.active = active;
+        // A próxima leitura começa com a página limpa dos dois lados.
+        self.bar = false;
+    }
+
+    /// Cursor entrou/saiu da faixa do topo onde o chrome mora.
+    fn reveal(&mut self, shown: bool) {
+        if self.active {
+            self.bar = shown;
         }
     }
 }
@@ -567,6 +602,15 @@ pub(crate) fn page_pt_at(
 pub(crate) const POSTIT_GAP: f32 = 6.0;
 /// Margem mínima do post-it dentro da janela (px CSS).
 pub(crate) const POSTIT_MARGIN: f32 = 8.0;
+/// Folga vertical do press que ancora a seleção (pt de página): ~uma linha de
+/// corpo de texto. Medido nos samples (pdfium chromium/8179), a **caixa de
+/// linha** — da base à ascendente da própria linha — tem 7,5–8,8 pt, e a
+/// maiúscula isolada ("F") 5,8 pt; os 12 pt são ~1,4× a caixa de linha, não a
+/// altura das maiúsculas, folga de sobra para o meio do vão entre linhas e
+/// pouca perto do branco de uma folha alta rolada, que é o que não deve
+/// ancorar (CLA-140). A conta é `dy` fora do retângulo do glifo, então
+/// qualquer ponto *dentro* de um glifo ancora com `dy = 0` em qualquer corpo.
+pub(crate) const SELECT_ANCHOR_PT: f32 = 12.0;
 /// Arrasto de nota só vale depois disto (px CSS): abaixo disso é clique
 /// (abre a edição), como o clique-vs-arrasto da seleção.
 const NOTE_DRAG_MIN_PX: f32 = 4.0;
@@ -1171,6 +1215,16 @@ impl Clone for NoteDraft {
     }
 }
 
+/// Editor da nota de um marcador pessoal (#221, F-MARC-08): página dona e o
+/// texto em edição. `existed` diz se a página já tinha marcador ao abrir —
+/// decide se salvar com texto vazio apenas limpa a nota ou não faz nada.
+#[derive(Debug, Clone)]
+pub(crate) struct BookmarkNoteDraft {
+    pub(crate) page: PageNo,
+    pub(crate) text: String,
+    pub(crate) existed: bool,
+}
+
 /// Arrasto do marcador de uma nota em curso (press no marcador + arrasto além
 /// do limiar): posição do marcador no press + deslocamento em pontos de
 /// página. Só o ícone amarelo anda; o trecho marcado fica onde está.
@@ -1239,14 +1293,20 @@ pub(crate) enum PaletteAction {
     FocusSearch,
     /// Toggle bookmark na página atual (#134, F-MARC-07).
     ToggleBookmark,
+    /// Nota curta do marcador da página atual (#221, F-MARC-08).
+    EditBookmarkNote,
     /// Entra no escopo de marcações, só a página visível (#130, F-MARC-03).
     FindAnnotsPage,
     /// Entra no escopo de marcações, todas as abas abertas (#130, F-MARC-03).
     FindAnnotsDocs,
+    /// Alterna Selecionar ↔ Marcador (tecla T, F-NAV-04).
+    ToggleTool,
+    /// Entra ou sai do modo foco (#322, #153): a mesma linha do ⋯, tecla F.
+    ToggleFocusMode,
 }
 
 impl PaletteAction {
-    pub(crate) const ALL: [PaletteAction; 12] = [
+    pub(crate) const ALL: [PaletteAction; 15] = [
         PaletteAction::OpenFile,
         PaletteAction::GoToPage,
         PaletteAction::ZoomIn,
@@ -1257,8 +1317,11 @@ impl PaletteAction {
         PaletteAction::TogglePages,
         PaletteAction::FocusSearch,
         PaletteAction::ToggleBookmark,
+        PaletteAction::EditBookmarkNote,
         PaletteAction::FindAnnotsPage,
         PaletteAction::FindAnnotsDocs,
+        PaletteAction::ToggleTool,
+        PaletteAction::ToggleFocusMode,
     ];
 
     /// Escopo de marcações que a ação abre; `None` é ação comum.
@@ -1270,9 +1333,66 @@ impl PaletteAction {
         }
     }
 
-    /// Vale no Início? Lá o documento está escondido: só abrir.
-    fn on_home(self) -> bool {
-        matches!(self, PaletteAction::OpenFile)
+    /// Mensagem que a ação despacha: a mesma que o atalho de teclado produz,
+    /// então o rótulo do atalho sai do handler, não de uma segunda tabela.
+    /// `None` quando a ação não é um comando de teclado (foca um campo, abre
+    /// um escopo de busca).
+    fn message(self) -> Option<Message> {
+        Some(match self {
+            PaletteAction::OpenFile => Message::PickFile,
+            PaletteAction::GoToPage => return None,
+            PaletteAction::ZoomIn => Message::ZoomIn,
+            PaletteAction::ZoomOut => Message::ZoomOut,
+            PaletteAction::RotateView => Message::RotateView,
+            PaletteAction::OpenPrintDialog => Message::OpenPrintDialog,
+            PaletteAction::SaveCopyRequested => Message::SaveCopyRequested,
+            PaletteAction::TogglePages => Message::TogglePages,
+            PaletteAction::FocusSearch => Message::FocusSearch,
+            PaletteAction::ToggleBookmark => Message::ToggleBookmark,
+            PaletteAction::EditBookmarkNote => Message::EditBookmarkNote,
+            PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => return None,
+            PaletteAction::ToggleTool => Message::ToggleTool,
+            PaletteAction::ToggleFocusMode => Message::ToggleFocusMode,
+        })
+    }
+
+    /// Atalho que executa a ação fora da paleta; `None` quando não há tecla.
+    /// Zoom fica fora de `shortcut_hint` (não há item de menu para ele), mas
+    /// as teclas valem: o rótulo é o mesmo que o handler aceita.
+    fn shortcut(self) -> Option<&'static str> {
+        match self {
+            PaletteAction::ZoomIn => Some("+"),
+            PaletteAction::ZoomOut => Some("-"),
+            _ => self.message().as_ref().and_then(shortcut_hint),
+        }
+    }
+
+    /// Comando de documento: age na aba na tela, então não vale no Início,
+    /// onde não há documento aberto (`Abrir PDF…` é a exceção dos dois lados).
+    /// A resposta vem do guard do router, não de uma segunda lista: uma ação
+    /// nova não pode ficar fora dele por omissão.
+    fn needs_document(self) -> bool {
+        match self.message() {
+            Some(message) => acts_on_active_document(&message),
+            // Sem mensagem: ir para página e os escopos de marcação agem no
+            // documento da tela.
+            None => true,
+        }
+    }
+
+    /// Vale no contexto? No Início só `Abrir PDF…` age; com documento na
+    /// tela todas as ações valem.
+    fn blocked(self, home: bool) -> bool {
+        home && self.needs_document()
+    }
+
+    /// Condição comum às ações bloqueadas: a lista diz isso uma vez, acima do
+    /// campo, em vez de repetir a frase no atalho de cada linha.
+    fn blocked_reason(lang: Lang) -> &'static str {
+        lang.pick(
+            "Sem PDF aberto: estes comandos esperam um documento",
+            "No open PDF: these commands wait for a document",
+        )
     }
 }
 
@@ -1304,7 +1424,12 @@ pub(crate) enum PaletteItem {
     Action {
         id: PaletteAction,
         title: &'static str,
+        /// Atalho que executa a ação, ou a dica do que ela pede depois
+        /// (`Ir para página…`); a condição de indisponível não mora aqui.
         hint: Option<&'static str>,
+        /// Fora de contexto agora: aparece para ser descoberta e não despacha.
+        /// A condição comum às linhas bloqueadas sai em `blocked_note`.
+        blocked: bool,
     },
     DocHit {
         page: PageNo,
@@ -1346,57 +1471,60 @@ pub(crate) enum PaletteItem {
     /// Marcador pessoal do documento ativo (#134, F-MARC-07).
     BookmarkHit {
         page: PageNo,
-        /// "Marcador · 5" — a linha única do item, sem segunda linha.
+        /// Nota curta do marcador; `None` = sem nota (#221).
+        note: Option<String>,
+        /// "Marcador · 5" — título quando não há nota, segunda linha quando há.
         label: String,
     },
 }
 
 impl PaletteItem {
-    pub(crate) fn action(id: PaletteAction, lang: Lang) -> Self {
-        let (title, hint) = match id {
-            PaletteAction::OpenFile => (
-                lang.pick("Abrir PDF…", "Open PDF…"),
-                shortcut_hint(&Message::PickFile),
-            ),
-            PaletteAction::GoToPage => (
-                lang.pick("Ir para página…", "Go to page…"),
-                Some(lang.pick("Digite o número", "Type a number")),
-            ),
-            PaletteAction::ZoomIn => (lang.pick("Aumentar zoom", "Zoom in"), Some("+")),
-            PaletteAction::ZoomOut => (lang.pick("Diminuir zoom", "Zoom out"), Some("-")),
-            PaletteAction::RotateView => (
-                lang.pick("Girar vista (90°)", "Rotate view (90°)"),
-                Some("R"),
-            ),
-            PaletteAction::OpenPrintDialog => (
-                lang.pick("Imprimir…", "Print…"),
-                shortcut_hint(&Message::OpenPrintDialog),
-            ),
-            PaletteAction::SaveCopyRequested => (
-                lang.pick("Salvar cópia com marcações…", "Save copy with marks…"),
-                shortcut_hint(&Message::SaveCopyRequested),
-            ),
-            PaletteAction::TogglePages => (lang.pick("Painel de páginas", "Pages panel"), None),
-            PaletteAction::FocusSearch => (
-                lang.pick("Buscar no documento", "Find in document"),
-                shortcut_hint(&Message::FocusSearch),
-            ),
-            PaletteAction::ToggleBookmark => {
-                (lang.pick("Alternar marcador", "Toggle bookmark"), None)
+    /// `home`: o Início está na tela, sem documento — as ações de documento
+    /// aparecem bloqueadas e mantêm o atalho, que vale depois de abrir o PDF.
+    /// `Abrir PDF…` vale nos dois estados: é o caminho para sair do Início.
+    pub(crate) fn action(id: PaletteAction, lang: Lang, home: bool) -> Self {
+        let title = match id {
+            PaletteAction::OpenFile => lang.pick("Abrir PDF…", "Open PDF…"),
+            PaletteAction::GoToPage => lang.pick("Ir para página…", "Go to page…"),
+            PaletteAction::ZoomIn => lang.pick("Aumentar zoom", "Zoom in"),
+            PaletteAction::ZoomOut => lang.pick("Diminuir zoom", "Zoom out"),
+            PaletteAction::RotateView => lang.pick("Girar vista (90°)", "Rotate view (90°)"),
+            PaletteAction::OpenPrintDialog => lang.pick("Imprimir…", "Print…"),
+            PaletteAction::SaveCopyRequested => {
+                lang.pick("Salvar cópia com marcações…", "Save copy with marks…")
             }
-            PaletteAction::FindAnnotsPage => (
-                lang.pick("Marcações nesta página", "Annotations on this page"),
-                Some(lang.pick("Escopo de marcações", "Annotation scope")),
+            PaletteAction::TogglePages => lang.pick("Painel de páginas", "Pages panel"),
+            PaletteAction::FocusSearch => lang.pick("Buscar no documento", "Find in document"),
+            PaletteAction::ToggleBookmark => lang.pick("Alternar marcador", "Toggle bookmark"),
+            PaletteAction::EditBookmarkNote => lang.pick("Nota do marcador…", "Bookmark note…"),
+            PaletteAction::FindAnnotsPage => {
+                lang.pick("Marcações nesta página", "Annotations on this page")
+            }
+            PaletteAction::FindAnnotsDocs => lang.pick(
+                "Marcações em todos os PDFs abertos",
+                "Annotations in all open PDFs",
             ),
-            PaletteAction::FindAnnotsDocs => (
-                lang.pick(
-                    "Marcações em todos os PDFs abertos",
-                    "Annotations in all open PDFs",
-                ),
-                Some(lang.pick("Escopo de marcações", "Annotation scope")),
-            ),
+            PaletteAction::ToggleTool => lang.pick("Alternar ferramenta", "Switch tool"),
+            PaletteAction::ToggleFocusMode => lang.pick("Modo foco", "Focus mode"),
         };
-        Self::Action { id, title, hint }
+        let hint = id.shortcut().or(match id {
+            PaletteAction::GoToPage => Some(lang.pick("Digite o número", "Type a number")),
+            PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => {
+                Some(lang.pick("Escopo de marcações", "Annotation scope"))
+            }
+            _ => None,
+        });
+        Self::Action {
+            id,
+            title,
+            hint,
+            blocked: id.blocked(home),
+        }
+    }
+
+    /// Fora de contexto: descoberta sim, despacho não.
+    pub(crate) fn blocked(&self) -> bool {
+        matches!(self, Self::Action { blocked: true, .. })
     }
 
     /// Nome do arquivo como `to_string_lossy`: nome não-UTF-8 (válido no
@@ -1423,7 +1551,9 @@ impl PaletteItem {
             } => {
                 std::borrow::Cow::Borrowed(note.as_deref().or(excerpt.as_deref()).unwrap_or(label))
             }
-            Self::BookmarkHit { label, .. } => std::borrow::Cow::Borrowed(label),
+            Self::BookmarkHit { note, label, .. } => {
+                std::borrow::Cow::Borrowed(note.as_deref().unwrap_or(label))
+            }
         }
     }
 
@@ -1438,8 +1568,9 @@ impl PaletteItem {
                 excerpt,
                 ..
             } => (note.is_some() || excerpt.is_some()).then_some(label.as_str()),
-            Self::BookmarkHit { .. }
-            | Self::DocHit { .. }
+            // Com nota o título é a nota; o rótulo ("Marcador · 5") desce.
+            Self::BookmarkHit { note, label, .. } => note.as_ref().map(|_| label.as_str()),
+            Self::DocHit { .. }
             | Self::OutlineRow { .. }
             | Self::Recent { .. }
             | Self::File { .. } => None,
@@ -1571,6 +1702,15 @@ impl PaletteState {
         self.selected
     }
 
+    /// Condição das ações fora de contexto: uma linha acima do campo, porque
+    /// vale para todas as linhas bloqueadas de uma vez.
+    pub(crate) fn blocked_note(&self) -> Option<&'static str> {
+        self.items
+            .iter()
+            .any(PaletteItem::blocked)
+            .then(|| PaletteAction::blocked_reason(self.context.lang))
+    }
+
     pub(crate) fn selected_item(&self) -> Option<&PaletteItem> {
         self.selected.and_then(|index| self.items.get(index))
     }
@@ -1600,11 +1740,14 @@ impl PaletteState {
             None => {
                 let mut scored: Vec<(u8, SourceRank, PaletteItem)> = PaletteAction::ALL
                     .into_iter()
-                    .filter(|id| !home || id.on_home())
-                    .map(|id| PaletteItem::action(id, lang))
+                    .map(|id| PaletteItem::action(id, lang, home))
                     .filter_map(|item| {
-                        palette_match(query, &item.title())
-                            .map(|score| (score, SourceRank::Action, item))
+                        let rank = if item.blocked() {
+                            SourceRank::Unavailable
+                        } else {
+                            SourceRank::Action
+                        };
+                        palette_match(query, &item.title()).map(|score| (score, rank, item))
                     })
                     .collect();
                 scored.extend(self.context.outline_scored(query));
@@ -1670,6 +1813,8 @@ enum SourceRank {
     Global,
     Recent,
     File,
+    /// Ação fora de contexto: aparece para ser descoberta, sempre por último.
+    Unavailable,
 }
 
 impl PaletteContext {
@@ -1877,18 +2022,24 @@ impl PaletteContext {
                     (None, None) => None,
                 };
                 score.map(|s| {
-                    let label = match note.as_deref() {
-                        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-                        _ => format!(
-                            "{} · {}",
-                            self.lang.pick("Marcador", "Bookmark"),
-                            page.index() + 1
-                        ),
-                    };
+                    let note = note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string);
+                    let label = format!(
+                        "{} · {}",
+                        self.lang.pick("Marcador", "Bookmark"),
+                        page.index() + 1
+                    );
                     (
                         s,
                         SourceRank::Bookmark,
-                        PaletteItem::BookmarkHit { page: *page, label },
+                        PaletteItem::BookmarkHit {
+                            page: *page,
+                            note,
+                            label,
+                        },
                     )
                 })
             })
@@ -2156,6 +2307,8 @@ pub struct Tabs {
     home: Option<EmptyState>,
     /// HUD flutuante: visível ao mover o mouse, some parado.
     pub(crate) hud: HudState,
+    /// Modo foco da janela (issue #153); nasce desligado em toda sessão.
+    focus: FocusMode,
     /// Maior geração de uma aba que já saiu da faixa. Guardada para que fechar a
     /// aba de maior geração não faça a próxima reusá-la: respostas velhas casariam.
     retired_gen: u64,
@@ -2189,9 +2342,36 @@ impl Tabs {
             shift_held: false,
             home: None,
             hud: HudState::default(),
+            focus: FocusMode::default(),
             retired_gen: 0,
             queued: Vec::new(),
         }
+    }
+
+    /// Modo foco ligado (issue #153), mesmo com o Início por cima.
+    pub(crate) fn focus_active(&self) -> bool {
+        self.focus.active()
+    }
+
+    /// Modo foco ligado com documento na frente: o chrome persistente sai da
+    /// coluna. Com o Início por cima ele não vale — o Início é navegação, e a
+    /// faixa de abas é o caminho de volta.
+    pub(crate) fn focus_hides_chrome(&self) -> bool {
+        self.focus.active() && self.home.is_none()
+    }
+
+    /// O chrome do modo foco está na tela: o ponteiro na faixa do topo, ou uma
+    /// sobreposição que mora nele (o ⋯ aberto não pode perder o botão que o
+    /// abriu).
+    pub(crate) fn focus_bar(&self) -> bool {
+        self.focus.bar() || self.overflow_open || self.dots_focus
+    }
+
+    fn set_focus(&mut self, active: bool) {
+        self.focus.set(active);
+        // O item do ⋯ que alterna fecha o próprio menu.
+        self.overflow_open = false;
+        self.menu_at = None;
     }
 
     /// Início por cima das abas (`None` = documento ativo na tela).
@@ -2459,7 +2639,7 @@ impl Tabs {
     /// não passa por evento de resize.
     fn push(&mut self, mut ready: Ready) {
         ready.viewport = self.active().viewport;
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         self.pending = None;
         // O aviso da faixa fica: `begin_open` já limpa a cada abertura nova, e
         // limpar aqui apagava a falha de um arquivo da fila assim que o
@@ -2487,7 +2667,7 @@ impl Tabs {
     /// motor dele). O foco vai para a vizinha da direita — ou para a última,
     /// quando a fechada era a do fim. A última aba é do chamador.
     fn remove(&mut self, index: usize) -> Ready {
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         let gone = self.docs.remove(index);
         self.retired_gen = self.retired_gen.max(gone.open_gen);
         if index < self.active {
@@ -2504,7 +2684,11 @@ impl Tabs {
             self.set_home(None);
         }
         if index < self.docs.len() && index != self.active {
+            // No modo foco a aba ativa decide se a barra de estado fica (aviso
+            // de assinatura): trocar de aba ajusta o painel, não espera resize.
+            let before = self.chrome_total();
             self.active = index;
+            self.sync_chrome(before);
             self.retarget_palette();
         }
     }
@@ -2515,7 +2699,9 @@ impl Tabs {
         let len = self.docs.len() as i32;
         let next = (self.active as i32 + step).rem_euclid(len) as usize;
         if next != self.active {
+            let before = self.chrome_total();
             self.active = next;
+            self.sync_chrome(before);
             self.retarget_palette();
         }
     }
@@ -2523,28 +2709,36 @@ impl Tabs {
     /// Troca o Início (por cima das abas ou saindo dele). A faixa de abas
     /// depende disso além da contagem, então o painel se ajusta aqui.
     fn set_home(&mut self, home: Option<EmptyState>) {
-        let before = self.chrome_rows();
+        let before = self.chrome_total();
         self.home = home;
         self.sync_chrome(before);
     }
 
-    /// Linhas do chrome que o estado desenha: as do leitor (comando e estado),
-    /// o progresso e a faixa de abas.
-    fn chrome_rows(&self) -> f32 {
-        crate::view::chrome_rows(self.home.is_none(), self.strip_visible()).height()
+    /// Altura total do chrome no estado atual: barra, linhas, respiro e
+    /// moldura. É o delta que o painel leva, não `chrome_rows` — com o modo
+    /// foco ligado a barra também entra e sai, e os ~50 px dela ficariam fora.
+    fn chrome_total(&self) -> f32 {
+        crate::view::tabs_chrome_height(self)
     }
 
-    /// O painel perde a altura das linhas que entram e ganha a das que saem,
+    /// O painel perde a altura do chrome que entra e ganha a do que sai,
     /// quando isso muda sem resize: 2+ abas, o Início por cima, documento na
-    /// frente. O delta sai do chrome inteiro, não só da faixa, senão o
-    /// progresso de 6 px fica de fora.
+    /// frente, aba ativa com aviso de assinatura. O delta sai do chrome
+    /// inteiro, não só das linhas, senão a barra e o progresso ficam de fora.
     fn sync_chrome(&mut self, before: f32) {
-        let delta = self.chrome_rows() - before;
+        self.shift_pane(before - self.chrome_total());
+    }
+
+    /// Move a altura útil de todas as abas por `delta` (positivo = o painel
+    /// ganhou), nunca abaixo de 1 px. O modo foco mexe por esta porta porque a
+    /// barra e o respiro também entram e saem com ele — não são só as linhas
+    /// de `chrome_rows`.
+    fn shift_pane(&mut self, delta: f32) {
         if delta == 0.0 {
             return;
         }
         for doc in &mut self.docs {
-            doc.viewport.height = (doc.viewport.height - delta).max(1.0);
+            doc.viewport.height = (doc.viewport.height + delta).max(1.0);
         }
     }
 }
@@ -2750,21 +2944,36 @@ impl SettingsPanel {
     }
 }
 
-/// Assinaturas do documento. A leitura roda no `tsuro-sign` (lopdf) e pode
-/// recusar um arquivo que o pdfium pagina; nesse caso o documento abre e o
-/// painel declara que as assinaturas não puderam ser lidas.
+/// Indício leve de assinatura no arquivo, obtido na abertura sem rodar o
+/// verificador completo. Nunca afirma presença confirmada nem ausência:
+/// `Indicated` pode ser só um campo `/FT /Sig` vazio, `NoneDetected` pode
+/// esconder assinatura fora do AcroForm, e `Unavailable` é falha do probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignaturePresence {
+    Indicated,
+    NoneDetected,
+    Unavailable,
+}
+
+/// Assinaturas do documento. A abertura só detecta indício leve; a leitura
+/// completa (`tsuro-sign`/lopdf) roda só no pedido explícito
+/// (`Message::VerifySignatures`) e pode recusar um arquivo que o pdfium
+/// pagina: nesse caso o documento abre e o painel declara que as assinaturas
+/// não puderam ser lidas.
 #[derive(Debug, Clone)]
 pub enum Signatures {
+    /// Abertura concluída sem verificação: só o indício leve do Pdfium e dos
+    /// marcadores crus. É o estado pendente de pedido do usuário.
+    Pending(SignaturePresence),
+    /// Verificação explícita em curso fora da UI.
+    Verifying(SignaturePresence),
     Read(PdfAnalysis),
     Unreadable {
         reason: String,
         /// Os bytes carregam `/ByteRange`, o marcador que os produtores comuns
-        /// deixam em claro na assinatura: a cópia marcada pode invalidá-la, e o
-        /// aviso vale. `/ObjStm` não é gatilho do aviso porque quase todo PDF
-        /// moderno o tem, e o aviso afirmaria uma assinatura que talvez não
-        /// exista; ele é gatilho só do parse completo (`may_have_signatures`).
-        /// Não cobre o arquivo assinado com dicionário em object stream e xref
-        /// quebrado, que salva cópia sem aviso.
+        /// deixam em claro na assinatura: a cópia marcada pode invalidá-la. O
+        /// aviso ao salvar/fechar é conservador mesmo quando `false`: falha de
+        /// verificação não é ausência.
         maybe_signed: bool,
     },
 }
@@ -2773,36 +2982,59 @@ impl Signatures {
     fn unreadable(reason: String, bytes: &[u8]) -> Self {
         Signatures::Unreadable {
             reason,
-            maybe_signed: bytes.windows(10).any(|w| w == b"/ByteRange"),
+            maybe_signed: has_byte_range_marker(bytes),
         }
     }
 }
 
-/// Marcadores baratos de assinatura no arquivo bruto. `/ByteRange` é o
-/// marcador que `Signatures::unreadable` já usa; `/AcroForm` e `/Sig`
-/// cobrem formulários e dicionários de assinatura. `/ObjStm` manda para o
-/// parse completo todo PDF com object stream: é onde uma assinatura pode
-/// estar comprimida, e o painel não pode afirmar que não há assinatura
-/// sem descomprimir. Falso positivo só custa o parse completo.
-fn may_have_signatures(bytes: &[u8]) -> bool {
-    const MARKERS: [&[u8]; 4] = [b"/ByteRange", b"/AcroForm", b"/Sig", b"/ObjStm"];
-    let mut rest = bytes;
-    while let Some(slash) = rest.iter().position(|&byte| byte == b'/') {
-        rest = &rest[slash..];
-        if MARKERS.iter().any(|marker| rest.starts_with(marker)) {
-            return true;
-        }
-        rest = &rest[1..];
+/// `/ByteRange` em claro é o marcador de valor de assinatura que os produtores
+/// comuns deixam no arquivo. Sozinho não prova assinatura (pode cair num
+/// stream, comentário ou string `/Contents`); serve de indício, como o
+/// contador do Pdfium.
+fn has_byte_range_marker(bytes: &[u8]) -> bool {
+    bytes
+        .windows(b"/ByteRange".len())
+        .any(|window| window == b"/ByteRange")
+}
+
+/// Combina o contador de campos de assinatura do Pdfium com o marcador cru.
+/// `Ok(0)` sem marcador vira `NoneDetected` (indício nenhum, não ausência
+/// confirmada); falha do Pdfium sem marcador vira `Unavailable`, distinta de
+/// nada encontrado.
+///
+/// `/ObjStm` sozinho fica de fora: é comum em PDF moderno e não é assinatura.
+/// O Pdfium resolve campos `/FT /Sig` de `/AcroForm /Fields` dentro de object
+/// stream (medido: contagem 1 com o campo e a assinatura comprimidos), então o
+/// caso normal continua indicado. Só escapa uma assinatura fora do AcroForm com
+/// `/ByteRange` comprimido, que o scan cru não descomprime; `NoneDetected`
+/// continua sendo detecção, não ausência, e o painel oferece a verificação
+/// explícita.
+fn signature_presence(
+    pdfium_count: Result<usize, crate::page::EngineError>,
+    bytes: &[u8],
+) -> SignaturePresence {
+    if pdfium_count.as_ref().is_ok_and(|count| *count > 0) || has_byte_range_marker(bytes) {
+        SignaturePresence::Indicated
+    } else if pdfium_count.is_err() {
+        SignaturePresence::Unavailable
+    } else {
+        SignaturePresence::NoneDetected
     }
-    false
 }
 
 #[derive(Clone)]
 pub struct Ready {
     pub source: OpenSource,
+    /// Bytes originais com que a aba abriu: a verificação sob demanda lê daqui,
+    /// nunca do disco, e o `Arc` é compartilhado com o motor.
+    bytes: Arc<[u8]>,
     engine: PdfiumEngine,
     pages: PageCatalog,
     pub signatures: Signatures,
+    /// Consulta de vínculo `/Perms` já deu negativo neste snapshot: evita
+    /// reparsear ao salvar/fechar. Só `Ok(false)` entra aqui; erro de consulta
+    /// continua incerteza e não vira ausência.
+    linked_perms_absent: bool,
     pub zoom: Zoom,
     pub visible: PageNo,
     /// Histórico voltar/avançar; `current()` acompanha `visible` (página alcançada
@@ -2837,6 +3069,14 @@ pub struct Ready {
     next_annot_id: u64,
     /// Âncora do press (click-vs-drag no PointerUp); zera ao trocar de documento.
     press_anchor: Option<PressAnchor>,
+    /// Onde o press começou (espaço PDF) e se o gesto já andou além de
+    /// `NOTE_DRAG_MIN_PX`: é o que separa clique de arrasto num link mesmo
+    /// onde não há texto para a seleção estender (imagem, área branca).
+    press_from: Option<[f32; 2]>,
+    press_dragged: bool,
+    /// Link declarado sob o ponto do **press** (não do soltar): soltar sobre
+    /// um link em que não se apertou não navega.
+    press_link: Option<PageLink>,
     /// Marcação escolhida pelo clique. Delete/Backspace remove. Clique não apaga.
     selected_annot: Option<u64>,
     annot_undo: Vec<AnnotAction>,
@@ -2918,6 +3158,8 @@ pub struct Ready {
     recents: Vec<PathBuf>,
     /// Marcadores pessoais do documento (#134, F-MARC-07); carregados ao abrir.
     bookmarks: Vec<crate::bookmarks::Bookmark>,
+    /// Editor da nota de um marcador (#221): `None` = fechado.
+    pub(crate) bookmark_note: Option<BookmarkNoteDraft>,
     /// DPR da janela: bitmap sai em px físicos (zoom CSS × isto).
     pub render_scale: f32,
     open_gen: u64,
@@ -3002,6 +3244,13 @@ pub struct PrintDialog {
     /// `busy`: é posição de varredura, nunca fração do job.
     pub sending_phase: u16,
     pub error: Option<String>,
+    /// «Abrir PDF» pediu confirmação: o temporário não herda a proteção do
+    /// documento e não é apagado depois, então o aviso vem antes de gravar
+    /// (#145). O segundo clique em «Abrir PDF» confirma.
+    pub confirm_temp_file: bool,
+    /// Caminho do temporário já aberto no visualizador: o nome não carrega o
+    /// documento, então é o diálogo que diz onde o arquivo ficou (#145).
+    pub opened_temp_file: Option<String>,
     lang: Lang,
 }
 
@@ -3059,6 +3308,8 @@ impl PrintDialog {
             busy: false,
             sending_phase: 0,
             error: None,
+            confirm_temp_file: false,
+            opened_temp_file: None,
         }
     }
 
@@ -3123,11 +3374,60 @@ fn print_job_title(ready: &Ready) -> String {
 
 /// Puro: o documento tem assinatura digital que a cópia marcada invalidaria?
 /// (Decisão separada do modal para poder testar sem rfd.) Com assinaturas
-/// ilegíveis, o aviso depende de os bytes carregarem `/ByteRange`.
+/// ilegíveis o aviso é conservador: falha de verificação não é ausência.
+/// Pendente/verificando `Unavailable` também avisa: falha de detecção não é
+/// ausência.
 fn needs_sign_warning(signatures: &Signatures) -> bool {
     match signatures {
         Signatures::Read(analysis) => !analysis.signatures.is_empty(),
-        Signatures::Unreadable { maybe_signed, .. } => *maybe_signed,
+        Signatures::Unreadable { .. } => true,
+        Signatures::Pending(presence) | Signatures::Verifying(presence) => {
+            !matches!(presence, SignaturePresence::NoneDetected)
+        }
+    }
+}
+
+/// Decide o aviso de assinatura no fluxo de salvar cópia, antes da confirmação
+/// e da escrita. Só aqui, nunca na abertura, consulta `/Perms` vinculado em
+/// object stream comprimido via `tsuro-sign`. Em `Pending(NoneDetected)` move
+/// para `Indicated`/`Unavailable`; em `Verifying(NoneDetected)` consulta sem
+/// descartar a verificação em andamento. Falha da consulta avisa, sem afirmar
+/// ausência; só o negativo (`Ok(false)`) fica em cache neste snapshot.
+fn save_copy_signature_warning(ready: &mut Ready) -> bool {
+    if needs_sign_warning(&ready.signatures) {
+        return true;
+    }
+    let pending_none = matches!(
+        &ready.signatures,
+        Signatures::Pending(SignaturePresence::NoneDetected)
+    );
+    let verifying_none = matches!(
+        &ready.signatures,
+        Signatures::Verifying(SignaturePresence::NoneDetected)
+    );
+    if !pending_none && !verifying_none {
+        return false;
+    }
+    if ready.linked_perms_absent {
+        return false;
+    }
+    match linked_perms_check_for_save(ready.bytes.as_ref()) {
+        Ok(false) => {
+            ready.linked_perms_absent = true;
+            false
+        }
+        Ok(true) => {
+            if pending_none {
+                ready.signatures = Signatures::Pending(SignaturePresence::Indicated);
+            }
+            true
+        }
+        Err(_) => {
+            if pending_none {
+                ready.signatures = Signatures::Pending(SignaturePresence::Unavailable);
+            }
+            true
+        }
     }
 }
 
@@ -3304,6 +3604,8 @@ struct PageCatalog {
     total: u32,
     media: Vec<Option<MediaBox>>,
     text: Vec<Option<TextLayer>>,
+    /// Links declarados no PDF, por página; `None` até o `PageData` chegar.
+    links: Vec<Option<Vec<PageLink>>>,
 }
 
 impl Clone for PageCatalog {
@@ -3312,6 +3614,7 @@ impl Clone for PageCatalog {
             total: self.total,
             media: self.media.clone(),
             text: self.text.clone(),
+            links: self.links.clone(),
         }
     }
 }
@@ -3577,7 +3880,7 @@ pub enum Message {
     PageData {
         page: PageNo,
         doc_gen: u64,
-        result: Result<(MediaBox, TextLayer), String>,
+        result: Result<PageData, String>,
     },
     /// Caixas de todas as páginas (sem texto). `doc_gen` casa a aba.
     MediaBoxes {
@@ -3594,6 +3897,12 @@ pub enum Message {
     HudTick,
     /// Cursor entrou/saiu da pílula do HUD.
     HudHover(bool),
+    /// Modo foco (issue #153): entra ou sai (`F` no documento, item do ⋯, a
+    /// paleta e Esc na cascata).
+    ToggleFocusMode,
+    /// Cursor entrou (`true`)/saiu (`false`) da faixa do topo onde o chrome do
+    /// modo foco volta por cima da página.
+    FocusBar(bool),
     /// Tique da ação transitória Voltar: os tiques acabam e ela some.
     BackHintTick,
     /// Cursor entrou/saiu da pílula Voltar; sobre ela, ela não some.
@@ -3631,6 +3940,11 @@ pub enum Message {
     FocusSearch,
     /// Toggle bookmark na página atual (#134, F-MARC-07).
     ToggleBookmark,
+    /// Abre o editor da nota curta do marcador da página atual (#221).
+    EditBookmarkNote,
+    BookmarkNoteChanged(String),
+    BookmarkNoteSave,
+    BookmarkNoteCancel,
     /// Gira a vista 90° no sentido horário (ciclo 0→1→2→3→0).
     RotateView,
     SetViewport(Viewport),
@@ -3724,6 +4038,14 @@ pub enum Message {
         surface: Option<PageSurface>,
     },
     ToggleSignatures,
+    /// Pedido explícito do usuário: roda a verificação completa fora da UI,
+    /// nos bytes originais, uma vez por documento.
+    VerifySignatures,
+    /// Resultado da verificação explícita de `doc_gen` (aba/documento dono).
+    SignaturesVerified {
+        doc_gen: u64,
+        result: Result<PdfAnalysis, String>,
+    },
     TogglePages,
     ToggleOverflow,
     /// Expande/colapsa o grupo Recentes no ⋯ (colapsado por padrão).
@@ -3846,8 +4168,11 @@ pub enum Message {
         printer: String,
         result: Result<u64, String>,
     },
-    /// Rota de fuga: abre o PDF da seleção no visualizador padrão.
+    /// Rota de fuga: abre o PDF da seleção no visualizador padrão. O primeiro
+    /// clique pede confirmação do temporário sem proteção (#145).
     PrintOpenPdf,
+    /// «Cancelar» no aviso do temporário: nada é gravado.
+    PrintOpenPdfCancelled,
     PrintPdfOpened {
         doc_gen: u64,
         result: Result<String, String>,
@@ -4299,15 +4624,16 @@ impl Session {
                     };
                     ready.page_data_inflight.remove(&page.index());
                     match result {
-                        Ok((media, text)) => {
+                        Ok(data) => {
                             ready.page_data_failed.remove(&page.index());
                             let i = page.index() as usize;
                             if i < ready.pages.total as usize {
-                                ready.pages.media[i] = Some(media);
+                                ready.pages.media[i] = Some(data.media);
                                 if !ready.search.query().is_empty() {
-                                    ready.search.extend_page(&text);
+                                    ready.search.extend_page(&data.text);
                                 }
-                                ready.pages.text[i] = Some(text);
+                                ready.pages.text[i] = Some(data.text);
+                                ready.pages.links[i] = Some(data.links);
                             }
                         }
                         Err(_) => {
@@ -4470,6 +4796,16 @@ impl Session {
                 }
                 Task::none()
             }
+            Message::ToggleFocusMode => {
+                let active = matches!(self, Session::Ready(tabs) if !tabs.focus.active());
+                self.set_focus(active)
+            }
+            Message::FocusBar(shown) => {
+                if let Session::Ready(tabs) = self {
+                    tabs.focus.reveal(shown);
+                }
+                Task::none()
+            }
             Message::BackHintTick => {
                 if let Session::Ready(ready) = self {
                     ready.back_hint_tick();
@@ -4579,11 +4915,21 @@ impl Session {
             Message::FocusSearch => {
                 // O modal de impressão captura a interação: o atalho não pode
                 // focar o campo de busca atrás dele (#CLA-70).
-                if matches!(self, Session::Ready(_)) && !self.modal_open() {
-                    iced::widget::operation::focus(crate::view::search_input_id())
-                } else {
-                    Task::none()
+                if !matches!(self, Session::Ready(_)) || self.modal_open() {
+                    return Task::none();
                 }
+                // A busca mora na barra: no modo foco o teclado sai do modo
+                // antes de focar o campo (#153). Barra por cima com o campo
+                // focado seria um controle que some com o foco dentro dele.
+                let leave_focus = matches!(self, Session::Ready(tabs) if tabs.focus_hides_chrome());
+                Task::batch([
+                    if leave_focus {
+                        self.set_focus(false)
+                    } else {
+                        Task::none()
+                    },
+                    iced::widget::operation::focus(crate::view::search_input_id()),
+                ])
             }
             Message::ToggleBookmark => {
                 let _ = self.palette_close();
@@ -4649,6 +4995,37 @@ impl Session {
                             ));
                         }
                     }
+                }
+                Task::none()
+            }
+            Message::EditBookmarkNote => {
+                let _ = self.palette_close();
+                if let Session::Ready(ready) = self {
+                    if ready.open_bookmark_note() {
+                        return iced::widget::operation::focus(
+                            crate::view::bookmark_note_input_id(),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::BookmarkNoteChanged(text) => {
+                if let Session::Ready(ready) = self {
+                    if let Some(draft) = ready.bookmark_note.as_mut() {
+                        draft.text = text;
+                    }
+                }
+                Task::none()
+            }
+            Message::BookmarkNoteSave => {
+                if let Session::Ready(ready) = self {
+                    ready.save_bookmark_note();
+                }
+                Task::none()
+            }
+            Message::BookmarkNoteCancel => {
+                if let Session::Ready(ready) = self {
+                    ready.bookmark_note = None;
                 }
                 Task::none()
             }
@@ -4730,18 +5107,24 @@ impl Session {
                     // post-it que o clique pode abrir logo abaixo.
                     ready.sheet_at = sheet;
                     ready.sheet_scroll = ready.doc_scroll_y;
+                    ready.press_from = Some(page_pt);
+                    ready.press_dragged = false;
                     // Press sobre uma nota: candidato a arrasto. O clique
                     // (sem arrasto) abre a edição no PointerUp; a seleção
                     // fica de fora para o arrasto não estender texto.
                     if ready.begin_note_drag(page, page_pt) {
                         return Task::none();
                     }
+                    ready.press_link = ready.link_at(page, page_pt);
                     match ready.pages.text.get(page.index() as usize) {
                         Some(Some(layer)) => {
-                            // Press ancora até no vazio (snap no mais próximo);
-                            // só o clique solto no vazio desseleciona (Up).
+                            // Press ancora com folga logo ao redor do texto;
+                            // no branco longe dele não ancora nada — senão o
+                            // arrasto na folha rolada selecionava a linha mais
+                            // próxima da página inteira (CLA-140).
                             let exact = layer.hit(page_pt);
-                            let snapped = exact.or_else(|| layer.hit_nearest(page_pt));
+                            let snapped =
+                                exact.or_else(|| layer.hit_near(page_pt, SELECT_ANCHOR_PT));
                             match snapped {
                                 Some(i) => {
                                     let (start, end) = glyph_byte_range(layer, i);
@@ -4777,6 +5160,13 @@ impl Session {
                     if ready.update_note_drag(page, page_pt) {
                         return Task::none();
                     }
+                    // O gesto andou: volta ao ponto de partida não o torna
+                    // clique de novo, então o link não dispara no soltar.
+                    if let Some(from) = ready.press_from {
+                        if ready.press_px(page, from, page_pt) >= NOTE_DRAG_MIN_PX {
+                            ready.press_dragged = true;
+                        }
+                    }
                     if let Some(sel) = ready.selection.as_mut() {
                         if sel.page == page {
                             if let Some(Some(layer)) = ready.pages.text.get(page.index() as usize) {
@@ -4801,11 +5191,23 @@ impl Session {
                 Task::none()
             }
             Message::PointerUp { page, page_pt } => {
+                let mut link = None;
                 if let Session::Ready(ready) = self {
                     // Press sobre nota: soltar move (o ghost é o resultado) ou,
                     // sem passar do limiar, é o clique que abre a edição.
                     if ready.finish_note_drag(page, page_pt) {
                         return crate::view::focus_postit();
+                    }
+                    // Clique num link declarado no PDF: salta para o destino
+                    // interno com a origem no histórico. A régua é uma só — o
+                    // ponto do press e o gesto que andou menos de
+                    // `NOTE_DRAG_MIN_PX` na tela —, com ou sem texto por baixo.
+                    if !ready.press_dragged {
+                        if let Some(hit) = ready.press_link {
+                            ready.press_anchor = None;
+                            ready.selected_annot = None;
+                            link = Some(hit);
+                        }
                     }
                     // Ferramenta Marcador (issue #274): um arrasto real sobre
                     // texto já é a marcação — a mini-toolbar não entra. Só o
@@ -4863,6 +5265,11 @@ impl Session {
                         }
                     }
                     ready.press_anchor = None;
+                    ready.press_from = None;
+                    ready.press_link = None;
+                }
+                if let Some(link) = link {
+                    return self.link_jump(link);
                 }
                 Task::none()
             }
@@ -5028,6 +5435,8 @@ impl Session {
             Message::DragCancelled => {
                 if let Session::Ready(ready) = self {
                     ready.press_anchor = None;
+                    ready.press_from = None;
+                    ready.press_link = None;
                     // A folha perdeu o mouse (solta fora dela, janela sem
                     // foco): soltar fora da página cancela o arrasto.
                     ready.note_drag = None;
@@ -5147,6 +5556,32 @@ impl Session {
             Message::ToggleSignatures => {
                 if let Session::Ready(ready) = self {
                     ready.signatures_open = !ready.signatures_open;
+                }
+                Task::none()
+            }
+            Message::VerifySignatures => {
+                let Session::Ready(ready) = self else {
+                    return Task::none();
+                };
+                let presence = match &ready.signatures {
+                    Signatures::Pending(presence) => *presence,
+                    _ => return Task::none(),
+                };
+                let bytes = ready.bytes.clone();
+                let doc_gen = ready.open_gen;
+                ready.signatures = Signatures::Verifying(presence);
+                verify_signatures_task(bytes, doc_gen)
+            }
+            Message::SignaturesVerified { doc_gen, result } => {
+                if let Session::Ready(tabs) = self {
+                    if let Some(ready) = tabs.by_gen(doc_gen) {
+                        if matches!(ready.signatures, Signatures::Verifying(_)) {
+                            ready.signatures = match result {
+                                Ok(analysis) => Signatures::Read(analysis),
+                                Err(reason) => Signatures::unreadable(reason, ready.bytes.as_ref()),
+                            };
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -5496,9 +5931,13 @@ impl Session {
             }
             Message::EscapeCaptured => {
                 // Esc veio de um campo focado (o iced capturou para desfocar).
-                // Só o cartão de impressão, que é modal, fecha com ele; sem
-                // cartão, nenhum rascunho, painel, paleta ou busca é tocado,
-                // e o campo apenas perde o foco (#CLA-70, #288).
+                // Só os modais (cartão de impressão, editor da nota do
+                // marcador) fecham com ele; sem eles, nenhum rascunho, painel,
+                // paleta ou busca é tocado, e o campo apenas perde o foco
+                // (#CLA-70, #288, #221).
+                if matches!(self, Session::Ready(tabs) if tabs.bookmark_note.is_some()) {
+                    return self.update(Message::BookmarkNoteCancel);
+                }
                 if matches!(self, Session::Ready(tabs) if tabs.print_dialog.is_some()) {
                     return self.update(Message::ClosePrintDialog);
                 }
@@ -5510,14 +5949,29 @@ impl Session {
                 // intacta (#CLA-70). Enviando, o Esc é ignorado para não
                 // perder o resultado na volta.
                 if let Session::Ready(ready) = self {
-                    if let Some(dialog) = ready.print_dialog.as_ref() {
+                    if let Some(dialog) = ready.print_dialog.as_mut() {
                         if dialog.busy {
+                            return Task::none();
+                        }
+                        // Esc com o aviso do temporário aberto fecha só o
+                        // aviso, como o clique no fundo: derrubar o diálogo
+                        // aqui perderia intervalo, cópias e marcações (#145).
+                        if dialog.confirm_temp_file {
+                            dialog.confirm_temp_file = false;
                             return Task::none();
                         }
                         ready.print_prefs = Some(dialog.prefs());
                         ready.print_dialog = None;
                         ready.print_preview = None;
                         ready.drop_print_marks();
+                        return Task::none();
+                    }
+                }
+                // Editor da nota do marcador (#221): modal também, e fecha
+                // antes de qualquer outra camada.
+                if let Session::Ready(ready) = self {
+                    if ready.bookmark_note.is_some() {
+                        ready.bookmark_note = None;
                         return Task::none();
                     }
                 }
@@ -5540,59 +5994,69 @@ impl Session {
                 if let Session::Empty(home) = self {
                     home.about_open = false;
                 }
-                if let Session::Ready(ready) = self {
-                    if ready.close_ask.is_some() {
-                        ready.close_ask = None;
+                if let Session::Ready(tabs) = self {
+                    if tabs.close_ask.is_some() {
+                        tabs.close_ask = None;
                         return Task::none();
                     }
                     // Retomada por conteúdo (#140): Esc é "Começar do início".
-                    if ready.position_offer.take().is_some() {
+                    if tabs.position_offer.take().is_some() {
                         return Task::none();
                     }
                     // Início por cima das abas: Esc volta ao documento ativo.
-                    if ready.home.is_some() {
-                        ready.set_home(None);
+                    if tabs.home.is_some() {
+                        tabs.set_home(None);
                         return Task::none();
                     }
                     // Esc com rascunho de nota aberto também o fecha: o
                     // popover de nota não tem subscription própria e a
                     // função pura de teclas não vê estado (Esc → este
                     // diálogo); a guarda de foco é o `status` do iced.
-                    ready.note_draft = None;
+                    tabs.note_draft = None;
                     // Idem para o arrasto de nota e para o aviso de
                     // documento assinado.
-                    ready.note_drag = None;
-                    ready.save_warning = false;
+                    tabs.note_drag = None;
+                    tabs.save_warning = false;
                     // Esc sai do Marcador antes da busca: quem está marcando
                     // em um gesto precisa de uma saída de um toque, ou
                     // continua marcando sem querer (issue #274). O diálogo de
                     // impressão já saiu no topo do handler: aqui não há modal.
-                    if matches!(ready.tool, Tool::Mark { .. }) {
-                        ready.tool = Tool::Select;
+                    if matches!(tabs.tool, Tool::Mark { .. }) {
+                        tabs.tool = Tool::Select;
                         return Task::none();
                     }
-                    if ready.overflow_open {
+                    let closed_menu = tabs.overflow_open;
+                    if tabs.overflow_open {
                         // Esc fecha o ⋯ e devolve o foco ao botão que o abriu.
-                        ready.menu_at = None;
-                        ready.dots_focus = true;
+                        tabs.menu_at = None;
+                        tabs.dots_focus = true;
                     }
-                    ready.overflow_open = false;
-                    ready.about_open = false;
+                    tabs.overflow_open = false;
+                    tabs.about_open = false;
                     // Esc limpa a busca ativa antes de mexer na seleção: é o
                     // que o pill "Limpar (Esc)" das marcações promete, e vale
                     // também para a busca do documento.
-                    if !ready.annot_query.trim().is_empty() {
-                        ready.annot_query.clear();
-                        ready.annot_cursor = None;
+                    if !tabs.annot_query.trim().is_empty() {
+                        tabs.annot_query.clear();
+                        tabs.annot_cursor = None;
                         return Task::none();
                     }
-                    if !ready.search.query().trim().is_empty() {
-                        ready.set_query(String::new());
+                    if !tabs.search.query().trim().is_empty() {
+                        tabs.set_query(String::new());
                         return self.schedule_work();
                     }
+                    // Modo foco (issue #153): sem sobreposição na frente, Esc
+                    // devolve o chrome inteiro. Vem antes de despejar a
+                    // seleção: sair do modo é reversível e a seleção viva não
+                    // pode ser o preço da volta. O Esc que fechou o ⋯ para
+                    // aqui: o teclado estava no chrome, e o próximo Esc decide
+                    // o modo.
+                    if !closed_menu && tabs.focus_hides_chrome() {
+                        return self.set_focus(false);
+                    }
                     // Esc sem modal: desseleciona (padrão dos leitores).
-                    ready.selection = None;
-                    ready.press_anchor = None;
+                    tabs.selection = None;
+                    tabs.press_anchor = None;
                 }
                 Task::none()
             }
@@ -5907,13 +6371,13 @@ impl Session {
                 let page_count = ready.page_count();
                 let current = ready.visible;
                 let doc_gen = ready.open_gen;
-                let source = ready.source.path().to_path_buf();
                 let document = ready.print_source();
                 let pending = ready.print_marks_pending();
                 let Some(dialog) = ready.print_dialog.as_mut() else {
                     return Task::none();
                 };
                 if pending {
+                    dialog.confirm_temp_file = false;
                     dialog.error = Some(
                         dialog
                             .lang
@@ -5928,10 +6392,20 @@ impl Session {
                 let selection = match dialog.selection(page_count, current) {
                     Ok(selection) => selection,
                     Err(err) => {
+                        // O banner do erro mora no cartão do diálogo, embaixo
+                        // do scrim do aviso: sem fechar o aviso o erro fica
+                        // ilegível e o clique não faz nada visível.
+                        dialog.confirm_temp_file = false;
                         dialog.error = Some(err);
                         return Task::none();
                     }
                 };
+                if !dialog.confirm_temp_file {
+                    dialog.confirm_temp_file = true;
+                    return Task::none();
+                }
+                dialog.confirm_temp_file = false;
+                dialog.opened_temp_file = None;
                 dialog.busy = true;
                 dialog.sending_phase = 0;
                 dialog.error = None;
@@ -5939,7 +6413,7 @@ impl Session {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             match print_selection_pdf(&document, selection) {
-                                Ok(pdf) => write_and_open_print_pdf(&pdf, &source)
+                                Ok(pdf) => write_and_open_print_pdf(&pdf)
                                     .map(|path| path.display().to_string())
                                     .map_err(|err| err.to_string()),
                                 Err(err) => Err(err.to_string()),
@@ -5950,6 +6424,14 @@ impl Session {
                     },
                     move |result| Message::PrintPdfOpened { doc_gen, result },
                 )
+            }
+            Message::PrintOpenPdfCancelled => {
+                if let Session::Ready(ready) = self {
+                    if let Some(dialog) = ready.print_dialog.as_mut() {
+                        dialog.confirm_temp_file = false;
+                    }
+                }
+                Task::none()
             }
             Message::PrintNop => Task::none(),
             // Envio em curso (issue #204): só o contador da barra avança; o
@@ -5971,8 +6453,9 @@ impl Session {
                     if let Some(ready) = tabs.by_gen(doc_gen) {
                         if let Some(dialog) = ready.print_dialog.as_mut() {
                             dialog.busy = false;
-                            if let Err(err) = result {
-                                dialog.error = Some(err);
+                            match result {
+                                Ok(path) => dialog.opened_temp_file = Some(path),
+                                Err(err) => dialog.error = Some(err),
                             }
                         }
                     }
@@ -5999,7 +6482,7 @@ impl Session {
                 }
                 // Assinado: o aviso vem antes do diálogo (a cópia com
                 // marcações invalida a assinatura).
-                if needs_sign_warning(&ready.signatures) {
+                if save_copy_signature_warning(ready) {
                     ready.save_warning = true;
                     return Task::none();
                 }
@@ -6562,6 +7045,34 @@ impl Session {
         Task::batch([self.drain_queued()])
     }
 
+    /// Liga/desliga o modo foco (issue #153). O painel ganha a altura do chrome
+    /// que sai (ou perde, na volta) e a âncora de leitura sobrevive: o topo da
+    /// página visível continua onde estava, na escala da nova altura útil.
+    fn set_focus(&mut self, active: bool) -> Task<Message> {
+        let Session::Ready(tabs) = self else {
+            return Task::none();
+        };
+        if tabs.home().is_some() || tabs.focus.active() == active {
+            return Task::none();
+        }
+        let before = crate::view::reader_chrome_height(
+            tabs.active(),
+            tabs.strip_visible(),
+            tabs.focus_hides_chrome(),
+        );
+        let anchor = tabs.active().reading_fraction();
+        tabs.set_focus(active);
+        let after = crate::view::reader_chrome_height(
+            tabs.active(),
+            tabs.strip_visible(),
+            tabs.focus_hides_chrome(),
+        );
+        tabs.shift_pane(before - after);
+        tabs.active_mut().restore_fraction(anchor);
+        let follow = history_follow(tabs.active());
+        Task::batch([self.schedule_work(), follow])
+    }
+
     /// Início com abas abertas: recentes e pastas por cima, as abas ficam.
     /// Sem abas (carregando/erro) não há o que preservar: a casinha fecha.
     fn go_home(&mut self) -> Task<Message> {
@@ -6768,7 +7279,20 @@ impl Session {
         tabs.select(index);
         let ready = tabs.active_mut();
         ready.overflow_open = false;
+        // Nota do marcador digitada é texto que "Salvar" tem de gravar: sem
+        // isto o aviso de fechar só teria Descartar como saída.
+        let had_note = ready.bookmark_note.is_some();
+        if had_note && ready.bookmark_note_dirty() && !ready.save_bookmark_note() {
+            // Erro de gravação: o status já diz o que houve; não fecha.
+            return Task::none();
+        }
+        if had_note {
+            ready.bookmark_note = None;
+        }
         if ready.annotations.is_empty() {
+            if had_note {
+                return self.finish_pending_close();
+            }
             ready.save_status = Some(
                 ready
                     .lang
@@ -6780,7 +7304,7 @@ impl Session {
             );
             return Task::none();
         }
-        if needs_sign_warning(&ready.signatures) {
+        if save_copy_signature_warning(ready) {
             ready.save_warning = true;
             return Task::none();
         }
@@ -6906,7 +7430,9 @@ impl Session {
     fn modal_open(&self) -> bool {
         self.blocks_close()
             || self.settings().open
-            || matches!(self, Session::Ready(tabs) if tabs.note_draft.is_some() || tabs.close_prompt())
+            || matches!(self, Session::Ready(tabs) if tabs.note_draft.is_some()
+                || tabs.bookmark_note.is_some()
+                || tabs.close_prompt())
     }
 
     /// `nav_follow` do documento ativo (sem aba aberta é `Task::none`).
@@ -7121,18 +7647,27 @@ impl Session {
             return self.enter_annot_scope(scope);
         }
         let _ = self.palette_close();
-        match id {
-            PaletteAction::OpenFile => self.update(Message::PickFile),
-            PaletteAction::GoToPage => iced::widget::operation::focus(crate::view::page_input_id()),
-            PaletteAction::ZoomIn => self.update(Message::ZoomIn),
-            PaletteAction::ZoomOut => self.update(Message::ZoomOut),
-            PaletteAction::RotateView => self.update(Message::RotateView),
-            PaletteAction::OpenPrintDialog => self.update(Message::OpenPrintDialog),
-            PaletteAction::SaveCopyRequested => self.update(Message::SaveCopyRequested),
-            PaletteAction::TogglePages => self.update(Message::TogglePages),
-            PaletteAction::FocusSearch => self.update(Message::FocusSearch),
-            PaletteAction::ToggleBookmark => self.update(Message::ToggleBookmark),
-            PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => Task::none(),
+        // Despacho é `id.message()`: a paleta não tem tabela própria de
+        // mensagens, então não há como divergir do atalho de teclado.
+        match id.message() {
+            Some(message) => self.update(message),
+            None => match id {
+                PaletteAction::GoToPage => {
+                    iced::widget::operation::focus(crate::view::page_input_id())
+                }
+                _ => Task::none(),
+            },
+        }
+    }
+
+    /// O contexto pode mudar com a paleta aberta (aba fechada, Início na
+    /// tela): ao confirmar, a disponibilidade é revalidada aqui, não no item
+    /// que a lista guardou.
+    fn action_blocked(&self, id: PaletteAction) -> bool {
+        match self {
+            Session::Empty(_) => id.blocked(true),
+            Session::Ready(tabs) => id.blocked(tabs.home().is_some()),
+            _ => false,
         }
     }
 
@@ -7155,7 +7690,27 @@ impl Session {
         });
         match confirmed {
             None => self.palette_close(),
-            Some((PaletteItem::Action { id, .. }, _)) => self.run_action(id),
+            Some((PaletteItem::Action { id, blocked, .. }, _)) => {
+                if self.action_blocked(id) {
+                    // Revalida e não despacha. A lista só é reconstruída se o
+                    // item guardado mentia sobre o contexto: rederivá-la à toa
+                    // devolveria a seleção para a primeira linha e o Enter
+                    // pareceria morto.
+                    if !blocked {
+                        let query = self
+                            .shown_palette()
+                            .map(|palette| palette.query().to_owned())
+                            .unwrap_or_default();
+                        return self
+                            .palette_query(query)
+                            .chain(iced::widget::operation::focus(
+                                crate::view::palette_input_id(),
+                            ));
+                    }
+                    return iced::widget::operation::focus(crate::view::palette_input_id());
+                }
+                self.run_action(id)
+            }
             Some((PaletteItem::OutlineRow { page, .. }, _)) => {
                 let _ = self.palette_close();
                 self.outline_jump(page)
@@ -7283,6 +7838,18 @@ impl Session {
         }
     }
 
+    /// Clique num link declarado no PDF, fora do empréstimo da aba.
+    fn link_jump(&mut self, link: PageLink) -> Task<Message> {
+        let Session::Ready(ready) = self else {
+            return Task::none();
+        };
+        if !ready.jump_to_link(link) {
+            return Task::none();
+        }
+        let follow = history_follow(ready);
+        Task::batch([self.schedule_work(), follow])
+    }
+
     /// Salto do sumário (clique ou Enter): mesmo caminho de `SetPage` — clamp +
     /// histórico —, depois reagenda o trabalho de render.
     fn outline_jump(&mut self, page: PageNo) -> Task<Message> {
@@ -7348,7 +7915,9 @@ impl Session {
     /// Sem cursor ainda, a primeira seta entra pela ponta de onde veio.
     fn menu_step(&mut self, forward: bool) -> Task<Message> {
         let rows = match self {
-            Session::Ready(tabs) => Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref)),
+            Session::Ready(tabs) => {
+                Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active()))
+            }
             _ => Vec::new(),
         };
         let Session::Ready(tabs) = self else {
@@ -7377,7 +7946,7 @@ impl Session {
         let Session::Ready(tabs) = self else {
             return Task::none();
         };
-        let entries = tabs.menu_entries(tabs.settings.theme_pref);
+        let entries = tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active());
         let rows = Ready::menu_rows(&entries);
         if rows.is_empty() {
             return Task::none();
@@ -7409,7 +7978,7 @@ impl Session {
             Session::Ready(tabs) => tabs
                 .menu_cursor()
                 .and_then(|index| {
-                    tabs.menu_entries(tabs.settings.theme_pref)
+                    tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
                         .into_iter()
                         .nth(index)
                 })
@@ -7870,6 +8439,7 @@ fn the_app_sent_it(message: &Message) -> bool {
             | Message::Checkpointed { .. }
             | Message::OutlineLoaded { .. }
             | Message::LabelsLoaded { .. }
+            | Message::SignaturesVerified { .. }
             | Message::RecentsReady(_)
             | Message::ListingReady { .. }
             | Message::ThumbReady { .. }
@@ -7922,6 +8492,10 @@ fn acts_on_active_document(message: &Message) -> bool {
             | Message::HistoryBack
             | Message::HistoryForward
             | Message::SetViewMode(_)
+            | Message::TogglePages
+            | Message::ToggleBookmark
+            | Message::EditBookmarkNote
+            | Message::ToggleFocusMode
     )
 }
 
@@ -8000,6 +8574,42 @@ fn labels_task(engine: PdfiumEngine, doc_gen: u64) -> Task<Message> {
         },
         move |labels| Message::LabelsLoaded { doc_gen, labels },
     )
+}
+
+#[cfg(test)]
+static VERIFY_ANALYSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static LINKED_PERMS_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Consulta leve de vínculo `/Perms` usada só pelo fluxo de salvar cópia.
+fn linked_perms_check_for_save(bytes: &[u8]) -> Result<bool, String> {
+    #[cfg(test)]
+    LINKED_PERMS_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    tsuro_sign::linked_perms_signature(bytes).map_err(|err| err.to_string())
+}
+
+/// Roda o verificador completo nos bytes originais. Fora do `#[cfg(test)]` é
+/// só o `analyze_pdf`; o contador dá a prova direta de quantas vezes a
+/// análise rodou.
+fn analyze_for_verification(bytes: &[u8]) -> Result<PdfAnalysis, String> {
+    #[cfg(test)]
+    VERIFY_ANALYSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    analyze_pdf(bytes).map_err(|err| err.to_string())
+}
+
+/// Verificação completa de assinaturas em background, nos bytes originais da
+/// abertura (nunca no disco). Devolve a `Message` já pronta para o teste
+/// dirigir o futuro sem o runtime do iced.
+async fn verify_signatures_run(bytes: Arc<[u8]>, doc_gen: u64) -> Message {
+    let result = tokio::task::spawn_blocking(move || analyze_for_verification(bytes.as_ref()))
+        .await
+        .unwrap_or_else(|err| Err(err.to_string()));
+    Message::SignaturesVerified { doc_gen, result }
+}
+
+fn verify_signatures_task(bytes: Arc<[u8]>, doc_gen: u64) -> Task<Message> {
+    Task::perform(verify_signatures_run(bytes, doc_gen), |message| message)
 }
 
 /// O que um render precisa: página, escala, classe e, no caso do quadro
@@ -8264,6 +8874,9 @@ pub(crate) fn keyboard_message(
         // "Tool", ao lado do R de rotate — letra única, sem modificador, e o
         // Esc volta sem passar por ela.
         Key::Character("t" | "T") => Some(Message::ToggleTool),
+        // F alterna o modo foco (issue #153, F-AMB-02). Letra única como R e T;
+        // ⌘/Ctrl+F continua sendo a busca, tratada antes da guarda.
+        Key::Character("f" | "F") => Some(Message::ToggleFocusMode),
         // H/U/S marcam a seleção (o handler ignora sem seleção com texto).
         Key::Character("h" | "H") => Some(Message::Annotate(AnnotKind::Highlight)),
         Key::Character("u" | "U") => Some(Message::Annotate(AnnotKind::Underline)),
@@ -8702,7 +9315,13 @@ pub(crate) fn shortcut_hint(msg: &Message) -> Option<&'static str> {
             "Ctrl+K"
         }),
         Message::RotateView => Some("R"),
+        Message::FocusSearch => Some(if cfg!(target_os = "macos") {
+            "Cmd+F"
+        } else {
+            "Ctrl+F"
+        }),
         Message::ToggleTool => Some("T"),
+        Message::ToggleFocusMode => Some("F"),
         Message::CopyAnnotations => Some("M"),
         Message::CopySelection => Some(if cfg!(target_os = "macos") {
             "Cmd+C"
@@ -8822,7 +9441,7 @@ impl MenuEntry {
 impl Ready {
     /// Linhas do menu ⋯ na ordem da tela: Arquivo, Editar (só com o que editar),
     /// Ver, Ir (só com histórico) e Ajuda.
-    pub(crate) fn menu_entries(&self, pref: ThemePref) -> Vec<MenuEntry> {
+    pub(crate) fn menu_entries(&self, pref: ThemePref, focused: bool) -> Vec<MenuEntry> {
         let lang = self.lang;
         let cmd = |icon: &'static str, label: &'static str, message: Message| {
             MenuEntry::Command(MenuCommand {
@@ -8964,6 +9583,26 @@ impl Ready {
             selected: !single,
             destructive: false,
         }));
+        // Modo foco (issue #153): documento na janela inteira, chrome por cima
+        // ao chegar no topo. A linha nomeia o que o clique faz — entrar ou
+        // sair — e por isso não vem marcada: marcação é de escolha entre
+        // opções (as duas linhas de página acima), não de ação que alterna.
+        entries.push(MenuEntry::Command(MenuCommand {
+            icon: Some(if focused {
+                "fullscreen-exit"
+            } else {
+                "reading"
+            }),
+            label: if focused {
+                lang.pick("Sair do modo foco", "Leave focus mode")
+            } else {
+                lang.pick("Modo foco", "Focus mode")
+            }
+            .to_string(),
+            message: Some(Message::ToggleFocusMode),
+            selected: false,
+            destructive: false,
+        }));
         entries.push(MenuEntry::Theme(pref));
 
         if self.can_history_back() || self.can_history_forward() {
@@ -9056,7 +9695,23 @@ impl Ready {
     }
 
     fn unsaved(&self) -> bool {
-        self.marks_dirty() || self.note_draft.is_some()
+        self.marks_dirty() || self.note_draft.is_some() || self.bookmark_note_dirty()
+    }
+
+    /// O editor aberto não é trabalho não salvo por si: só o texto que difere
+    /// da nota guardada na página. Abrir e fechar sem digitar, ou reescrever a
+    /// mesma nota (espaço a mais não conta), não pergunta nada.
+    fn bookmark_note_dirty(&self) -> bool {
+        let Some(draft) = self.bookmark_note.as_ref() else {
+            return false;
+        };
+        let stored = self
+            .bookmarks
+            .iter()
+            .find(|bookmark| bookmark.page == draft.page)
+            .and_then(|bookmark| bookmark.note.as_deref())
+            .unwrap_or("");
+        draft.text.trim() != stored
     }
 
     pub(crate) fn selected_annot(&self) -> Option<u64> {
@@ -9555,6 +10210,29 @@ impl Ready {
         y
     }
 
+    /// Âncora de leitura na coluna contínua: a fração da célula da página
+    /// visível que está no topo do painel. É o que `Zoom::Page` precisa para
+    /// não pular quando a altura útil muda (`restore_fraction`), porque a
+    /// escala — e com ela a altura de toda folha — depende dessa altura.
+    fn reading_fraction(&self) -> Option<f32> {
+        if self.view_mode != ViewMode::Continuous || self.pages.total == 0 {
+            return None;
+        }
+        let cell = self.doc_cell_height(self.visible, self.sheet_width(self.visible));
+        (cell > 0.0)
+            .then(|| ((self.doc_scroll_y - self.page_offset(self.visible)) / cell).clamp(0.0, 1.0))
+    }
+
+    /// Devolve a rolagem que põe `fraction` da página visível no topo, na
+    /// geometria da altura útil de agora. `None` (página única) não rola.
+    fn restore_fraction(&mut self, fraction: Option<f32>) {
+        if let Some(fraction) = fraction {
+            let cell = self.doc_cell_height(self.visible, self.sheet_width(self.visible));
+            self.doc_scroll_y = self.page_offset(self.visible) + fraction * cell;
+        }
+        self.bump_render_gen();
+    }
+
     /// Primeira página cujo intervalo contém `y` (clamp no fim). O vão antes
     /// de uma folha já pertence à célula dela.
     pub(crate) fn page_at_offset(&self, y: f32) -> PageNo {
@@ -9704,6 +10382,116 @@ impl Ready {
         self.annot_undo.push(AnnotAction::Add(annot));
         self.annot_redo.clear();
         true
+    }
+
+    /// Abre o editor da nota do marcador da página visível (#221). Salvar cria
+    /// o marcador quando a página ainda não tem um e a nota não está vazia.
+    /// Store ilegível não vira "sem nota": reporta e não abre, senão salvar
+    /// reescreveria a lista a partir de algo que não foi lido.
+    pub(crate) fn open_bookmark_note(&mut self) -> bool {
+        let page = self.visible;
+        let path = self.source.path().to_path_buf();
+        if file_identity(&path).is_none() {
+            self.save_status = Some(
+                self.lang
+                    .pick("Arquivo indisponível", "File unavailable")
+                    .to_string(),
+            );
+            return false;
+        }
+        let live = match crate::bookmarks::read_bookmarks() {
+            Ok(all) => crate::bookmarks::find_bookmarks(&all, &path)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang
+                        .pick("Erro ao ler marcador", "Failed to read bookmark")
+                ));
+                return false;
+            }
+        };
+        let on_page = live.iter().find(|bookmark| bookmark.page == page).cloned();
+        // O que acabou de ser lido passa a ser a referência da comparação de
+        // "mudou algo" — `bookmark_note_dirty` lê esta lista.
+        self.bookmarks = live;
+        self.bookmark_note = Some(BookmarkNoteDraft {
+            page,
+            text: on_page
+                .as_ref()
+                .and_then(|bookmark| bookmark.note.clone())
+                .unwrap_or_default(),
+            existed: on_page.is_some(),
+        });
+        true
+    }
+
+    /// Grava a nota do rascunho no store de marcadores. Falha mantém o editor
+    /// aberto com o texto digitado e a linha de status diz que não gravou —
+    /// nada aqui afirma sucesso sem `save_bookmarks` ter voltado `Ok`.
+    pub(crate) fn save_bookmark_note(&mut self) -> bool {
+        let Some(draft) = self.bookmark_note.as_ref() else {
+            return false;
+        };
+        let page = draft.page;
+        let existed = draft.existed;
+        let text = draft.text.trim().to_string();
+        let path = self.source.path().to_path_buf();
+        let note = (!text.is_empty()).then(|| text.clone());
+        if note.is_none() && !existed {
+            self.bookmark_note = None;
+            return true;
+        }
+        let Some(identity) = file_identity(&path) else {
+            self.save_status = Some(
+                self.lang
+                    .pick("Arquivo indisponível", "File unavailable")
+                    .to_string(),
+            );
+            return false;
+        };
+        let all = match crate::bookmarks::read_bookmarks() {
+            Ok(all) => all,
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang
+                        .pick("Erro ao ler marcador", "Failed to read bookmark")
+                ));
+                return false;
+            }
+        };
+        let updated = crate::bookmarks::set_note(all, path.clone(), page, note.clone(), identity);
+        match crate::bookmarks::save_bookmarks(&updated) {
+            Ok(()) => {
+                self.bookmarks = crate::bookmarks::find_bookmarks(&updated, &path)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                self.bookmark_note = None;
+                self.save_status = Some(
+                    match note {
+                        Some(_) => self
+                            .lang
+                            .pick("Nota do marcador salva", "Bookmark note saved"),
+                        None => self
+                            .lang
+                            .pick("Nota do marcador removida", "Bookmark note removed"),
+                    }
+                    .to_string(),
+                );
+                true
+            }
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang.pick("Erro ao salvar nota", "Failed to save note")
+                ));
+                false
+            }
+        }
     }
 
     /// Abre o rascunho de nota da seleção atual (N / menu ⋯); `false` sem
@@ -9988,8 +10776,17 @@ impl Ready {
         false
     }
 
-    /// Delta do arrasto em px CSS na escala atual (limiar clique-vs-arrasto):
-    /// pontos de página → px acompanham o zoom da folha.
+    /// Distância do press na tela, em px CSS de **agora** (limiar
+    /// clique-vs-arrasto): o fator é o zoom exibido (`sheet_css`, 1 pt = 1 px
+    /// a 100%), não o ajuste à largura — a 25% um tremor de 1 px é 4 pt de
+    /// página e continua clique, a 400% um arrasto de 10 px é 2,5 pt e continua
+    /// arrasto.
+    fn press_px(&self, page: PageNo, from: [f32; 2], to: [f32; 2]) -> f32 {
+        let scale = self.sheet_css(page);
+        let (dx, dy) = ((to[0] - from[0]) * scale, (to[1] - from[1]) * scale);
+        (dx * dx + dy * dy).sqrt()
+    }
+
     fn drag_px(&self, drag: &NoteDrag) -> f32 {
         let scale = self.doc_content_width() / self.rotated_media(drag.page).width.max(1.0);
         let (dx, dy) = (drag.delta[0] * scale, drag.delta[1] * scale);
@@ -10557,6 +11354,65 @@ impl Ready {
                 hint.ticks = BACK_HINT_TICKS;
             }
         }
+    }
+
+    /// Link declarado sob o ponto da página; `None` enquanto o `PageData`
+    /// dela não chegou (mesma disponibilidade do texto para a seleção).
+    fn link_at(&self, page: PageNo, page_pt: [f32; 2]) -> Option<PageLink> {
+        let links = self.pages.links.get(page.index() as usize)?.as_ref()?;
+        crate::page::link_at(links, page_pt)
+    }
+
+    /// Clique num link: salta para o destino interno pela navegação existente
+    /// (origem no histórico, pílula Voltar) e põe o topo do `/XYZ` na vista.
+    /// `false` = destino fora do documento (link quebrado): nada muda.
+    fn jump_to_link(&mut self, link: PageLink) -> bool {
+        if link.dest.page.index() >= self.pages.total {
+            return false;
+        }
+        // Antes de trocar de página: a rolagem de agora decide se o destino
+        // já cabe, como a revelação de uma marcação.
+        let scroll = link
+            .dest
+            .top
+            .map(|top| self.link_scroll(link.dest.page, top));
+        self.navigate_to(link.dest.page);
+        if let Some(y) = scroll {
+            self.doc_scroll_y = y;
+            // A entrada do destino guarda a posição real, não o topo da página.
+            self.history.visit(self.live_entry());
+        }
+        true
+    }
+
+    /// Rolagem Y que traz o topo do destino (`/XYZ`, espaço PDF, Y para cima)
+    /// à vista no palco do modo atual — mesmo padrão de `annotation_scroll`.
+    fn link_scroll(&self, page: PageNo, top: f32) -> f32 {
+        let [sw, sh] = self.sheet_size(page);
+        let [_, dy, _, _] = display_rect(
+            Quad::from_rect(0.0, top, 0.0, top),
+            self.media(page),
+            self.view_rotation,
+            sw,
+            sh,
+        );
+        let stage_top = match self.view_mode {
+            ViewMode::Continuous => self.page_offset(page) + self.doc_cell_pad_top(page),
+            ViewMode::Single => DOC_PAD_TOP,
+        };
+        let mut y = reveal_axis(
+            self.doc_scroll_y,
+            self.doc_content_height(),
+            stage_top + dy,
+            0.0,
+            self.stage_size(page)[1],
+        );
+        if self.view_mode == ViewMode::Continuous {
+            // Centrar um destino perto do topo subiria para a página anterior
+            // e `page_at_offset` leria a origem do Voltar errada.
+            y = y.max(self.page_offset(page));
+        }
+        y
     }
 
     /// Avisa que a origem do retorno saiu do documento (o reload zerou o
@@ -11195,18 +12051,8 @@ impl Document {
         let engine =
             PdfiumEngine::open(bytes.clone()).map_err(|e| OpenError::Engine(e.to_string()))?;
         let pages = PageCatalog::extract_first(&engine)?;
-        let signatures = if may_have_signatures(bytes.as_ref()) {
-            match analyze_pdf(bytes.as_ref()) {
-                Ok(analysis) => Signatures::Read(analysis),
-                Err(err) => Signatures::unreadable(err.to_string(), bytes.as_ref()),
-            }
-        } else {
-            Signatures::Read(PdfAnalysis {
-                page_count_hint: Some(engine.page_count()),
-                has_acro_form: false,
-                signatures: Vec::new(),
-            })
-        };
+        let signatures =
+            Signatures::Pending(signature_presence(engine.signature_count(), bytes.as_ref()));
         let content = ContentId {
             hash: content_hash(&bytes),
             len: bytes.len() as u64,
@@ -11215,9 +12061,11 @@ impl Document {
         let doc_path = source.path().to_path_buf();
         let mut ready = Ready {
             source,
+            bytes,
             engine,
             pages,
             signatures,
+            linked_perms_absent: false,
             zoom: Zoom::Open,
             visible: PageNo::first(),
             history: History::new(HistoryEntry::initial()),
@@ -11233,6 +12081,9 @@ impl Document {
             annotations: Vec::new(),
             next_annot_id: 0,
             press_anchor: None,
+            press_from: None,
+            press_dragged: false,
+            press_link: None,
             selected_annot: None,
             annot_undo: Vec::new(),
             annot_redo: Vec::new(),
@@ -11264,6 +12115,7 @@ impl Document {
                     .cloned()
                     .collect()
             },
+            bookmark_note: None,
             render_scale: 1.0,
             theme: Theme::Dark,
             lang: Lang::Pt,
@@ -11384,8 +12236,8 @@ async fn open_ready(source: OpenSource, scan: Option<PathBuf>) -> Result<Ready, 
         .await
         .map_err(|e| OpenError::Io(e.to_string()))?;
     let bytes = Arc::<[u8]>::from(bytes);
-    // Parse Pdfium, assinaturas, hash do conteúdo e leitura dos diários fora do
-    // executor async: nada aqui pode bloquear a janela.
+    // Parse Pdfium, indício leve de assinaturas, hash do conteúdo e leitura dos
+    // diários fora do executor async: nada aqui pode bloquear a janela.
     tokio::task::spawn_blocking(move || -> Result<Ready, OpenError> {
         let mut ready = Document::from_bytes(source, bytes)?;
         if let Some(dir) = scan {
@@ -11408,13 +12260,19 @@ impl PageCatalog {
         let total = engine.page_count();
         let mut media: Vec<Option<MediaBox>> = vec![None; total as usize];
         let text: Vec<Option<TextLayer>> = vec![None; total as usize];
+        let links: Vec<Option<Vec<PageLink>>> = vec![None; total as usize];
         if total > 0 {
             let first_media = engine
                 .media(PageNo::first())
                 .map_err(|e: EngineError| OpenError::Engine(e.to_string()))?;
             media[0] = Some(first_media);
         }
-        Ok(PageCatalog { total, media, text })
+        Ok(PageCatalog {
+            total,
+            media,
+            text,
+            links,
+        })
     }
 }
 
@@ -11583,6 +12441,24 @@ pub(crate) mod bench {
         })
     }
 
+    /// Sessão de uma janela `width`×`height` com documento na frente, ajuste à
+    /// largura e a altura útil já descontada o chrome: o estado em que a
+    /// bancada do modo foco (issue #153) mede a montagem da vista.
+    pub(crate) fn window_session(path: &Path, width: f32, height: f32) -> Option<super::Session> {
+        let ready = layout_ready(path, crate::page::Viewport { width, height })?;
+        let mut tabs = Tabs::single(ready);
+        tabs.active_mut().zoom = super::Zoom::Width;
+        let mut session = super::Session::Ready(tabs);
+        let chrome = crate::view::chrome_height(&session);
+        if let super::Session::Ready(tabs) = &mut session {
+            tabs.set_viewport(crate::page::Viewport {
+                width,
+                height: height - chrome,
+            });
+        }
+        Some(session)
+    }
+
     /// Bytes RGBA segurados pelos dois caches de superfície de todas as abas.
     pub(crate) fn cache_bytes(tabs: &Tabs) -> usize {
         tabs.docs().iter().map(|doc| doc.cached_bytes()).sum()
@@ -11598,6 +12474,7 @@ pub(crate) mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::LinkDest;
 
     #[test]
     fn outline_keyboard_scroll_tracks_row_positions() {
@@ -11647,8 +12524,316 @@ mod tests {
         Some(bytes)
     }
 
+    static SIGNATURE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_signature_tests() -> std::sync::MutexGuard<'static, ()> {
+        SIGNATURE_TESTS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn analyses_ran() -> usize {
+        VERIFY_ANALYSES.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reset_analyses() {
+        VERIFY_ANALYSES.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn linked_checks() -> usize {
+        LINKED_PERMS_CHECKS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reset_linked_checks() {
+        LINKED_PERMS_CHECKS.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn open_bytes(path: PathBuf, bytes: Vec<u8>) -> Option<Ready> {
+        match Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)) {
+            Ok(ready) => Some(ready),
+            // Só o motor depende da libpdfium; sem ela o resto não roda.
+            Err(OpenError::Engine(err)) if err.contains("Pdfium") => None,
+            Err(err) => panic!("o documento não abriu: {}", err.message(Lang::Pt)),
+        }
+    }
+
+    fn fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples")
+            .join(name)
+    }
+
+    fn open_fixture(name: &str) -> Option<Ready> {
+        let path = fixture_path(name);
+        let bytes = std::fs::read(&path).ok()?;
+        open_bytes(path, bytes)
+    }
+
+    fn run_verification(ready: &Ready) -> Message {
+        let bytes = ready.bytes.clone();
+        let doc_gen = ready.open_gen;
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(verify_signatures_run(bytes, doc_gen))
+    }
+
+    fn pdf_with_objects(objects: &[&[u8]]) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn invisible_signed_pdf() -> Vec<u8> {
+        pdf_with_objects(&[
+            b"<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>",
+            b"<< /Length 0 >>\nstream\n\nendstream",
+            b"<< /Fields [6 0 R] /SigFlags 3 >>",
+            b"<< /FT /Sig /T (Invisivel) /Type /Annot /Subtype /Widget /F 2 /Rect [0 0 0 0] /P 3 0 R /V 7 0 R >>",
+            b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>",
+        ])
+    }
+
+    fn empty_sig_field_pdf() -> Vec<u8> {
+        pdf_with_objects(&[
+            b"<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>",
+            b"<< /Length 0 >>\nstream\n\nendstream",
+            b"<< /Fields [6 0 R] /SigFlags 3 >>",
+            b"<< /FT /Sig /T (Vazio) /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>",
+        ])
+    }
+
+    fn dangling_signed_pdf() -> Vec<u8> {
+        pdf_with_objects(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>",
+            b"<< /Length 0 >>\nstream\n\nendstream",
+            b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>",
+        ])
+    }
+
+    fn byte_range_text_pdf() -> Vec<u8> {
+        pdf_with_objects(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [5 0 R] >>",
+            b"<< /Length 0 >>\nstream\n\nendstream",
+            b"<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /Contents (nota com /ByteRange no texto) /P 3 0 R >>",
+        ])
+    }
+
+    /// Catálogo (e assinatura) dentro de `/ObjStm` Flate, com xref stream:
+    /// os bytes crus não mostram `/ByteRange` nem `/Perms`.
+    fn compressed_objstm_pdf(linked: bool, with_signature: bool) -> Vec<u8> {
+        use miniz_oxide::deflate::compress_to_vec_zlib;
+        let catalog: &[u8] = if linked {
+            b"<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 5 0 R >> >>"
+        } else {
+            b"<< /Type /Catalog /Pages 2 0 R >>"
+        };
+        let sig = b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>";
+        let count = if with_signature { 2 } else { 1 };
+        let header = if with_signature {
+            format!("1 0 5 {} ", catalog.len() + 1)
+        } else {
+            "1 0 ".to_string()
+        };
+        let first = header.len();
+        let mut inner = header.into_bytes();
+        inner.extend_from_slice(catalog);
+        if with_signature {
+            inner.push(b'\n');
+            inner.extend_from_slice(sig);
+        }
+        let compressed = compress_to_vec_zlib(&inner, 6);
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = [0usize; 8];
+        let append_direct =
+            |out: &mut Vec<u8>, num: usize, body: &[u8], offsets: &mut [usize; 8]| {
+                offsets[num] = out.len();
+                out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            };
+        append_direct(
+            &mut out,
+            2,
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &mut offsets,
+        );
+        append_direct(
+            &mut out,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>",
+            &mut offsets,
+        );
+        append_direct(
+            &mut out,
+            4,
+            b"<< /Length 0 >>\nstream\n\nendstream",
+            &mut offsets,
+        );
+        let mut objstm = format!(
+            "<< /Type /ObjStm /N {count} /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        objstm.extend_from_slice(&compressed);
+        objstm.extend_from_slice(b"\nendstream");
+        append_direct(&mut out, 6, &objstm, &mut offsets);
+        offsets[7] = out.len();
+        let mut xref = Vec::with_capacity(8 * 7);
+        let mut push_entry = |kind: u8, field2: u32, field3: u16| {
+            xref.push(kind);
+            xref.extend_from_slice(&field2.to_be_bytes());
+            xref.extend_from_slice(&field3.to_be_bytes());
+        };
+        push_entry(0, 0, 0xffff);
+        push_entry(2, 6, 0);
+        push_entry(1, offsets[2] as u32, 0);
+        push_entry(1, offsets[3] as u32, 0);
+        push_entry(1, offsets[4] as u32, 0);
+        if with_signature {
+            push_entry(2, 6, 1);
+        } else {
+            push_entry(0, 0, 0);
+        }
+        push_entry(1, offsets[6] as u32, 0);
+        push_entry(1, offsets[7] as u32, 0);
+        let mut xref_obj = format!(
+            "<< /Type /XRef /Size 8 /W [1 4 2] /Index [0 8] /Root 1 0 R /Length {} >>\nstream\n",
+            xref.len()
+        )
+        .into_bytes();
+        xref_obj.extend_from_slice(&xref);
+        xref_obj.extend_from_slice(b"\nendstream");
+        append_direct(&mut out, 7, &xref_obj, &mut offsets);
+        out.extend_from_slice(format!("startxref\n{}\n%%EOF\n", offsets[7]).as_bytes());
+        out
+    }
+
     #[test]
-    fn open_degrades_signatures_when_lopdf_refuses_the_xref() {
+    fn opening_signed_pdf_detects_presence_without_full_analysis() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(ready) = open_fixture("contrato-assinado.pdf") else {
+            return;
+        };
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        assert!(needs_sign_warning(&ready.signatures));
+        assert_eq!(analyses_ran(), 0, "a abertura não roda análise completa");
+    }
+
+    #[test]
+    fn explicit_verify_runs_analysis_once_and_matches_full_verifier() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(ready) = open_fixture("contrato-assinado.pdf") else {
+            return;
+        };
+        let original = ready.bytes.clone();
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Verifying(SignaturePresence::Indicated)
+        ));
+        assert_eq!(analyses_ran(), 0, "o pedido só agenda a tarefa");
+        // Pedido repetido enquanto roda não reinicia nem agenda outra análise.
+        apply(&mut session, Message::VerifySignatures);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Verifying(SignaturePresence::Indicated)
+        ));
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1, "uma análise completa no pedido");
+        let expected = analyze_pdf(&original).expect("verificador lê o contrato");
+        match &active_ready(&session).signatures {
+            Signatures::Read(analysis) => {
+                assert_eq!(format!("{analysis:?}"), format!("{expected:?}"));
+                assert_eq!(analysis.signatures.len(), 1);
+            }
+            other => panic!("esperava assinaturas lidas, veio {other:?}"),
+        }
+        // Pedido depois do resultado e resposta duplicada não mudam nada.
+        apply(&mut session, Message::VerifySignatures);
+        assert_eq!(analyses_ran(), 1);
+        let doc_gen = active_ready(&session).open_gen;
+        apply(
+            &mut session,
+            Message::SignaturesVerified {
+                doc_gen,
+                result: Err("resposta tardia".into()),
+            },
+        );
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Read(_)
+        ));
+        assert_eq!(analyses_ran(), 1);
+    }
+
+    #[test]
+    fn explicit_verify_of_unsigned_pdf_matches_previous_empty_result() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(ready) = open_fixture("guia-folio.pdf") else {
+            return;
+        };
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!needs_sign_warning(&ready.signatures));
+        let expected = analyze_pdf(&ready.bytes).expect("verificador lê o guia");
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        match &active_ready(&session).signatures {
+            Signatures::Read(analysis) => {
+                assert!(analysis.signatures.is_empty());
+                assert_eq!(format!("{analysis:?}"), format!("{expected:?}"));
+            }
+            other => panic!("esperava assinaturas lidas, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn broken_xref_verification_degrades_to_unreadable_and_keeps_warning() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
         let Some(mut bytes) = broken_xref_bytes() else {
             return;
         };
@@ -11656,80 +12841,253 @@ mod tests {
             analyze_pdf(&bytes).is_err(),
             "o lopdf aceitou o xref quebrado; a fixture do teste não reproduz o defeito"
         );
-        // O gate só chama o lopdf quando há marcador em claro; sem ele o teste
-        // provaria o caminho barato, não a degradação.
         bytes.extend_from_slice(b"\n% /ByteRange\n");
         assert!(analyze_pdf(&bytes).is_err());
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
-        let ready = match Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)) {
-            Ok(ready) => ready,
-            // Só o motor depende da libpdfium; sem ela o resto não roda.
-            Err(OpenError::Engine(err)) if err.contains("Pdfium") => return,
-            Err(err) => panic!("o documento não abriu: {}", err.message(Lang::Pt)),
+        let Some(ready) = open_bytes(path, bytes) else {
+            return;
         };
         assert!(ready.pages.total > 0);
-        match &ready.signatures {
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        assert!(needs_sign_warning(&ready.signatures));
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        match &active_ready(&session).signatures {
             Signatures::Unreadable {
                 reason,
                 maybe_signed: true,
             } => assert!(!reason.is_empty()),
             other => panic!("esperava assinaturas não lidas, veio {other:?}"),
         }
+        assert!(needs_sign_warning(&active_ready(&session).signatures));
     }
 
     #[test]
-    fn broken_xref_without_signature_markers_opens_with_empty_signatures() {
+    fn broken_xref_without_signature_markers_opens_pending_and_verifies_unreadable() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
         let Some(bytes) = broken_xref_bytes() else {
             return;
         };
-        assert!(
-            analyze_pdf(&bytes).is_err(),
-            "o lopdf aceitou o xref quebrado; a fixture do teste não reproduz o defeito"
-        );
-        assert!(!may_have_signatures(&bytes));
+        assert!(analyze_pdf(&bytes).is_err());
+        assert!(!has_byte_range_marker(&bytes));
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
-        let ready = match Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)) {
-            Ok(ready) => ready,
-            // Só o motor depende da libpdfium; sem ela o resto não roda.
-            Err(OpenError::Engine(err)) if err.contains("Pdfium") => return,
-            Err(err) => panic!("o documento não abriu: {}", err.message(Lang::Pt)),
-        };
-        assert!(ready.pages.total > 0);
-        match &ready.signatures {
-            Signatures::Read(analysis) => assert!(analysis.signatures.is_empty()),
-            other => panic!("esperava assinaturas lidas, veio {other:?}"),
-        }
-    }
-
-    #[test]
-    fn objstm_marker_takes_the_full_parse_without_signature_markers() {
-        let Some(mut bytes) = broken_xref_bytes() else {
+        let Some(ready) = open_bytes(path, bytes) else {
             return;
         };
-        assert!(analyze_pdf(&bytes).is_err());
-        assert!(!may_have_signatures(&bytes));
-        // `/ObjStm` sozinho manda para o parse completo: é o custo aceito
-        // para não afirmar "nenhuma assinatura" sobre object stream.
-        bytes.extend_from_slice(b"\n% /ObjStm\n");
-        assert!(may_have_signatures(&bytes));
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
-        let ready = match Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)) {
-            Ok(ready) => ready,
-            // Só o motor depende da libpdfium; sem ela o resto não roda.
-            Err(OpenError::Engine(err)) if err.contains("Pdfium") => return,
-            Err(err) => panic!("o documento não abriu: {}", err.message(Lang::Pt)),
-        };
         assert!(ready.pages.total > 0);
-        match &ready.signatures {
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!needs_sign_warning(&ready.signatures));
+        assert_eq!(analyses_ran(), 0);
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        match &active_ready(&session).signatures {
             Signatures::Unreadable {
                 reason,
                 maybe_signed: false,
             } => assert!(!reason.is_empty()),
             other => panic!("esperava assinaturas não lidas, veio {other:?}"),
         }
+        assert!(
+            needs_sign_warning(&active_ready(&session).signatures),
+            "falha de verificação sem indício prévio avisa conservadoramente"
+        );
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        tabs.active_mut().annotations.push(unsaved_mark());
+        apply(&mut session, Message::SaveCopyRequested);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(
+            linked_checks(),
+            0,
+            "verificação ilegível já avisa sem consultar /Perms"
+        );
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) =
+                crate::view::save_warning_copy(&active_ready(&session).signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert!(body.contains(lang.pick("não foi concluída", "not been completed")));
+        }
+        apply(&mut session, Message::SaveCopyCancelled);
+        assert!(!active_ready(&session).save_warning);
+        apply(&mut session, Message::Close);
+        apply(&mut session, Message::CloseSave);
+        assert!(
+            active_ready(&session).save_warning,
+            "fechar com marcações mantém a proteção condicional"
+        );
+        assert_eq!(linked_checks(), 0);
+        assert_eq!(analyses_ran(), 1);
+    }
+
+    #[test]
+    fn objstm_marker_alone_is_not_signature_indication() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(mut bytes) = broken_xref_bytes() else {
+            return;
+        };
+        bytes.extend_from_slice(b"\n% /ObjStm\n");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
+        let Some(ready) = open_bytes(path, bytes) else {
+            return;
+        };
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(analyses_ran(), 0);
+        assert!(
+            !needs_sign_warning(&ready.signatures),
+            "/ObjStm sozinho não vira aviso de assinatura"
+        );
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Unreadable {
+                maybe_signed: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pdfium_counts_invisible_signed_field_and_misses_one_outside_acroform() {
+        let Some(ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-invisible-sig.pdf"),
+            invisible_signed_pdf(),
+        ) else {
+            return;
+        };
+        assert_eq!(ready.engine.signature_count().expect("contagem"), 1);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+
+        let Some(ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-dangling-sig.pdf"),
+            dangling_signed_pdf(),
+        ) else {
+            return;
+        };
+        assert_eq!(ready.engine.signature_count().expect("contagem"), 0);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+    }
+
+    #[test]
+    fn pdfium_counting_an_empty_signature_field_stays_only_indication() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-empty-sig-field.pdf"),
+            empty_sig_field_pdf(),
+        ) else {
+            return;
+        };
+        assert_eq!(ready.engine.signature_count().expect("contagem"), 1);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        assert!(needs_sign_warning(&ready.signatures));
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) = crate::view::save_warning_copy(&ready.signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert!(body.contains(lang.pick("não foi concluída", "not been completed")));
+        }
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        match &active_ready(&session).signatures {
+            Signatures::Read(analysis) => assert!(analysis.signatures.is_empty()),
+            other => panic!("esperava assinaturas lidas, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn byte_range_text_without_signature_is_only_indication_and_warns_conditionally() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-byte-range-text.pdf"),
+            byte_range_text_pdf(),
+        ) else {
+            return;
+        };
+        assert_eq!(ready.engine.signature_count().expect("contagem"), 0);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        assert!(
+            needs_sign_warning(&ready.signatures),
+            "o aviso de cópia continua antes da verificação"
+        );
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) = crate::view::save_warning_copy(&ready.signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert_eq!(
+                body,
+                lang.pick(
+                    "A verificação de assinaturas não foi concluída. Salvar marcações pode invalidar uma assinatura digital. Continuar?",
+                    "Signature verification has not been completed. Saving marks may invalidate a digital signature. Continue?",
+                )
+            );
+        }
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        match &active_ready(&session).signatures {
+            Signatures::Read(analysis) => assert!(analysis.signatures.is_empty()),
+            other => panic!("esperava assinaturas lidas vazias, veio {other:?}"),
+        }
+        assert!(!needs_sign_warning(&active_ready(&session).signatures));
     }
     use crate::page::Glyph;
 
@@ -12771,6 +14129,484 @@ mod tests {
         });
     }
 
+    /// Link interno (CLA-149): o clique salta para a página do destino pela
+    /// navegação existente, com a origem no histórico; o Voltar devolve
+    /// página e rolagem da origem.
+    #[test]
+    fn link_click_jumps_with_the_origin_in_history() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(ready.page_count() >= 3, "o salto precisa de 3 páginas");
+        ready.view_mode = ViewMode::Continuous;
+        ready.doc_scroll_y = 120.0;
+        ready.history.reset(ready.live_entry());
+        ready.pages.links[0] = Some(vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(2),
+                top: Some(200.0),
+            },
+        }]);
+        with_temp_positions("link-click", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let pt = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: pt,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            apply(&mut session, Message::PointerUp { page, page_pt: pt });
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(
+                        ready.visible,
+                        PageNo::from_index(2),
+                        "o clique leva à página do destino"
+                    );
+                    assert!(ready.can_history_back(), "a origem entra no histórico");
+                    assert_eq!(
+                        ready.back_hint.map(|hint| hint.origin),
+                        Some(1),
+                        "a pílula nomeia a origem"
+                    );
+                    assert!(
+                        ready.doc_scroll_y >= ready.page_offset(ready.visible),
+                        "o salto não rola para fora da página do destino"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            apply(&mut session, Message::HistoryBack);
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first());
+                    assert_eq!(
+                        ready.doc_scroll_y, 120.0,
+                        "o Voltar devolve a rolagem da origem"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// O arrasto sobre o link continua selecionando: só o clique (sem
+    /// extensão) ativa o link.
+    #[test]
+    fn link_drag_selects_instead_of_jumping() {
+        let mut ready = tool_ready();
+        assert!(ready.page_count() >= 2, "o destino precisa de outra página");
+        ready.pages.links[0] = Some(vec![PageLink {
+            rect: Quad::from_rect(10.0, 0.0, 70.0, 10.0),
+            dest: LinkDest {
+                page: PageNo::from_index(1),
+                top: None,
+            },
+        }]);
+        ready.history.reset(ready.live_entry());
+        with_temp_positions("link-drag", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            drag_a_to_c(&mut session);
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first(), "arrasto não navega");
+                    assert!(!ready.can_history_back(), "arrasto não empilha histórico");
+                    let selection = ready.selection.as_ref().expect("o arrasto seleciona");
+                    assert_eq!(selection.page, PageNo::first());
+                    assert_eq!(selection.range.end - selection.range.start, 3, "abc");
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// Arrasto sobre um link sem texto por baixo (imagem, área branca) é
+    /// arrasto, não clique: sair e voltar ao ponto inicial não o torna clique,
+    /// e soltar fora da folha cancela o gesto.
+    #[test]
+    fn link_drag_without_text_does_not_navigate() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        ready.view_mode = ViewMode::Continuous;
+        ready.pages.links[0] = Some(vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(2),
+                top: None,
+            },
+        }]);
+        ready.history.reset(ready.live_entry());
+        with_temp_positions("link-drag-blank", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let from = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: from,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            // Sai e volta ao ponto de partida: o gesto continua arrasto.
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: [160.0, 315.0],
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: from,
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerUp {
+                    page,
+                    page_pt: from,
+                },
+            );
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first(), "arrasto não navega");
+                    assert!(!ready.can_history_back());
+                }
+                _ => unreachable!(),
+            }
+            // Soltar fora da folha: `DragCancelled`, nada de link.
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: from,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: [260.0, 315.0],
+                },
+            );
+            apply(&mut session, Message::DragCancelled);
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first(), "soltar fora não navega");
+                    assert!(!ready.can_history_back());
+                    assert!(ready.press_from.is_none(), "o press é esquecido");
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// Clique simples numa área do link sem texto por baixo (imagem) navega:
+    /// o gesto curto continua sendo clique.
+    #[test]
+    fn link_click_on_image_area_navigates() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(ready.page_count() >= 2);
+        ready.view_mode = ViewMode::Continuous;
+        assert!(
+            ready.pages.text[0].is_none(),
+            "a prova precisa de área sem texto"
+        );
+        ready.pages.links[0] = Some(vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(1),
+                top: None,
+            },
+        }]);
+        ready.history.reset(ready.live_entry());
+        with_temp_positions("link-click-image", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let pt = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: pt,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            // Tremer um pixel não é arrasto (abaixo de `NOTE_DRAG_MIN_PX`).
+            apply(
+                &mut session,
+                Message::PointerMove {
+                    page,
+                    page_pt: [101.0, 315.0],
+                },
+            );
+            apply(
+                &mut session,
+                Message::PointerUp {
+                    page,
+                    page_pt: [101.0, 315.0],
+                },
+            );
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::from_index(1));
+                    assert!(ready.can_history_back());
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// Destino fora do documento (link quebrado) não navega nem empilha.
+    #[test]
+    fn broken_link_destination_does_not_navigate() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        ready.view_mode = ViewMode::Continuous;
+        ready.doc_scroll_y = 90.0;
+        ready.history.reset(ready.live_entry());
+        let total = ready.pages.total;
+        ready.pages.links[0] = Some(vec![PageLink {
+            rect: Quad::from_rect(40.0, 300.0, 300.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(total + 5),
+                top: Some(10.0),
+            },
+        }]);
+        with_temp_positions("link-broken", || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            let page = PageNo::first();
+            let pt = [100.0, 315.0];
+            apply(
+                &mut session,
+                Message::PointerDown {
+                    page,
+                    page_pt: pt,
+                    sheet: [0.0, 0.0],
+                },
+            );
+            apply(&mut session, Message::PointerUp { page, page_pt: pt });
+            match &session {
+                Session::Ready(ready) => {
+                    assert_eq!(ready.visible, PageNo::first());
+                    assert_eq!(ready.doc_scroll_y, 90.0);
+                    assert!(!ready.can_history_back());
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    /// Sessão do PDF de teste com links internos, aberta pelo motor de
+    /// verdade: texto e links chegam ao `Ready` pelo `Message::PageData`, como
+    /// no app. `dests` são os `/XYZ` dos dois links da página 1.
+    fn link_session(dests: [(f32, f32); 2]) -> Option<Session> {
+        let bytes = crate::engine::link_fixture([0, 0], dests);
+        let path = std::env::temp_dir().join(format!(
+            "tsuro-links-{}-{}.pdf",
+            std::process::id(),
+            dests[1].1
+        ));
+        std::fs::write(&path, &bytes).ok()?;
+        let mut ready = Document::from_bytes(OpenSource::Path(path), bytes).ok()?;
+        ready.view_mode = ViewMode::Continuous;
+        Some(Session::Ready(Tabs::single(ready)))
+    }
+
+    /// Ponto do clique: o meio de um glifo de `SALTE AQUI` na página 1, no
+    /// espaço em que a vista desenha — quem clica lê a palavra, não o `/Rect`.
+    fn word_center(ready: &Ready) -> [f32; 2] {
+        let text = ready.pages.text[0].as_ref().expect("texto da página 1");
+        let quad = text.glyphs[text.glyphs.len() / 2].quad();
+        [
+            (quad.x0 + quad.x1 + quad.x2 + quad.x3) / 4.0,
+            (quad.y0 + quad.y1 + quad.y2 + quad.y3) / 4.0,
+        ]
+    }
+
+    /// O papel da worker para uma página: extrai pelo motor de verdade e
+    /// devolve pelo `Message::PageData`, que é quem enche o catálogo.
+    fn fill_page_data(session: &mut Session, page: PageNo) {
+        let (doc_gen, result) = {
+            let ready = ready_mut(session);
+            (
+                ready.open_gen,
+                ready.engine.page_data(page).map_err(|err| err.to_string()),
+            )
+        };
+        apply(
+            session,
+            Message::PageData {
+                page,
+                doc_gen,
+                result,
+            },
+        );
+    }
+
+    /// Clica na palavra com link e solta no mesmo ponto; devolve a sessão já
+    /// com o salto aplicado.
+    fn click_word(mut session: Session) -> Session {
+        let (page, pt) = {
+            let ready = ready_mut(&mut session);
+            (PageNo::first(), word_center(ready))
+        };
+        apply(
+            &mut session,
+            Message::PointerDown {
+                page,
+                page_pt: pt,
+                sheet: [0.0, 0.0],
+            },
+        );
+        apply(&mut session, Message::PointerUp { page, page_pt: pt });
+        session
+    }
+
+    /// Destino no topo da página (`/XYZ 0 792`): o clique no texto do link
+    /// leva à página 2 com a primeira linha no alto da vista.
+    #[test]
+    fn link_click_to_the_page_top_lands_on_the_first_row() {
+        let Some(mut session) = link_session([(0.0, 792.0), (0.0, 400.0)]) else {
+            return;
+        };
+        with_temp_positions("link-top", || {
+            fill_page_data(&mut session, PageNo::first());
+            let mut session = click_word(session);
+            let ready = ready_mut(&mut session);
+            let dest = PageNo::from_index(1);
+            assert_eq!(
+                ready.visible, dest,
+                "clique no texto do link leva à página 2"
+            );
+            assert!(ready.can_history_back(), "a origem entra no histórico");
+            let row = ready.page_offset(dest) + ready.doc_cell_pad_top(dest);
+            assert!(
+                (ready.doc_scroll_y - ready.page_offset(dest)).abs() <= 1.0,
+                "topo do destino no alto da vista: rolagem {} × página {}",
+                ready.doc_scroll_y,
+                ready.page_offset(dest)
+            );
+            assert!(
+                row - ready.doc_scroll_y <= ready.doc_content_height(),
+                "a primeira linha do destino fica na vista"
+            );
+        });
+    }
+
+    /// Destino no meio da página (`/XYZ 0 200`): a linha do destino fica no
+    /// meio da vista — medido pelo tamanho da folha do destino, não pela
+    /// rolagem que a código calculou.
+    #[test]
+    fn link_click_mid_page_centers_the_destination_row() {
+        let Some(mut session) = link_session([(0.0, 200.0), (0.0, 400.0)]) else {
+            return;
+        };
+        with_temp_positions("link-mid", || {
+            fill_page_data(&mut session, PageNo::first());
+            let mut session = click_word(session);
+            let ready = ready_mut(&mut session);
+            let dest = PageNo::from_index(1);
+            assert_eq!(
+                ready.visible, dest,
+                "clique no texto do link leva à página 2"
+            );
+            let [_, sheet_h] = ready.sheet_size(dest);
+            let row = ready.page_offset(dest)
+                + ready.doc_cell_pad_top(dest)
+                + (1.0 - 200.0 / 792.0) * sheet_h;
+            let middle = ready.doc_scroll_y + ready.doc_content_height() / 2.0;
+            assert!(
+                (middle - row).abs() <= 1.0,
+                "linha do destino no meio da vista: {middle} × {row}"
+            );
+        });
+    }
+
+    /// O limiar clique-arrasto é medido na tela, não na escala do ajuste à
+    /// largura: a 25% um tremor de 1 px é 4 pt de página e continua clique; a
+    /// 400% um arrasto de 10 px é 2,5 pt e continua arrasto.
+    #[test]
+    fn link_click_tolerance_is_measured_in_screen_pixels() {
+        let page = PageNo::first();
+        let link = PageLink {
+            rect: Quad::from_rect(100.0, 300.0, 250.0, 330.0),
+            dest: LinkDest {
+                page: PageNo::from_index(1),
+                top: None,
+            },
+        };
+        let pt = [175.0, 315.0];
+        with_temp_positions("link-tolerance", || {
+            for (zoom, pt_delta) in [(0.25, 4.0), (4.0, 2.5)] {
+                let Some(mut ready) = paged_ready() else {
+                    return;
+                };
+                ready.view_mode = ViewMode::Single;
+                ready.zoom = Zoom::Manual(ZoomFactor::new(zoom));
+                ready.pages.links[0] = Some(vec![link]);
+                let screen = pt_delta * ready.sheet_css(page);
+                ready.history.reset(ready.live_entry());
+                let mut session = Session::Ready(Tabs::single(ready));
+                apply(
+                    &mut session,
+                    Message::PointerDown {
+                        page,
+                        page_pt: pt,
+                        sheet: [0.0, 0.0],
+                    },
+                );
+                apply(
+                    &mut session,
+                    Message::PointerMove {
+                        page,
+                        page_pt: [pt[0] + pt_delta, pt[1]],
+                    },
+                );
+                apply(
+                    &mut session,
+                    Message::PointerUp {
+                        page,
+                        page_pt: [pt[0] + pt_delta, pt[1]],
+                    },
+                );
+                let ready = ready_mut(&mut session);
+                if screen < 1.5 {
+                    assert_eq!(
+                        ready.visible,
+                        PageNo::from_index(1),
+                        "tremor de {screen:.1} px a {}% continua clique",
+                        (zoom * 100.0) as i32
+                    );
+                } else {
+                    assert!(
+                        screen > 9.5,
+                        "o arrasto precisa passar de 9 px de tela ({screen:.1})"
+                    );
+                    assert_eq!(
+                        ready.visible,
+                        page,
+                        "arrasto de {screen:.1} px a {}% não é clique",
+                        (zoom * 100.0) as i32
+                    );
+                }
+            }
+        });
+    }
+
     /// Saltos encadeados: cada Voltar anda um passo e devolve o contexto
     /// daquele ponto, sem pular direto para a primeira origem (F-NAV-01).
     #[test]
@@ -12944,14 +14780,14 @@ mod tests {
             return;
         }
         let hit_page = PageNo::from_index(last);
-        ready.pages.text[last as usize] = Some(TextLayer {
-            page: hit_page,
-            plain: "cláusula".into(),
-            glyphs: vec![Glyph::new(
+        ready.pages.text[last as usize] = Some(TextLayer::new(
+            hit_page,
+            "cláusula".into(),
+            vec![Glyph::new(
                 "cláusula",
                 Quad::from_rect(0.0, 0.0, 10.0, 10.0),
             )],
-        });
+        ));
         let file = std::env::temp_dir().join(format!(
             "tsuro-positions-unit-{}-search",
             std::process::id()
@@ -12990,11 +14826,11 @@ mod tests {
         }
         for idx in [0, last] {
             let page = PageNo::from_index(idx);
-            ready.pages.text[idx as usize] = Some(TextLayer {
+            ready.pages.text[idx as usize] = Some(TextLayer::new(
                 page,
-                plain: "alvo".into(),
-                glyphs: vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                "alvo".into(),
+                vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
         let mut session = Session::Ready(Tabs::single(ready));
         let state = |s: &Session| match s {
@@ -13032,11 +14868,11 @@ mod tests {
         }
         for idx in [0, last] {
             let page = PageNo::from_index(idx);
-            ready.pages.text[idx as usize] = Some(TextLayer {
+            ready.pages.text[idx as usize] = Some(TextLayer::new(
                 page,
-                plain: "alvo".into(),
-                glyphs: vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                "alvo".into(),
+                vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
         let mut session = Session::Ready(Tabs::single(ready));
         let t = Tokens::for_theme(Theme::Dark, Lang::Pt);
@@ -13476,7 +15312,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_on_empty_screen_opens_files_without_document_actions() {
+    fn palette_on_empty_screen_opens_files_and_explains_blocked_actions() {
         let entry = |name: &str, is_dir: bool| FsEntry {
             path: PathBuf::from("/docs").join(name),
             name: name.into(),
@@ -13494,12 +15330,34 @@ mod tests {
         });
         apply(&mut session, Message::OpenPalette);
         let palette = home_palette(&session).expect("paleta aberta");
-        // Só abrir: o resto agiria num documento que não está na tela. O
-        // recente não se repete como PDF da pasta, e pastas não entram.
+        // Abrir e as fontes do Início primeiro (o recente não se repete como
+        // PDF da pasta, pastas não entram); depois as 14 ações de documento,
+        // bloqueadas e com a condição no lugar do atalho.
+        let kinds = palette_kinds(palette);
         assert_eq!(
-            palette_kinds(palette),
-            ["action Abrir PDF…", "recent atas.pdf", "file balanco.pdf"]
+            kinds[..3],
+            [
+                "action Abrir PDF…".to_string(),
+                "recent atas.pdf".to_string(),
+                "file balanco.pdf".to_string(),
+            ]
         );
+        assert_eq!(kinds.len(), 17, "abrir + 14 bloqueadas + 2 arquivos");
+        // A condição vale para todas: uma linha acima do campo, e cada linha
+        // bloqueada segue mostrando o atalho que passa a valer com o PDF.
+        assert_eq!(
+            palette.blocked_note(),
+            Some("Sem PDF aberto: estes comandos esperam um documento")
+        );
+        for item in &palette.items()[3..] {
+            assert!(item.blocked(), "{:?} devia estar bloqueada", item.title());
+        }
+        let zoom = palette
+            .items()
+            .iter()
+            .find(|item| item.title() == "Aumentar zoom")
+            .expect("zoom bloqueado na lista");
+        assert_eq!(zoom.subtitle(), Some("+"));
         apply(&mut session, Message::PaletteQuery("bal".into()));
         assert_eq!(
             palette_kinds(home_palette(&session).unwrap()),
@@ -13521,6 +15379,7 @@ mod tests {
                 return;
             };
             apply(&mut session, Message::GoHome);
+            let zoom_before = home_tabs(&session).active().zoom_step_factor();
             let open = home_tabs(&session).active().source.path().to_path_buf();
             if let Session::Ready(tabs) = &mut session {
                 tabs.home.as_mut().unwrap().recents = vec![open];
@@ -13529,12 +15388,27 @@ mod tests {
             let tabs = home_tabs(&session);
             assert!(tabs.palette().is_none(), "a paleta é a do Início");
             assert_eq!(
-                palette_kinds(home_palette(&session).unwrap()),
+                palette_kinds(home_palette(&session).unwrap())[..2],
                 ["action Abrir PDF…", "recent sumario-folio.pdf"]
             );
-            // Ações do documento continuam bloqueadas com o Início na tela.
-            apply(&mut session, Message::PaletteQuery("zoom".into()));
-            assert!(home_palette(&session).unwrap().items().is_empty());
+            // Ações do documento aparecem bloqueadas com o Início na tela:
+            // descobrir sim, despachar não.
+            apply(&mut session, Message::PaletteQuery("aumentar".into()));
+            let palette = home_palette(&session).unwrap();
+            assert_eq!(palette_kinds(palette), ["action Aumentar zoom"]);
+            assert!(palette.items()[0].blocked());
+            assert_eq!(palette.items()[0].subtitle(), Some("+"));
+            assert!(palette.blocked_note().is_some(), "condição dita uma vez");
+            apply(&mut session, Message::PaletteConfirm);
+            assert!(
+                home_palette(&session).is_some(),
+                "confirmar ação bloqueada não fecha a paleta"
+            );
+            assert_eq!(
+                home_tabs(&session).active().zoom_step_factor(),
+                zoom_before,
+                "ação bloqueada não despacha"
+            );
             // O recente já está numa aba: volta para ela, sem abrir de novo.
             apply(&mut session, Message::PaletteQuery("sumario".into()));
             apply(&mut session, Message::PaletteConfirm);
@@ -13724,6 +15598,595 @@ mod tests {
         assert!(!hud(&session).visible());
     }
 
+    /// Modo foco (issue #153) ligado com documento na frente.
+    fn focus_on(session: &Session) -> bool {
+        match session {
+            Session::Ready(tabs) => tabs.focus_hides_chrome(),
+            _ => panic!("sem abas"),
+        }
+    }
+
+    /// O chrome do modo foco está na tela (ponteiro no topo ou ⋯ aberto).
+    fn focus_bar_shown(session: &Session) -> bool {
+        match session {
+            Session::Ready(tabs) => tabs.focus_bar(),
+            _ => panic!("sem abas"),
+        }
+    }
+
+    fn pane_height(session: &Session) -> f32 {
+        match session {
+            Session::Ready(tabs) => tabs.active().viewport.height,
+            _ => panic!("sem abas"),
+        }
+    }
+
+    /// Janela redimensionada sem evento: é o que o `WindowMetrics` faz entre a
+    /// altura da janela e o chrome, aqui sem depender de um `window::Id`.
+    fn fit_to_window(session: &mut Session, width: f32, height: f32) {
+        let chrome = crate::view::chrome_height(session);
+        if let Session::Ready(tabs) = session {
+            tabs.set_viewport(Viewport {
+                width,
+                height: (height - chrome).max(1.0),
+            });
+        }
+    }
+
+    /// Põe a rolagem do contínuo em `fraction` da célula da página visível.
+    fn scroll_to_fraction(session: &mut Session, fraction: f32) {
+        let Session::Ready(tabs) = session else {
+            panic!("sem abas")
+        };
+        let ready = tabs.active_mut();
+        let page = ready.visible;
+        let cell = ready.doc_cell_height(page, ready.sheet_width(page));
+        ready.doc_scroll_y = ready.page_offset(page) + fraction * cell;
+    }
+
+    /// O ganho de altura útil do modo foco, medido do chrome da plataforma
+    /// corrente: barra, comandos, progresso, respiro e barra de estado, menos
+    /// o respiro dos semáforos que o macOS mantém para arrastar a janela.
+    fn focus_gain(strip: bool) -> f32 {
+        crate::view::bar_height()
+            + crate::view::command_row_height()
+            + crate::kiri::PROGRESS_HEIGHT
+            + crate::kiri::CHROME_GAP
+            + crate::kiri::STATUS_HEIGHT
+            + if strip {
+                crate::view::tab_strip_height()
+            } else {
+                0.0
+            }
+            - crate::view::focus_top_inset()
+    }
+
+    /// O modo foco devolve ao painel a altura inteira do chrome e nada muda no
+    /// documento; sair devolve o chrome na medida de antes.
+    #[test]
+    fn focus_mode_gives_the_panel_the_chrome_height() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            let (width, window) = (1024.0, 768.0);
+            fit_to_window(&mut session, width, window);
+            let normal_chrome = crate::view::chrome_height(&session);
+            assert_eq!(pane_height(&session), window - normal_chrome);
+
+            apply(&mut session, Message::ToggleFocusMode);
+            let focus_chrome = crate::view::chrome_height(&session);
+            assert_eq!(
+                normal_chrome - focus_chrome,
+                focus_gain(false),
+                "a altura cedida é a soma do chrome que saiu"
+            );
+            assert_eq!(pane_height(&session), window - focus_chrome);
+            // Piso estrutural, não mágico: o foco precisa devolver ao menos a
+            // faixa de comandos e o progresso — é o que o leitor sente sumir.
+            // O ganho exato depende da plataforma (barra unificada do macOS
+            // come o respiro dos semáforos), então a régua é a linha.
+            assert!(
+                (normal_chrome - focus_chrome)
+                    >= crate::view::command_row_height() + crate::kiri::PROGRESS_HEIGHT,
+                "ganho de leitura real numa janela de 768: {} px",
+                normal_chrome - focus_chrome
+            );
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(crate::view::chrome_height(&session), normal_chrome);
+            assert_eq!(pane_height(&session), window - normal_chrome);
+        });
+    }
+
+    /// A barra volta por cima da página, não no lugar dela: revelar com o
+    /// ponteiro no topo não reflui o painel, então a página fica exatamente
+    /// onde estava (a evidência visual mediu zero pixel diferente abaixo dela).
+    #[test]
+    fn revealing_the_bar_does_not_move_the_panel() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        fit_to_window(&mut session, 1024.0, 768.0);
+        apply(&mut session, Message::ToggleFocusMode);
+        let tall = pane_height(&session);
+
+        apply(&mut session, Message::FocusBar(true));
+        assert!(focus_bar_shown(&session));
+        assert_eq!(pane_height(&session), tall, "revelar não reflui");
+
+        apply(&mut session, Message::FocusBar(false));
+        assert!(!focus_bar_shown(&session));
+        assert_eq!(pane_height(&session), tall, "esconder também não");
+    }
+
+    /// Entrar e sair do modo foco não move a leitura: no ajuste à largura a
+    /// geometria da folha não depende da altura, então a rolagem é a mesma e
+    /// nem um render novo é preciso.
+    #[test]
+    fn focus_mode_keeps_the_reading_anchor_in_width_zoom() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            fit_to_window(&mut session, 1024.0, 768.0);
+            scroll_to_fraction(&mut session, 0.42);
+            let scroll = active_ready(&session).doc_scroll_y;
+            let scale = active_ready(&session).page_scale(PageNo::first());
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(active_ready(&session).doc_scroll_y, scroll);
+            assert_eq!(active_ready(&session).page_scale(PageNo::first()), scale);
+            assert_eq!(active_ready(&session).visible, PageNo::first());
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(active_ready(&session).doc_scroll_y, scroll);
+            assert_eq!(active_ready(&session).page_scale(PageNo::first()), scale);
+        });
+    }
+
+    /// No ajuste à página a escala cresce com a altura útil: a âncora é a
+    /// fração da folha, não o offset cru, senão a leitura pularia ao entrar.
+    #[test]
+    fn focus_mode_keeps_the_reading_fraction_in_page_zoom() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            if let Session::Ready(tabs) = &mut session {
+                tabs.active_mut().zoom = Zoom::Page;
+                // Janela baixa: o ajuste à página fica preso na altura, que é
+                // justamente a que o modo foco devolve.
+                tabs.set_viewport(Viewport {
+                    width: 1024.0,
+                    height: 200.0,
+                });
+            }
+            scroll_to_fraction(&mut session, 0.5);
+            let before = active_ready(&session).reading_fraction().expect("contínuo");
+            let scale = active_ready(&session).page_scale(PageNo::first());
+
+            apply(&mut session, Message::ToggleFocusMode);
+            let after = active_ready(&session).reading_fraction().expect("contínuo");
+            assert!(
+                (before - after).abs() < 1e-3,
+                "a fração da página no topo sobrevive: {before} → {after}"
+            );
+            assert!(
+                active_ready(&session).page_scale(PageNo::first()).factor() > scale.factor(),
+                "com mais altura o ajuste à página cresce"
+            );
+            assert_eq!(active_ready(&session).visible, PageNo::first());
+        });
+    }
+
+    /// Esc no modo foco: sobreposições fecham primeiro, e a seleção viva
+    /// sobrevive à volta do chrome — sair do modo vem antes de desselecionar.
+    #[test]
+    fn escape_leaves_focus_mode_after_the_overlays_and_before_the_selection() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        drag_a_to_c(&mut session);
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(focus_on(&session));
+        assert!(active_ready(&session).selection.is_some());
+
+        // O cartão de impressão é a sobreposição prioritária: Esc fecha ele e
+        // o modo fica.
+        apply(&mut session, Message::OpenPrintDialog);
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(focus_on(&session), "o cartão saiu e o modo ficou");
+        assert!(active_ready(&session).selection.is_some());
+
+        // Sem sobreposição, o Esc devolve o chrome sem despejar a seleção.
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!focus_on(&session), "Esc devolve o chrome");
+        assert!(
+            active_ready(&session).selection.is_some(),
+            "a seleção sobrevive à volta do chrome"
+        );
+    }
+
+    /// O Esc que fecha o ⋯ é do menu, não do modo: o teclado estava no chrome e
+    /// o botão que abriu o menu devolve o foco. O Esc seguinte é que decide.
+    #[test]
+    fn the_escape_that_closes_the_dots_keeps_focus_mode() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        apply(&mut session, Message::ToggleFocusMode);
+        apply(&mut session, Message::ToggleOverflow);
+        assert!(
+            focus_bar_shown(&session),
+            "o ⋯ aberto mantém a barra na tela"
+        );
+
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(focus_on(&session), "fechar o ⋯ não devolve o chrome");
+        assert!(active_ready(&session).dots_focus);
+
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!focus_on(&session), "o Esc seguinte sai do modo");
+    }
+
+    /// O rascunho de nota não é sobreposição: o mesmo Esc que fecha o post-it
+    /// devolve o chrome, igual ao Esc que desseleciona. O diálogo modal é a
+    /// única parada antes do modo.
+    #[test]
+    fn escape_closes_the_note_and_gives_the_chrome_back_together() {
+        let mut ready = tool_ready();
+        ready.note_draft = Some(dummy_draft_with("texto"));
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleFocusMode);
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(active_ready(&session).note_draft.is_none());
+        assert!(
+            !focus_on(&session),
+            "o Esc que fecha o rascunho devolve o chrome"
+        );
+    }
+
+    /// Com o modo foco ligado, abrir o Início troca o chrome de foco pelo do
+    /// leitor inteiro — barra e respiro voltam para a coluna. O painel tem que
+    /// acompanhar o total, não só as linhas: é o que `chrome_total` garante.
+    #[test]
+    fn the_panel_follows_the_whole_chrome_when_home_opens_in_focus_mode() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            let window = 768.0;
+            fit_to_window(&mut session, 1024.0, window);
+            apply(&mut session, Message::ToggleFocusMode);
+            assert!(focus_on(&session));
+
+            apply(&mut session, Message::GoHome);
+            assert_eq!(
+                pane_height(&session),
+                window - crate::view::chrome_height(&session),
+                "o Início traz a barra de volta e o painel paga por ela"
+            );
+
+            apply(&mut session, Message::SelectTab(0));
+            assert_eq!(
+                pane_height(&session),
+                window - crate::view::chrome_height(&session),
+                "e o caminho de volta também acerta"
+            );
+        });
+    }
+
+    /// No modo foco a aba ativa decide se a linha de status crítica fica:
+    /// trocar de aba ajusta o painel na hora, sem esperar resize.
+    #[test]
+    fn switching_to_a_tab_with_a_signature_warning_resizes_the_panel() {
+        let signed = || {
+            let mut ready = tool_ready();
+            let mut sig = one_signature();
+            sig.status = tsuro_sign::SignatureStatus::DocumentModified;
+            sig.byte_range = Some([0, 100, 900, 100]);
+            sig.digest_algorithm = Some("SHA-256".into());
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: vec![sig],
+            });
+            ready
+        };
+        let mut clean = tool_ready();
+        clean.signatures = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: Vec::new(),
+        });
+
+        let mut tabs = Tabs::single(clean);
+        tabs.set_viewport(Viewport {
+            width: 1024.0,
+            height: 600.0,
+        });
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::ToggleFocusMode);
+        let clean_height = pane_height(&session);
+
+        // A aba com aviso entra pela mesma porta do app, e vira a ativa.
+        let Session::Ready(mut tabs) = session else {
+            panic!("sem abas")
+        };
+        tabs.push(signed());
+        let session = Session::Ready(tabs);
+        assert_eq!(
+            pane_height(&session),
+            clean_height - crate::kiri::STATUS_HEIGHT,
+            "a linha de aviso sai do painel, não da janela"
+        );
+    }
+
+    /// Assinatura alterada vira FALHA no selo: é o aviso que não pode sumir,
+    /// então a barra de estado fica no modo foco — a mesma régua do selo, que
+    /// já usa a pior verificação. Sem assinatura nada a avisar, a linha sai.
+    ///
+    /// A prova é pelo que o usuário vê: o selo lê "FALHA" e a janela reserva
+    /// 24 px de linha de status a mais que a do documento sem assinatura. Os
+    /// números são literais da spec (linha de status = 24 px), não recalculados
+    /// pela função que os produz.
+    #[test]
+    fn focus_mode_keeps_the_status_bar_for_an_altered_signature() {
+        let signed = |status: tsuro_sign::SignatureStatus, byte_range: Option<[i64; 4]>| {
+            let mut ready = tool_ready();
+            let mut sig = one_signature();
+            sig.status = status;
+            sig.byte_range = byte_range;
+            sig.digest_algorithm = Some("SHA-256".into());
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: vec![sig],
+            });
+            ready
+        };
+        let unsigned = || {
+            let mut ready = tool_ready();
+            ready.signatures = Signatures::Read(PdfAnalysis {
+                page_count_hint: Some(1),
+                has_acro_form: false,
+                signatures: Vec::new(),
+            });
+            ready
+        };
+
+        let mut altered = Session::Ready(Tabs::single(signed(
+            tsuro_sign::SignatureStatus::DocumentModified,
+            Some([0, 100, 900, 100]),
+        )));
+        fit_to_window(&mut altered, 1024.0, 768.0);
+        apply(&mut altered, Message::ToggleFocusMode);
+        assert!(focus_on(&altered));
+
+        let mut clean = Session::Ready(Tabs::single(unsigned()));
+        fit_to_window(&mut clean, 1024.0, 768.0);
+        apply(&mut clean, Message::ToggleFocusMode);
+        assert!(focus_on(&clean));
+
+        // O selo diz o que o escudo diz: FALHA no alterado, sem assinatura no
+        // limpo. Literal da barra, não o que `sig_rows` devolveria.
+        let badge = |session: &Session, lang: crate::i18n::Lang| {
+            crate::view::signature_badge(
+                active_ready(session),
+                crate::kiri::Tokens::for_theme(crate::kiri::Theme::Dark, lang),
+            )
+            .0
+        };
+        assert_eq!(badge(&altered, crate::i18n::Lang::Pt), "FALHA");
+        assert_eq!(badge(&altered, crate::i18n::Lang::En), "FAILURE");
+        assert_eq!(badge(&clean, crate::i18n::Lang::Pt), "SEM ASSINATURA");
+
+        // A janela do alterado tem 24 px de chrome a mais no foco: a linha de
+        // status é 24 px, então é ela que fica, não o chrome todo.
+        assert_eq!(
+            crate::view::chrome_height(&altered) - crate::view::chrome_height(&clean),
+            24.0,
+            "a FALHA mantém a linha de status no modo foco"
+        );
+        assert_eq!(
+            pane_height(&clean) - pane_height(&altered),
+            24.0,
+            "o aviso custa a linha de status, não o chrome todo"
+        );
+    }
+
+    /// A busca mora na barra: no modo foco o atalho sai do modo antes de focar
+    /// o campo. Barra por cima com o campo focado seria um controle que some
+    /// embaixo do foco.
+    #[test]
+    fn focus_search_leaves_focus_mode_before_focusing_the_field() {
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(focus_on(&session));
+        apply(&mut session, Message::FocusSearch);
+        assert!(!focus_on(&session));
+    }
+
+    /// O modo foco é da janela: trocar de aba (ou girar a vista) não devolve o
+    /// chrome, e todas as abas veem a mesma janela.
+    #[test]
+    fn focus_mode_is_the_windows_and_survives_a_tab_switch() {
+        isolated(|| {
+            let Some(first) = sample_ready() else {
+                return;
+            };
+            let Some(second) = sample_ready() else {
+                return;
+            };
+            let mut tabs = Tabs::single(first);
+            tabs.push(second);
+            tabs.set_viewport(Viewport {
+                width: 1024.0,
+                height: 600.0,
+            });
+            let mut session = Session::Ready(tabs);
+            let normal_chrome = crate::view::chrome_height(&session);
+
+            apply(&mut session, Message::ToggleFocusMode);
+            assert_eq!(
+                normal_chrome - crate::view::chrome_height(&session),
+                focus_gain(true),
+                "a faixa de abas também cede a altura"
+            );
+            let Session::Ready(tabs) = &session else {
+                panic!("sem abas")
+            };
+            let heights: Vec<f32> = tabs.docs().iter().map(|doc| doc.viewport.height).collect();
+            assert!(
+                heights.iter().all(|h| (h - heights[0]).abs() < 0.01),
+                "a janela é uma só para todas as abas: {heights:?}"
+            );
+
+            apply(&mut session, Message::CycleTab(1));
+            assert_eq!(
+                active_ready(&session).viewport.height,
+                600.0 + focus_gain(true)
+            );
+            assert!(focus_on(&session), "trocar de aba não devolve o chrome");
+            apply(&mut session, Message::RotateView);
+            assert!(focus_on(&session), "girar a vista não devolve o chrome");
+        });
+    }
+
+    /// O ⋯ oferece a entrada e a saída do modo. A linha nomeia o que o clique
+    /// faz e não vem marcada: marcação ali é de escolha entre opções, e a
+    /// saída é ação, não estado escolhido.
+    #[test]
+    fn the_menu_offers_the_way_into_and_out_of_focus_mode() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        let row = |session: &Session| {
+            let Session::Ready(tabs) = session else {
+                panic!("sem abas")
+            };
+            tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
+                .into_iter()
+                .find_map(|entry| match entry {
+                    MenuEntry::Command(cmd)
+                        if matches!(cmd.message, Some(Message::ToggleFocusMode)) =>
+                    {
+                        Some((cmd.label, cmd.selected))
+                    }
+                    _ => None,
+                })
+                .expect("linha do modo foco no ⋯")
+        };
+        let (label, selected) = row(&session);
+        assert_eq!(label, "Modo foco");
+        assert!(!selected);
+        apply(&mut session, Message::ToggleFocusMode);
+        let (label, selected) = row(&session);
+        assert_eq!(label, "Sair do modo foco");
+        assert!(!selected, "a saída não é escolha marcada");
+    }
+
+    /// O ponteiro que chega à faixa do topo devolve o chrome e o que sai o
+    /// esconde — e fora do modo a faixa não faz nada.
+    #[test]
+    fn the_pointer_at_the_top_brings_the_chrome_and_takes_it_away() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::FocusBar(true));
+        assert!(!focus_bar_shown(&session), "fora do modo a faixa é inerte");
+
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(!focus_bar_shown(&session), "entra com a página limpa");
+        apply(&mut session, Message::FocusBar(true));
+        assert!(focus_bar_shown(&session));
+        apply(&mut session, Message::FocusBar(false));
+        assert!(!focus_bar_shown(&session));
+    }
+
+    /// O ⋯ aberto mora na barra: o chrome fica enquanto o menu está na frente,
+    /// e o Esc que fecha o menu não leva o modo junto — o teclado estava no
+    /// chrome, não na página.
+    #[test]
+    fn the_chrome_stays_while_the_menu_is_open() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleFocusMode);
+        apply(&mut session, Message::FocusBar(false));
+        assert!(!focus_bar_shown(&session));
+        apply(&mut session, Message::ToggleOverflow);
+        assert!(focus_bar_shown(&session), "o ⋯ está aberto");
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!active_ready(&session).overflow_open, "Esc fechou o ⋯");
+        assert!(focus_on(&session), "o Esc do ⋯ não leva o modo junto");
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(!focus_on(&session), "o Esc seguinte devolve o chrome");
+    }
+
+    /// Sem preferência persistida, a sessão nova abre no modo normal.
+    #[test]
+    fn a_new_session_opens_in_the_normal_mode() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let session = Session::Ready(Tabs::single(ready));
+        assert!(!focus_on(&session));
+        let Session::Ready(tabs) = &session else {
+            panic!("sem abas")
+        };
+        assert!(!tabs.focus_active());
+    }
+
+    /// A barra de estado carrega aviso crítico (assinatura ilegível): no modo
+    /// foco ela fica, porque falha não é adorno que some com o chrome.
+    #[test]
+    fn focus_mode_keeps_the_status_bar_for_a_critical_warning() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let quiet = {
+            let mut session = Session::Ready(Tabs::single(ready.clone()));
+            apply(&mut session, Message::ToggleFocusMode);
+            crate::view::chrome_height(&session)
+        };
+        ready.signatures = Signatures::unreadable("xref ilegível".into(), b"/ByteRange");
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleFocusMode);
+        assert_eq!(
+            crate::view::chrome_height(&session),
+            quiet + crate::kiri::STATUS_HEIGHT,
+            "o aviso crítico desce para o rodapé e não desaparece"
+        );
+    }
+
+    /// Janela pequena demais para o chrome: entrar e sair não trava o painel
+    /// nem o foco — a altura útil fica no piso de 1 px e a saída vale sempre.
+    #[test]
+    fn focus_mode_survives_a_window_too_small_for_the_chrome() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        if let Session::Ready(tabs) = &mut session {
+            tabs.set_viewport(Viewport {
+                width: 320.0,
+                height: 40.0,
+            });
+        }
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(focus_on(&session));
+        assert!(pane_height(&session) >= 1.0);
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(
+            !focus_on(&session),
+            "a saída não depende de geometria válida"
+        );
+        assert!(pane_height(&session) >= 1.0);
+    }
+
     /// Forma da árvore de widgets: só a contagem de filhos, recursiva.
     fn tree_shape(tree: &iced::advanced::widget::Tree) -> String {
         let kids: Vec<String> = tree.children.iter().map(tree_shape).collect();
@@ -13826,11 +16289,11 @@ mod tests {
         }
         for idx in [0, last] {
             let page = PageNo::from_index(idx);
-            ready.pages.text[idx as usize] = Some(TextLayer {
+            ready.pages.text[idx as usize] = Some(TextLayer::new(
                 page,
-                plain: "alvo".into(),
-                glyphs: vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                "alvo".into(),
+                vec![Glyph::new("alvo", Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::SearchChanged("alvo".into()));
@@ -13985,7 +16448,6 @@ mod tests {
                     | Message::ClosePrintDialog
                     | Message::SearchNext
                     | Message::SearchPrev
-                    | Message::FocusSearch
                     | Message::ZoomIn
                     | Message::ZoomOut
             )
@@ -14066,6 +16528,7 @@ mod tests {
             Message::PickFile,
             Message::OpenPalette,
             Message::RotateView,
+            Message::FocusSearch,
             Message::ToggleTool,
             Message::CopyAnnotations,
             Message::CopySelection,
@@ -14079,7 +16542,7 @@ mod tests {
             Message::HistoryBack,
             Message::HistoryForward,
         ];
-        assert_eq!(hinted.len(), 15);
+        assert_eq!(hinted.len(), 16);
         for msg in hinted {
             let hint = shortcut_hint(&msg).expect("com hint");
             assert!(hint.is_ascii(), "hint não-ASCII: {hint:?} ({msg:?})");
@@ -15946,11 +18409,11 @@ mod tests {
     }
 
     fn fake_layer(page: u32, plain: &str) -> Option<TextLayer> {
-        Some(TextLayer {
-            page: PageNo::from_index(page),
-            plain: plain.into(),
-            glyphs: Vec::new(),
-        })
+        Some(TextLayer::new(
+            PageNo::from_index(page),
+            plain.into(),
+            Vec::new(),
+        ))
     }
 
     #[test]
@@ -16181,11 +18644,11 @@ mod tests {
         if ready.pages.text.is_empty() {
             return;
         }
-        ready.pages.text[0] = Some(TextLayer {
-            page: PageNo::first(),
-            plain: "ola mundo".into(),
-            glyphs: Vec::new(),
-        });
+        ready.pages.text[0] = Some(TextLayer::new(
+            PageNo::first(),
+            "ola mundo".into(),
+            Vec::new(),
+        ));
         ready
             .annotations
             .push(fake_annot(1, 0, 0, 3, AnnotKind::Highlight, ""));
@@ -16309,11 +18772,7 @@ mod tests {
                 Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
             })
             .collect();
-        TextLayer {
-            page: PageNo::first(),
-            plain: "abc".to_string(),
-            glyphs,
-        }
+        TextLayer::new(PageNo::first(), "abc".to_string(), glyphs)
     }
 
     fn synthetic_ready() -> Ready {
@@ -16380,11 +18839,7 @@ mod tests {
                 Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
             })
             .collect();
-        TextLayer {
-            page: PageNo::first(),
-            plain: "abcdefghijkl".to_string(),
-            glyphs,
-        }
+        TextLayer::new(PageNo::first(), "abcdefghijkl".to_string(), glyphs)
     }
 
     /// Arrasto de um glifo a outro da camada larga: `from`/`to` são índices
@@ -18223,14 +20678,14 @@ mod tests {
 
     /// Camada de texto de uma página a partir de `(cluster, [l, b, r, t])`.
     fn layer_of(glyphs: &[(&str, [f32; 4])]) -> TextLayer {
-        TextLayer {
-            page: PageNo::first(),
-            plain: glyphs.iter().map(|(c, _)| *c).collect(),
-            glyphs: glyphs
+        TextLayer::new(
+            PageNo::first(),
+            glyphs.iter().map(|(c, _)| *c).collect(),
+            glyphs
                 .iter()
                 .map(|(c, [l, b, r, t])| glyph_at(c, *l, *b, *r, *t))
                 .collect(),
-        }
+        )
     }
 
     fn range(start: usize, end: usize) -> TextRange {
@@ -18295,6 +20750,14 @@ mod tests {
         assert_eq!(extend_range(None, (4, 9)), TextRange { start: 4, end: 9 });
     }
 
+    /// Ponto logo acima da primeira linha do texto, dentro da folga do press
+    /// (`SELECT_ANCHOR_PT`) e fora do glifo: o "vazio" que o press ainda pega.
+    fn above_first_line(ready: &Ready) -> [f32; 2] {
+        let layer = ready.pages.text[0].as_ref().expect("camada de texto");
+        let [x, y] = quad_center(layer.glyphs[0].quad());
+        [x, y + 8.0]
+    }
+
     #[test]
     fn pointer_down_miss_and_escape_clear_selection() {
         let Some(mut ready) = sample_ready() else {
@@ -18304,13 +20767,14 @@ mod tests {
             page: PageNo::first(),
             range: TextRange { start: 0, end: 2 },
         });
+        let blank = above_first_line(&ready);
         let mut session = Session::Ready(Tabs::single(ready));
-        // Press longe de qualquer glifo: ancora no mais próximo (snap).
+        // Press no vazio logo ao lado do texto: ancora no mais próximo (snap).
         apply(
             &mut session,
             Message::PointerDown {
                 page: PageNo::first(),
-                page_pt: [-1000.0, -1000.0],
+                page_pt: blank,
                 sheet: [0.0, 0.0],
             },
         );
@@ -18323,7 +20787,7 @@ mod tests {
             &mut session,
             Message::PointerUp {
                 page: PageNo::first(),
-                page_pt: [-1000.0, -1000.0],
+                page_pt: blank,
             },
         );
         match &session {
@@ -18353,13 +20817,14 @@ mod tests {
             return;
         };
         ready.selection = None;
+        let blank = above_first_line(&ready);
         let mut session = Session::Ready(Tabs::single(ready));
-        // Press no vazio ancora no glifo mais próximo...
+        // Press no vazio logo ao lado do texto ancora no glifo mais próximo...
         apply(
             &mut session,
             Message::PointerDown {
                 page: PageNo::first(),
-                page_pt: [-1000.0, -1000.0],
+                page_pt: blank,
                 sheet: [0.0, 0.0],
             },
         );
@@ -18375,6 +20840,50 @@ mod tests {
             Session::Ready(ready) => {
                 let sel = ready.selection.clone().expect("snap ancora");
                 assert!(sel.range.end > sel.range.start, "{sel:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Folha alta rolada: o que a tela mostra é branco abaixo da última linha,
+    /// e arrastar ali selecionava a linha do topo (os 18 caracteres do achado
+    /// separado do CLA-138, corrigido no CLA-140). O branco longe do texto não
+    /// ancora — nem o press, nem o arrasto.
+    #[test]
+    fn drag_in_blank_below_the_text_selects_nothing() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.selection = None;
+        let layer = ready.pages.text[0].as_ref().expect("camada de texto");
+        let lowest = layer
+            .glyphs
+            .iter()
+            .map(|g| g.quad().y0.min(g.quad().y2))
+            .fold(f32::INFINITY, f32::min);
+        let x = quad_center(layer.glyphs[0].quad())[0];
+        let blank = [x, lowest - 120.0];
+        assert!(layer.hit(blank).is_none(), "o ponto do teste é branco");
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(
+            &mut session,
+            Message::PointerDown {
+                page: PageNo::first(),
+                page_pt: blank,
+                sheet: [0.0, -300.0],
+            },
+        );
+        apply(
+            &mut session,
+            Message::PointerMove {
+                page: PageNo::first(),
+                page_pt: [blank[0] + 130.0, blank[1] + 10.0],
+            },
+        );
+        match &session {
+            Session::Ready(ready) => {
+                assert!(ready.selection.is_none(), "{:?}", ready.selection);
+                assert!(ready.press_anchor.is_none());
             }
             _ => unreachable!(),
         }
@@ -19031,11 +21540,11 @@ mod tests {
         let mut ready = sample_ready()?;
         assert!(ready.page_count() >= 2, "fixture de duas páginas");
         for (page, plain) in [(0u32, LIST_PAGE_A), (1, LIST_PAGE_B)] {
-            ready.pages.text[page as usize] = Some(TextLayer {
-                page: PageNo::from_index(page),
-                plain: plain.into(),
-                glyphs: Vec::new(),
-            });
+            ready.pages.text[page as usize] = Some(TextLayer::new(
+                PageNo::from_index(page),
+                plain.into(),
+                Vec::new(),
+            ));
         }
         let mut annots = Vec::new();
         for i in 0..12u64 {
@@ -20200,6 +22709,91 @@ mod tests {
         }
     }
 
+    /// CLA-138: o teste acima cobre a rotação da vista numa página sem
+    /// `/Rotate`. Com o `/Rotate` do arquivo o clique tem de cair no glifo que
+    /// o usuário vê — e o ponto vem da tinta do bitmap renderizado, nunca de
+    /// `display_rect`, senão o teste concorda consigo mesmo.
+    #[test]
+    fn click_on_native_rotated_page_selects_the_glyph_under_the_cursor() {
+        for rotate in [0, 90, 180, 270] {
+            let path = std::env::temp_dir().join(format!(
+                "tsuro-cla138-native-{rotate}-{}.pdf",
+                std::process::id()
+            ));
+            std::fs::write(&path, crate::engine::synthetic_rotated_text_pdf(rotate))
+                .expect("pdf do teste");
+            let bytes = std::fs::read(&path).expect("ler pdf");
+            let _ = std::fs::remove_file(&path);
+            let Some(mut ready) =
+                Document::from_bytes(OpenSource::Path(path), Arc::from(bytes.as_slice())).ok()
+            else {
+                return; // sem Pdfium ao lado do binário de teste
+            };
+            let page = PageNo::first();
+            ready.viewport = Viewport {
+                width: 900.0,
+                height: 700.0,
+            };
+            ready.zoom = Zoom::Page;
+            ready.visible = page;
+            if ready
+                .pages
+                .text
+                .get(page.index() as usize)
+                .is_none_or(Option::is_none)
+            {
+                let Ok(PageData { text, .. }) = ready.engine.page_data(page) else {
+                    return;
+                };
+                ready.pages.text[page.index() as usize] = Some(text);
+            }
+            let media = ready.media(page);
+            let mut session = Session::Ready(Tabs::single(ready));
+            for step in 0..4u8 {
+                if step > 0 {
+                    apply(&mut session, Message::RotateView);
+                }
+                let Session::Ready(ready) = &session else {
+                    panic!("expected Ready");
+                };
+                assert_eq!(ready.view_rotation, step);
+                let surface = ready
+                    .engine
+                    .render(page, Scale::from_factor(1.0), step)
+                    .expect("render");
+                let ink = crate::engine::ink_bounds(&surface.bitmap)
+                    .unwrap_or_else(|| panic!("/Rotate {rotate}: bitmap sem tinta"));
+                let at = [(ink.0 + ink.2) / 2.0, (ink.1 + ink.3) / 2.0];
+                let (dw, dh) = (surface.bitmap.width as f32, surface.bitmap.height as f32);
+                let page_pt = page_pt_at(at, media, step, dw, dh);
+                apply(
+                    &mut session,
+                    Message::PointerDown {
+                        page,
+                        page_pt,
+                        sheet: [0.0, 0.0],
+                    },
+                );
+                let Session::Ready(ready) = &session else {
+                    panic!("expected Ready");
+                };
+                let (sel_page, quads) = ready.selection_quads().unwrap_or_else(|| {
+                    panic!("/Rotate {rotate} vista {step}: clique na tinta não selecionou")
+                });
+                assert_eq!(sel_page, page);
+                assert!(
+                    quads.iter().any(|q| {
+                        let [qx, qy, qw, qh] = display_rect(*q, media, step, dw, dh);
+                        (qx - 1.0..=qx + qw + 1.0).contains(&at[0])
+                            && (qy - 1.0..=qy + qh + 1.0).contains(&at[1])
+                    }),
+                    "/Rotate {rotate} vista {step}: quad pintado longe do clique"
+                );
+                apply(&mut session, Message::PointerUp { page, page_pt });
+            }
+        }
+    }
+
     #[test]
     fn rotated_render_swaps_bitmap_dims() {
         let Some(ready) = sample_ready() else {
@@ -20773,7 +23367,7 @@ mod tests {
         let bytes = std::fs::read(&path).ok()?;
         let mut ready =
             Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)).ok()?;
-        let (_, text) = ready.engine.page_data(PageNo::first()).ok()?;
+        let text = ready.engine.page_data(PageNo::first()).ok()?.text;
         ready.pages.text[0] = Some(text);
         Some(ready)
     }
@@ -20946,7 +23540,9 @@ mod tests {
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::ToggleOverflow);
         let entries = match &session {
-            Session::Ready(tabs) => tabs.menu_entries(tabs.settings.theme_pref),
+            Session::Ready(tabs) => {
+                tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
+            }
             other => panic!("esperava Ready, veio {other:?}"),
         };
         // Abre pelo grupo do Arquivo e cada linha viva tem ação.
@@ -20984,7 +23580,9 @@ mod tests {
         let mut session = Session::Ready(Tabs::single(ready));
         apply(&mut session, Message::ToggleOverflow);
         let rows = match &session {
-            Session::Ready(tabs) => Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref)),
+            Session::Ready(tabs) => {
+                Ready::menu_rows(&tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active()))
+            }
             other => panic!("esperava Ready, veio {other:?}"),
         };
         // A primeira seta cai na primeira linha viva, não no cabeçalho.
@@ -21053,7 +23651,9 @@ mod tests {
             .menu_cursor()
             .expect("cursor no rótulo");
         let lives = match &session {
-            Session::Ready(tabs) => tabs.menu_entries(tabs.settings.theme_pref),
+            Session::Ready(tabs) => {
+                tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active())
+            }
             other => panic!("esperava Ready, veio {other:?}"),
         };
         match &lives[cursor] {
@@ -21421,12 +24021,79 @@ mod tests {
     }
 
     #[test]
+    fn open_pdf_hatch_asks_before_writing_the_temp_file() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
+        let d = dialog(&session);
+        assert!(d.confirm_temp_file);
+        assert!(!d.busy, "nada é gravado antes da confirmação");
+    }
+
+    #[test]
+    fn cancelling_the_warning_writes_nothing() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
+        apply(&mut session, Message::PrintOpenPdfCancelled);
+        let d = dialog(&session);
+        assert!(!d.confirm_temp_file);
+        assert!(!d.busy);
+        assert!(d.error.is_none());
+    }
+
+    #[test]
+    fn escape_closes_only_the_temp_warning() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
+        assert!(dialog(&session).confirm_temp_file);
+        // Esc com o aviso aberto fecha só o aviso: intervalo, cópias e
+        // marcações continuam no diálogo (#145).
+        apply(&mut session, Message::ClosePrintDialog);
+        let d = dialog(&session);
+        assert!(!d.confirm_temp_file);
+        assert!(matches!(session, Session::Ready(ref ready) if ready.print_dialog.is_some()));
+    }
+
+    #[test]
+    fn a_failed_hatch_clears_the_warning_so_the_error_is_readable() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
+        assert!(dialog(&session).confirm_temp_file);
+        apply(&mut session, Message::PrintSetRangeMode(RangeMode::Custom));
+        apply(&mut session, Message::PrintSetFromInput("0".into()));
+        apply(&mut session, Message::PrintSetToInput("2".into()));
+        apply(&mut session, Message::PrintOpenPdf);
+        let d = dialog(&session);
+        assert!(!d.confirm_temp_file);
+        assert!(d.error.is_some());
+        assert!(!d.busy);
+    }
+
+    #[test]
     fn open_pdf_hatch_keeps_dialog_open() {
         let Some(mut session) = open_dialog() else {
             return;
         };
         apply(&mut session, Message::PrintOpenPdf);
-        assert!(dialog(&session).busy);
+        apply(&mut session, Message::PrintOpenPdf);
+        let d = dialog(&session);
+        assert!(d.busy);
+        assert!(!d.confirm_temp_file, "a confirmação não fica pendurada");
+    }
+
+    #[test]
+    fn the_hatch_names_where_the_temp_went() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        apply(&mut session, Message::PrintOpenPdf);
         let Session::Ready(ready) = &session else {
             panic!("expected Ready, got {session:?}");
         };
@@ -21441,6 +24108,9 @@ mod tests {
         let d = dialog(&session);
         assert!(!d.busy);
         assert!(d.error.is_none());
+        // O nome do temporário não carrega o documento: o diálogo é quem diz
+        // onde o arquivo ficou, para a instrução de apagar ter alvo (#145).
+        assert_eq!(d.opened_temp_file.as_deref(), Some("/tmp/x.pdf"));
     }
 
     #[test]
@@ -22382,7 +25052,7 @@ mod tests {
         };
         assert!(!needs_sign_warning(&analysis(Vec::new())));
         assert!(needs_sign_warning(&analysis(vec![one_signature()])));
-        assert!(!needs_sign_warning(&Signatures::unreadable(
+        assert!(needs_sign_warning(&Signatures::unreadable(
             "xref".into(),
             b"%PDF"
         )));
@@ -22390,44 +25060,769 @@ mod tests {
             "xref".into(),
             b"/Type /Sig /ByteRange [0 120 900 100]"
         )));
+        assert!(needs_sign_warning(&Signatures::Pending(
+            SignaturePresence::Indicated
+        )));
+        assert!(!needs_sign_warning(&Signatures::Pending(
+            SignaturePresence::NoneDetected
+        )));
+        assert!(needs_sign_warning(&Signatures::Pending(
+            SignaturePresence::Unavailable
+        )));
+        assert!(needs_sign_warning(&Signatures::Verifying(
+            SignaturePresence::Indicated
+        )));
+        assert!(!needs_sign_warning(&Signatures::Verifying(
+            SignaturePresence::NoneDetected
+        )));
+        assert!(needs_sign_warning(&Signatures::Verifying(
+            SignaturePresence::Unavailable
+        )));
     }
 
     #[test]
-    fn signature_gate_ignores_pdf_without_markers() {
-        assert!(!may_have_signatures(b""));
-        assert!(!may_have_signatures(b"%PDF-1.7\n<< /Type /Catalog >>"));
+    fn signature_presence_never_confirms_or_denies_from_one_signal() {
+        use crate::page::EngineError;
+        assert_eq!(
+            signature_presence(Ok(1), b"%PDF-1.7"),
+            SignaturePresence::Indicated
+        );
+        assert_eq!(
+            signature_presence(Ok(0), b"%PDF-1.7 /ByteRange [0 120 900 100]"),
+            SignaturePresence::Indicated
+        );
+        assert_eq!(
+            signature_presence(Ok(0), b"%PDF-1.7 /AcroForm << /Fields [] >> /Sig /ObjStm"),
+            SignaturePresence::NoneDetected
+        );
+        assert_eq!(
+            signature_presence(Err(EngineError("sem motor".into())), b"%PDF-1.7"),
+            SignaturePresence::Unavailable
+        );
+        assert_eq!(
+            signature_presence(
+                Err(EngineError("sem motor".into())),
+                b"%PDF-1.7 /ByteRange [0 120 900 100]"
+            ),
+            SignaturePresence::Indicated
+        );
     }
 
     #[test]
-    fn signature_gate_accepts_each_marker() {
-        assert!(may_have_signatures(b"%PDF-1.7 /ByteRange [0 120 900 100]"));
-        assert!(may_have_signatures(b"%PDF-1.7 /AcroForm << /Fields [] >>"));
-        assert!(may_have_signatures(b"%PDF-1.7 << /Type /Sig >>"));
-        assert!(may_have_signatures(b"%PDF-1.7 /ObjStm 3 0 R"));
-    }
-
-    #[test]
-    fn unsigned_pdf_without_markers_opens_with_empty_signatures() {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
-        let Ok(bytes) = std::fs::read(&path) else {
+    fn unsigned_pdf_without_markers_opens_pending_none_detected() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let Some(ready) = open_fixture("guia-folio.pdf") else {
             return;
         };
-        assert!(!may_have_signatures(&bytes), "a fixture ganhou marcador");
-        let ready = match Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)) {
-            Ok(ready) => ready,
-            // Só o motor depende da libpdfium; sem ela o resto não roda.
-            Err(OpenError::Engine(err)) if err.contains("Pdfium") => return,
-            Err(err) => panic!("o documento não abriu: {}", err.message(Lang::Pt)),
+        assert!(!has_byte_range_marker(&ready.bytes));
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(analyses_ran(), 0);
+    }
+
+    #[test]
+    fn verification_reads_original_bytes_even_after_the_file_changes_on_disk() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        let dir = std::env::temp_dir().join(format!(
+            "tsuro-verify-original-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("contrato.pdf");
+        let signed = std::fs::read(fixture_path("contrato-assinado.pdf")).unwrap();
+        std::fs::write(&path, &signed).unwrap();
+        let unsigned = std::fs::read(fixture_path("guia-folio.pdf")).unwrap();
+        // A aba nasce com os bytes assinados; o disco muda antes do pedido.
+        let Ok(ready) = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(open_ready(OpenSource::Path(path.clone()), None))
+        else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         };
-        match &ready.signatures {
-            Signatures::Read(analysis) => {
-                assert!(analysis.signatures.is_empty());
-                assert!(!analysis.has_acro_form);
-                assert_eq!(analysis.page_count_hint, Some(ready.page_count()));
-            }
-            other => panic!("esperava assinaturas lidas, veio {other:?}"),
+        std::fs::write(&path, &unsigned).unwrap();
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        match &active_ready(&session).signatures {
+            Signatures::Read(analysis) => assert_eq!(analysis.signatures.len(), 1),
+            other => panic!("esperava a assinatura dos bytes originais, veio {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_status_keeps_only_detection_failure_visible_before_verification() {
+        let mut pending = tool_ready();
+        pending.signatures = Signatures::Pending(SignaturePresence::Indicated);
+        assert!(!crate::view::focus_status(&pending));
+        pending.signatures = Signatures::Pending(SignaturePresence::NoneDetected);
+        assert!(!crate::view::focus_status(&pending));
+        pending.signatures = Signatures::Pending(SignaturePresence::Unavailable);
+        assert!(
+            crate::view::focus_status(&pending),
+            "DETECÇÃO FALHOU fica visível no foco"
+        );
+        pending.signatures = Signatures::Verifying(SignaturePresence::Indicated);
+        assert!(!crate::view::focus_status(&pending));
+        pending.signatures = Signatures::Verifying(SignaturePresence::Unavailable);
+        assert!(!crate::view::focus_status(&pending));
+        let mut verified = tool_ready();
+        verified.signatures = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: vec![one_signature()],
+        });
+        assert!(crate::view::focus_status(&verified));
+    }
+
+    #[test]
+    fn signature_badge_is_neutral_before_verification_in_both_languages() {
+        let mut ready = tool_ready();
+        let badge = |ready: &Ready, lang| {
+            crate::view::signature_badge(
+                ready,
+                crate::kiri::Tokens::for_theme(crate::kiri::Theme::Dark, lang),
+            )
+            .0
+        };
+        ready.signatures = Signatures::Pending(SignaturePresence::Indicated);
+        assert_eq!(badge(&ready, Lang::Pt), "ASSINATURA");
+        assert_eq!(badge(&ready, Lang::En), "SIGNATURE");
+        ready.signatures = Signatures::Pending(SignaturePresence::NoneDetected);
+        assert_eq!(badge(&ready, Lang::Pt), "NENHUMA DETECTADA");
+        assert_eq!(badge(&ready, Lang::En), "NONE DETECTED");
+        ready.signatures = Signatures::Pending(SignaturePresence::Unavailable);
+        assert_eq!(badge(&ready, Lang::Pt), "DETECÇÃO FALHOU");
+        assert_eq!(badge(&ready, Lang::En), "DETECTION FAILED");
+        ready.signatures = Signatures::Verifying(SignaturePresence::Indicated);
+        assert_eq!(badge(&ready, Lang::Pt), "VERIFICANDO");
+        assert_eq!(badge(&ready, Lang::En), "CHECKING");
+    }
+
+    #[test]
+    fn signature_scope_note_names_opened_file_and_excludes_session_marks() {
+        for lang in [Lang::Pt, Lang::En] {
+            let note = crate::view::signature_scope_note(lang);
+            assert_eq!(
+                note,
+                lang.pick(
+                    "Vale para o arquivo como foi aberto, sem as marcações da sessão.",
+                    "Applies to the file as it was opened, without this session's marks.",
+                )
+            );
+            assert!(note.contains(lang.pick("como foi aberto", "as it was opened")));
+            assert!(note.contains(lang.pick("marcações", "marks")));
+        }
+    }
+
+    #[test]
+    fn save_warning_copy_never_confirms_presence_before_verification() {
+        let pending = [
+            Signatures::Pending(SignaturePresence::Indicated),
+            Signatures::Verifying(SignaturePresence::Indicated),
+            Signatures::Unreadable {
+                reason: "xref".into(),
+                maybe_signed: true,
+            },
+            Signatures::Unreadable {
+                reason: "xref".into(),
+                maybe_signed: false,
+            },
+        ];
+        for lang in [Lang::Pt, Lang::En] {
+            for signatures in &pending {
+                let (title, body) = crate::view::save_warning_copy(signatures, lang);
+                assert_eq!(
+                    title,
+                    lang.pick(
+                        "Possível assinatura, ainda não verificada",
+                        "Possible signature, not verified yet"
+                    )
+                );
+                assert_eq!(
+                    body,
+                    lang.pick(
+                        "A verificação de assinaturas não foi concluída. Salvar marcações pode invalidar uma assinatura digital. Continuar?",
+                        "Signature verification has not been completed. Saving marks may invalidate a digital signature. Continue?",
+                    )
+                );
+            }
+        }
+        let verified = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: vec![one_signature()],
+        });
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) = crate::view::save_warning_copy(&verified, lang);
+            assert_eq!(title, lang.pick("Documento assinado", "Signed document"));
+            assert_eq!(
+                body,
+                lang.pick(
+                    "Salvar marcações invalida a assinatura digital. Continuar?",
+                    "Saving marks invalidates the digital signature. Continue?",
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn save_copy_warns_before_verification_when_signature_is_indicated() {
+        let _guard = lock_signature_tests();
+        let Some(mut ready) = open_fixture("contrato-assinado.pdf") else {
+            return;
+        };
+        ready.annotations.push(unsaved_mark());
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert!(
+            active_ready(&session).save_warning,
+            "o aviso de cópia vale antes da verificação"
+        );
+    }
+
+    #[test]
+    fn compressed_linked_perms_warns_only_on_save_and_cancel_keeps_indication() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-linked.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0, "abrir não consulta o vínculo /Perms");
+        assert_eq!(analyses_ran(), 0, "abrir não roda verificação");
+        ready.annotations.push(unsaved_mark());
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1, "salvar consulta o vínculo uma vez");
+        assert_eq!(analyses_ran(), 0);
+        assert!(active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) =
+                crate::view::save_warning_copy(&active_ready(&session).signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert_eq!(
+                body,
+                lang.pick(
+                    "A verificação de assinaturas não foi concluída. Salvar marcações pode invalidar uma assinatura digital. Continuar?",
+                    "Signature verification has not been completed. Saving marks may invalidate a digital signature. Continue?",
+                )
+            );
+        }
+        apply(&mut session, Message::SaveCopyCancelled);
+        assert!(!active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(
+            linked_checks(),
+            1,
+            "pedido repetido usa o indício já encontrado sem nova consulta"
+        );
+        assert_eq!(analyses_ran(), 0);
+    }
+
+    #[test]
+    fn compressed_linked_perms_warns_on_close_save_before_dialog() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-linked-close.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        ready.annotations.push(unsaved_mark());
+        let doc_gen = ready.open_gen;
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::Close);
+        assert!(matches!(&session, Session::Ready(tabs) if tabs.close_prompt()));
+        assert_eq!(linked_checks(), 0, "pedir para fechar ainda não consulta");
+        apply(&mut session, Message::CloseSave);
+        assert_eq!(linked_checks(), 1);
+        assert_eq!(analyses_ran(), 0);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(active_ready(&session).open_gen, doc_gen);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+    }
+
+    #[test]
+    fn compressed_linked_perms_warns_during_explicit_verification_without_clobbering_it() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-linked-verifying.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        ready.annotations.push(unsaved_mark());
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Verifying(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0);
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1);
+        assert!(active_ready(&session).save_warning);
+        assert!(
+            matches!(
+                active_ready(&session).signatures,
+                Signatures::Verifying(SignaturePresence::NoneDetected)
+            ),
+            "o aviso não descarta a verificação explícita em andamento"
+        );
+        let message = run_verification(active_ready(&session));
+        apply(&mut session, message);
+        assert_eq!(analyses_ran(), 1);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Read(ref analysis) if analysis.signatures.len() == 1
+        ));
+        assert_eq!(linked_checks(), 1);
+    }
+
+    #[test]
+    fn compressed_orphan_signature_does_not_warn_on_save() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-orphan.pdf"),
+            compressed_objstm_pdf(false, true),
+        ) else {
+            return;
+        };
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0);
+        assert_eq!(analyses_ran(), 0);
+        ready.annotations.push(unsaved_mark());
+        assert!(!save_copy_signature_warning(&mut ready));
+        assert_eq!(linked_checks(), 1);
+        assert_eq!(analyses_ran(), 0);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!needs_sign_warning(&ready.signatures));
+    }
+
+    #[test]
+    fn unsigned_controls_do_not_warn_on_save_query() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut guide) = open_fixture("guia-folio.pdf") else {
+            return;
+        };
+        assert!(matches!(
+            guide.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 0);
+        guide.annotations.push(unsaved_mark());
+        assert!(!save_copy_signature_warning(&mut guide));
+        assert_eq!(linked_checks(), 1);
+        assert!(guide.linked_perms_absent);
+        assert!(!save_copy_signature_warning(&mut guide));
+        assert_eq!(
+            linked_checks(),
+            1,
+            "negativo fica em cache no mesmo snapshot"
+        );
+        assert_eq!(analyses_ran(), 0);
+        assert!(matches!(
+            guide.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+
+        let Some(mut objstm) = open_bytes(
+            PathBuf::from("/tmp/tsuro-compressed-unsigned.pdf"),
+            compressed_objstm_pdf(false, false),
+        ) else {
+            return;
+        };
+        assert!(matches!(
+            objstm.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 1, "abrir o controle não consulta");
+        objstm.annotations.push(unsaved_mark());
+        assert!(!save_copy_signature_warning(&mut objstm));
+        assert_eq!(linked_checks(), 2);
+        assert!(!save_copy_signature_warning(&mut objstm));
+        assert_eq!(linked_checks(), 2);
+        assert_eq!(analyses_ran(), 0);
+    }
+
+    #[test]
+    fn reload_of_same_path_drops_negative_perms_cache_for_new_snapshot() {
+        let _guard = lock_signature_tests();
+        isolated(|| {
+            reset_analyses();
+            reset_linked_checks();
+            let Some((mut ready, dir)) = temp_copy_ready() else {
+                return;
+            };
+            let path = ready.source.path().to_path_buf();
+            let original = ready.bytes.clone();
+            assert!(matches!(
+                ready.signatures,
+                Signatures::Pending(SignaturePresence::NoneDetected)
+            ));
+            assert_eq!(linked_checks(), 0);
+            assert!(!save_copy_signature_warning(&mut ready));
+            assert_eq!(linked_checks(), 1);
+            assert!(ready.linked_perms_absent);
+
+            let linked = compressed_objstm_pdf(true, true);
+            std::fs::write(&path, &linked).expect("troca o arquivo no disco");
+            let on_disk = std::fs::read(&path).expect("lê o arquivo novo");
+            assert_ne!(on_disk.as_slice(), original.as_ref());
+            assert_eq!(
+                ready.bytes.as_ref(),
+                original.as_ref(),
+                "o snapshot da sessão continua o antigo até o reload"
+            );
+            assert!(!save_copy_signature_warning(&mut ready));
+            assert_eq!(
+                linked_checks(),
+                1,
+                "sem reload não consulta nem reparseia o disco novo"
+            );
+            assert!(ready.linked_perms_absent);
+
+            let mut session = Session::Ready(Tabs::single(ready));
+            let old_gen = active_ready(&session).open_gen;
+            let fresh = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(open_ready(OpenSource::Path(path.clone()), None))
+                .expect("reabre o mesmo caminho no reload");
+            let identity = crate::positions::file_identity(&path);
+            apply(
+                &mut session,
+                Message::Reloaded {
+                    doc_gen: old_gen,
+                    result: Ok(fresh),
+                    identity,
+                },
+            );
+            let ready = active_ready(&session);
+            assert_eq!(ready.bytes.as_ref(), linked.as_slice());
+            assert!(matches!(
+                ready.signatures,
+                Signatures::Pending(SignaturePresence::NoneDetected)
+            ));
+            assert!(
+                !ready.linked_perms_absent,
+                "o cache do snapshot antigo morre no reload"
+            );
+            assert_eq!(linked_checks(), 1, "reload em si não consulta /Perms");
+            assert_eq!(analyses_ran(), 0);
+
+            let Session::Ready(tabs) = &mut session else {
+                unreachable!()
+            };
+            tabs.active_mut().annotations.push(unsaved_mark());
+            apply(&mut session, Message::SaveCopyRequested);
+            assert!(active_ready(&session).save_warning);
+            assert_eq!(linked_checks(), 2, "o snapshot novo é consultado de novo");
+            assert!(matches!(
+                active_ready(&session).signatures,
+                Signatures::Pending(SignaturePresence::Indicated)
+            ));
+            assert!(!active_ready(&session).linked_perms_absent);
+            apply(&mut session, Message::SaveCopyCancelled);
+            apply(&mut session, Message::SaveCopyRequested);
+            assert!(active_ready(&session).save_warning);
+            assert_eq!(linked_checks(), 2, "o positivo não reparseia");
+            assert_eq!(analyses_ran(), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn linked_perms_query_failure_warns_without_claiming_absence() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut ready) = open_fixture("guia-folio.pdf") else {
+            return;
+        };
+        ready.bytes = Arc::from(&b"%PDF-1.7 truncado"[..]);
+        ready.signatures = Signatures::Pending(SignaturePresence::NoneDetected);
+        ready.annotations.push(unsaved_mark());
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1);
+        assert_eq!(analyses_ran(), 0);
+        assert!(active_ready(&session).save_warning);
+        assert!(
+            !active_ready(&session).linked_perms_absent,
+            "erro de consulta não vira negativo em cache"
+        );
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Unavailable)
+        ));
+        assert!(needs_sign_warning(&active_ready(&session).signatures));
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) =
+                crate::view::save_warning_copy(&active_ready(&session).signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert!(body.contains(lang.pick("não foi concluída", "not been completed")));
+        }
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        let ready = tabs.active_mut();
+        ready.signatures = Signatures::Pending(SignaturePresence::NoneDetected);
+        assert!(save_copy_signature_warning(ready));
+        assert_eq!(
+            linked_checks(),
+            2,
+            "estado incerto volta a consultar; erro não foi cacheado como ausência"
+        );
+        assert!(!ready.linked_perms_absent);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn linked_perms_save_warning_is_isolated_per_document() {
+        let _guard = lock_signature_tests();
+        reset_analyses();
+        reset_linked_checks();
+        let Some(mut linked) = open_bytes(
+            PathBuf::from("/tmp/tsuro-isolated-linked.pdf"),
+            compressed_objstm_pdf(true, true),
+        ) else {
+            return;
+        };
+        let Some(mut orphan) = open_bytes(
+            PathBuf::from("/tmp/tsuro-isolated-orphan.pdf"),
+            compressed_objstm_pdf(false, true),
+        ) else {
+            return;
+        };
+        linked.open_gen = 1;
+        orphan.open_gen = 2;
+        linked.annotations.push(unsaved_mark());
+        let mut tabs = Tabs::single(linked);
+        tabs.push(orphan);
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::SelectTab(0));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert_eq!(linked_checks(), 1);
+        assert!(active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+
+        // O aviso é modal: cancelar no documento vinculado não apaga o indício.
+        apply(&mut session, Message::SaveCopyCancelled);
+        assert!(!active_ready(&session).save_warning);
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+        apply(&mut session, Message::SelectTab(1));
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        assert!(!tabs.active().save_warning);
+        assert!(matches!(
+            tabs.active().signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!save_copy_signature_warning(tabs.active_mut()));
+        assert_eq!(linked_checks(), 2);
+        assert_eq!(analyses_ran(), 0);
+        assert!(matches!(
+            tabs.active().signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert!(!tabs.active().save_warning);
+        let linked_tab = tabs.docs().iter().find(|doc| doc.open_gen == 1).unwrap();
+        assert!(!linked_tab.save_warning);
+        assert!(matches!(
+            linked_tab.signatures,
+            Signatures::Pending(SignaturePresence::Indicated)
+        ));
+
+        apply(&mut session, Message::SelectTab(0));
+        apply(&mut session, Message::SaveCopyRequested);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(
+            linked_checks(),
+            2,
+            "o indício do vínculo não se perde ao consultar outra aba"
+        );
+        let Session::Ready(tabs) = &session else {
+            unreachable!()
+        };
+        let orphan_tab = tabs.docs().iter().find(|doc| doc.open_gen == 2).unwrap();
+        assert!(!orphan_tab.save_warning);
+        assert!(matches!(
+            orphan_tab.signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        assert_eq!(linked_checks(), 2);
+        assert_eq!(analyses_ran(), 0);
+    }
+
+    #[test]
+    fn late_verification_is_discarded_after_close_and_reopen() {
+        let _guard = lock_signature_tests();
+        let Some(mut ready) = open_fixture("contrato-assinado.pdf") else {
+            return;
+        };
+        ready.open_gen = 1;
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::VerifySignatures);
+        let old_gen = active_ready(&session).open_gen;
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Verifying(_)
+        ));
+        // Fecha tudo: a resposta antiga não ressuscita o documento.
+        apply(&mut session, Message::Close);
+        apply(
+            &mut session,
+            Message::SignaturesVerified {
+                doc_gen: old_gen,
+                result: Ok(PdfAnalysis {
+                    page_count_hint: Some(1),
+                    has_acro_form: false,
+                    signatures: vec![one_signature()],
+                }),
+            },
+        );
+        assert!(matches!(session, Session::Empty(_)));
+
+        // Reabre: a geração nova não recebe a resposta da anterior.
+        let Some(mut fresh) = open_fixture("contrato-assinado.pdf") else {
+            return;
+        };
+        fresh.open_gen = old_gen + 1;
+        let mut session = Session::Ready(Tabs::single(fresh));
+        apply(&mut session, Message::VerifySignatures);
+        apply(
+            &mut session,
+            Message::SignaturesVerified {
+                doc_gen: old_gen,
+                result: Ok(PdfAnalysis {
+                    page_count_hint: Some(1),
+                    has_acro_form: false,
+                    signatures: vec![one_signature()],
+                }),
+            },
+        );
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Verifying(SignaturePresence::Indicated)
+        ));
+    }
+
+    #[test]
+    fn verification_result_lands_on_its_own_tab_after_switch() {
+        let _guard = lock_signature_tests();
+        let Some(mut signed) = open_fixture("contrato-assinado.pdf") else {
+            return;
+        };
+        signed.open_gen = 1;
+        let Some(mut unsigned) = open_fixture("guia-folio.pdf") else {
+            return;
+        };
+        unsigned.open_gen = 2;
+        let mut tabs = Tabs::single(signed);
+        tabs.push(unsigned);
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::SelectTab(0));
+        apply(&mut session, Message::VerifySignatures);
+        let signed_gen = active_ready(&session).open_gen;
+        apply(&mut session, Message::SelectTab(1));
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        let result = analyze_pdf(&std::fs::read(fixture_path("contrato-assinado.pdf")).unwrap())
+            .expect("verificador lê o contrato");
+        apply(
+            &mut session,
+            Message::SignaturesVerified {
+                doc_gen: signed_gen,
+                result: Ok(result),
+            },
+        );
+        assert!(matches!(
+            active_ready(&session).signatures,
+            Signatures::Pending(SignaturePresence::NoneDetected)
+        ));
+        let Session::Ready(tabs) = &session else {
+            unreachable!()
+        };
+        let signed_tab = tabs.docs().iter().find(|doc| doc.open_gen == signed_gen);
+        assert!(matches!(
+            signed_tab.map(|doc| &doc.signatures),
+            Some(Signatures::Read(analysis)) if analysis.signatures.len() == 1
+        ));
     }
 
     #[test]
@@ -23270,17 +26665,14 @@ mod tests {
             Message::PageData {
                 page: stale_page,
                 doc_gen: old_gen,
-                result: Ok((
-                    MediaBox {
+                result: Ok(PageData {
+                    media: MediaBox {
                         width: 1.0,
                         height: 1.0,
                     },
-                    TextLayer {
-                        page: stale_page,
-                        plain: "velho".into(),
-                        glyphs: Vec::new(),
-                    },
-                )),
+                    text: TextLayer::new(stale_page, "velho".into(), Vec::new()),
+                    links: Vec::new(),
+                }),
             },
         );
         let doc = active_ready(&session);
@@ -23321,6 +26713,30 @@ mod tests {
         palette.selected = Some(index);
     }
 
+    /// Roda a ação pela paleta como o leitor faz: abre, digita o nome que a
+    /// linha mostra e confirma. Nenhum campo interno é escrito, e a query
+    /// estreita a lista até a ação pretendida ser a selecionada.
+    fn confirm_palette_action(session: &mut Session, id: PaletteAction) {
+        let title = match PaletteItem::action(id, Lang::Pt, false) {
+            PaletteItem::Action { title, .. } => title,
+            other => panic!("esperava Action, veio {other:?}"),
+        };
+        apply(session, Message::OpenPalette);
+        apply(session, Message::PaletteQuery(title.to_owned()));
+        let Session::Ready(tabs) = &*session else {
+            panic!("esperava Ready");
+        };
+        assert_eq!(
+            tabs.palette()
+                .expect("paleta aberta")
+                .selected_item()
+                .map(PaletteItem::title),
+            Some(std::borrow::Cow::Borrowed(title)),
+            "{id:?}: a query não isolou a linha da ação"
+        );
+        apply(session, Message::PaletteConfirm);
+    }
+
     #[test]
     fn palette_query_resets_selection_via_retarget() {
         let mut palette = PaletteState::fresh(PaletteContext::default());
@@ -23330,8 +26746,8 @@ mod tests {
             palette_hit(2, "c"),
         ];
         palette.selected = Some(2);
-        palette.set_query("foo".into());
-        assert_eq!(palette.query(), "foo");
+        palette.set_query("xyzzy".into());
+        assert_eq!(palette.query(), "xyzzy");
         assert!(palette.items().is_empty());
         assert_eq!(palette.selected(), None);
         assert!(palette.selected_item().is_none());
@@ -23340,8 +26756,8 @@ mod tests {
     #[test]
     fn palette_move_wraps_and_noops_when_empty() {
         let mut palette = PaletteState::fresh(PaletteContext::default());
-        // "foo" não casa nada: lista vazia, move é no-op.
-        palette.set_query("foo".into());
+        // "xyzzy" não casa nada: lista vazia, move é no-op.
+        palette.set_query("xyzzy".into());
         palette.move_by(1);
         palette.move_by(-1);
         assert_eq!(palette.selected(), None);
@@ -23366,6 +26782,7 @@ mod tests {
             id: PaletteAction::ZoomIn,
             title: "Aumentar zoom",
             hint: Some("Ctrl++"),
+            blocked: false,
         };
         assert_eq!(action.title(), "Aumentar zoom");
         assert_eq!(action.subtitle(), Some("Ctrl++"));
@@ -23400,11 +26817,23 @@ mod tests {
     fn bookmark_palette_row_titles_from_its_label() {
         let item = PaletteItem::BookmarkHit {
             page: PageNo::from_index(4),
+            note: None,
             label: "Marcador · 5".into(),
         };
         assert_eq!(item.title(), "Marcador · 5", "sem nota, a linha tem título");
         assert_eq!(item.subtitle(), None, "o rótulo não se repete embaixo");
         assert_eq!(item.icon(), "pages");
+
+        // Com nota (#221) a nota é o título e o rótulo desce para a 2ª linha:
+        // a linha nunca fica vazia e nunca perde a página.
+        let item = PaletteItem::BookmarkHit {
+            page: PageNo::from_index(4),
+            note: Some("Revisar o capítulo 2".into()),
+            label: "Marcador · 5".into(),
+        };
+        assert_eq!(item.title(), "Revisar o capítulo 2");
+        assert_eq!(item.subtitle(), Some("Marcador · 5"));
+        assert!(item.has_sub_line());
     }
 
     #[test]
@@ -23426,6 +26855,501 @@ mod tests {
         });
         assert!(store.is_dir(), "o store não virou arquivo");
         let _ = std::fs::remove_dir(&store);
+    }
+
+    /// #221: o leitor cria a nota, ela persiste e volta na reabertura; depois a
+    /// mesma página é editada e a nota nova é a que volta do disco.
+    #[test]
+    fn bookmark_note_is_created_edited_and_survives_reopen() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-session",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            {
+                let doc = active_ready(&session);
+                let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+                assert_eq!(draft.page, doc.visible);
+                assert!(!draft.existed, "a página ainda não tinha marcador");
+                assert_eq!(draft.text, "", "sem nota, o campo abre vazio");
+            }
+
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("Rever o anexo".into()),
+            );
+            apply(&mut session, Message::BookmarkNoteSave);
+            {
+                let doc = active_ready(&session);
+                assert!(doc.bookmark_note.is_none(), "salvar fecha o editor");
+                assert_eq!(doc.bookmarks.len(), 1);
+                assert_eq!(doc.bookmarks[0].note.as_deref(), Some("Rever o anexo"));
+                let status = doc.save_status.clone().unwrap_or_default();
+                assert!(status.contains("Nota do marcador salva"), "{status}");
+            }
+
+            // Reabrir o mesmo arquivo: a nota vem do store, com a página.
+            let Some(reopened) = sample_ready() else {
+                return;
+            };
+            assert_eq!(reopened.source.path(), path);
+            assert_eq!(reopened.bookmarks.len(), 1, "o marcador voltou");
+            assert_eq!(reopened.bookmarks[0].note.as_deref(), Some("Rever o anexo"));
+
+            // Editar: o editor abre com a nota atual e a substitui.
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::EditBookmarkNote);
+            {
+                let doc = active_ready(&session);
+                let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+                assert!(draft.existed, "a página já tinha marcador");
+                assert_eq!(draft.text, "Rever o anexo");
+            }
+            apply(&mut session, Message::BookmarkNoteChanged("Anexo 2".into()));
+            apply(&mut session, Message::BookmarkNoteSave);
+            {
+                let doc = active_ready(&session);
+                assert_eq!(doc.bookmarks[0].note.as_deref(), Some("Anexo 2"));
+            }
+            let back = crate::bookmarks::read_bookmarks().unwrap();
+            let found = crate::bookmarks::find_bookmarks(&back, &path);
+            assert_eq!(found.len(), 1, "editar não duplica o marcador");
+            assert_eq!(found[0].note.as_deref(), Some("Anexo 2"));
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: o editor lê o store na hora de abrir, não o cache da abertura do
+    /// documento — outra instância que grave no meio aparece no campo.
+    #[test]
+    fn bookmark_note_opens_with_the_note_another_instance_wrote() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-other", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            // Outra instância grava entre a abertura e o clique no comando.
+            let written = crate::bookmarks::set_note(
+                crate::bookmarks::read_bookmarks().unwrap(),
+                path.clone(),
+                page,
+                Some("do disco".into()),
+                identity,
+            );
+            crate::bookmarks::save_bookmarks(&written).unwrap();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            let doc = active_ready(&session);
+            let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+            assert_eq!(draft.text, "do disco");
+            assert!(draft.existed, "o marcador já existia no store");
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: a nota salva na página 2 volta depois de reabrir o arquivo, e
+    /// ativar a linha da paleta leva à página exata dela — o índice do store
+    /// é físico (base 0), o rótulo da linha é `Marcador · 2` (base 1).
+    #[test]
+    fn bookmark_note_row_reopens_and_jumps_back_to_its_page() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-row", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            ready.visible = PageNo::from_index(1);
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("Revisar o anexo".into()),
+            );
+            apply(&mut session, Message::BookmarkNoteSave);
+            let raw = std::fs::read_to_string(&store).unwrap();
+            assert_eq!(raw.lines().count(), 1, "uma linha só: {raw:?}");
+            assert!(raw.starts_with("1\tRevisar o anexo\t"), "{raw:?}");
+
+            // Reabrir: o marcador volta na página 2, com a nota.
+            let Some(reopened) = sample_ready() else {
+                return;
+            };
+            assert_eq!(reopened.visible, PageNo::first(), "o doc abre na 1");
+            assert_eq!(reopened.bookmarks.len(), 1);
+            assert_eq!(reopened.bookmarks[0].page, PageNo::from_index(1));
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::PaletteQuery("Revisar".into()));
+            if let Session::Ready(tabs) = &mut session {
+                let palette = tabs.palette.as_mut().expect("paleta aberta");
+                let row = palette
+                    .items
+                    .iter()
+                    .find(|item| matches!(item, PaletteItem::BookmarkHit { .. }))
+                    .expect("linha do marcador na paleta");
+                assert_eq!(row.title(), "Revisar o anexo");
+                assert_eq!(row.subtitle(), Some("Marcador · 2"));
+                let index = palette
+                    .items
+                    .iter()
+                    .position(|item| matches!(item, PaletteItem::BookmarkHit { .. }))
+                    .unwrap();
+                palette.selected = Some(index);
+            }
+            apply(&mut session, Message::PaletteConfirm);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert!(!tabs.palette_open());
+                    assert_eq!(tabs.visible, PageNo::from_index(1), "voltou à página 2");
+                }
+                other => panic!("esperava Ready, veio {other:?}"),
+            }
+            assert!(path.exists());
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: nota do marcador no campo é trabalho não salvo: fechar pede
+    /// confirmação (`CloseAsk`) em vez de jogar o texto fora, como o rascunho
+    /// de nota da seleção já fazia.
+    #[test]
+    fn close_with_bookmark_note_draft_asks() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-modal", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("ainda digitando".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert_eq!(tabs.close_ask, Some(CloseTarget::Document));
+                    let draft = tabs
+                        .bookmark_note
+                        .as_ref()
+                        .expect("o editor continua aberto");
+                    assert_eq!(draft.text, "ainda digitando");
+                }
+                other => panic!("nota digitada pede confirmação, veio {other:?}"),
+            }
+            apply(&mut session, Message::CloseCancel);
+            let doc = active_ready(&session);
+            assert!(doc.bookmark_note.is_some());
+            assert_eq!(
+                doc.bookmark_note.as_ref().unwrap().text,
+                "ainda digitando",
+                "cancelar não mexe no texto"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: a comparação de "mudou algo" usa a página do rascunho, não a
+    /// visível — o leitor pode navegar com o editor aberto, e a nota guardada
+    /// de outra página não pode fazer o editor intocado parecer sujo.
+    #[test]
+    fn untouched_note_stays_clean_after_navigating_away() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-navigated",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut entries = crate::bookmarks::read_bookmarks().unwrap();
+            for (index, note) in [(0u32, "primeira"), (1, "segunda")] {
+                entries = crate::bookmarks::set_note(
+                    entries,
+                    path.clone(),
+                    PageNo::from_index(index),
+                    Some(note.to_string()),
+                    identity,
+                );
+            }
+            crate::bookmarks::save_bookmarks(&entries).unwrap();
+            ready.visible = PageNo::first();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            {
+                let doc = active_ready(&session);
+                let draft = doc.bookmark_note.as_ref().expect("editor aberto");
+                assert_eq!(draft.page, PageNo::first());
+                assert_eq!(draft.text, "primeira");
+            }
+            // O leitor rola para a página 2 com o editor aberto: o rascunho
+            // continua sendo o da página 1.
+            apply(&mut session, Message::Nav(NavCmd::Next));
+            assert_eq!(active_ready(&session).visible, PageNo::from_index(1));
+            apply(&mut session, Message::CloseTabActive);
+            assert!(
+                matches!(session, Session::Empty(_)),
+                "nota intocada da página 1 continua limpa com a página 2 na tela"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: abrir o editor e fechar sem digitar não é trabalho não salvo —
+    /// nada mudou em relação ao que está no store, então o documento fecha.
+    #[test]
+    fn opening_the_note_editor_without_typing_closes_the_document() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-clean", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            assert!(matches!(&session, Session::Ready(tabs) if tabs.bookmark_note.is_some()));
+            apply(&mut session, Message::CloseTabActive);
+            assert!(
+                matches!(session, Session::Empty(_)),
+                "editor intocado não pode pedir confirmação"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: reescrever a mesma nota que já está no disco também não conta
+    /// como mudança.
+    #[test]
+    fn unchanged_note_closes_without_asking() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        let identity = crate::positions::file_identity(&path).expect("fixture tem identidade");
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-same", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let written = crate::bookmarks::set_note(
+                crate::bookmarks::read_bookmarks().unwrap(),
+                path.clone(),
+                page,
+                Some("revisar o anexo".into()),
+                identity,
+            );
+            crate::bookmarks::save_bookmarks(&written).unwrap();
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("  revisar o anexo  ".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            assert!(
+                matches!(session, Session::Empty(_)),
+                "nota igual ao disco, só com espaço a mais, não pergunta"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: "Salvar" no aviso de fechar grava a nota do marcador e fecha —
+    /// e um segundo Salvar não repete a gravação nem diz "Nada para salvar".
+    #[test]
+    fn close_save_writes_the_bookmark_note_and_closes() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        let store =
+            std::env::temp_dir().join(format!("tsuro-bookmarks-note-{}-save", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("anotar no fechamento".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            apply(&mut session, Message::CloseSave);
+            assert!(matches!(session, Session::Empty(_)), "Salvar fecha");
+            let back = crate::bookmarks::read_bookmarks().unwrap();
+            let found = crate::bookmarks::find_bookmarks(&back, &path);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].page, page);
+            assert_eq!(found[0].note.as_deref(), Some("anotar no fechamento"));
+            apply(&mut session, Message::CloseSave);
+            assert!(matches!(session, Session::Empty(_)));
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: com marcação e nota juntas, o Salvar do aviso grava a nota antes
+    /// de abrir o diálogo de cópia marcada; cancelar o diálogo não a perde.
+    #[test]
+    fn close_save_writes_the_note_before_the_markup_dialog() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let page = ready.visible;
+        ready.annotations.push(unsaved_mark());
+        // Documento assinado: o Salvar para no aviso de assinatura, antes do
+        // diálogo de arquivo (que não abre fora de uma janela real).
+        ready.signatures = Signatures::Read(PdfAnalysis {
+            page_count_hint: Some(1),
+            has_acro_form: false,
+            signatures: vec![one_signature()],
+        });
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-markup",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("antes do diálogo".into()),
+            );
+            apply(&mut session, Message::CloseTabActive);
+            apply(&mut session, Message::CloseSave);
+            let back = crate::bookmarks::read_bookmarks().unwrap();
+            let found = crate::bookmarks::find_bookmarks(&back, &path);
+            assert_eq!(
+                found.first().and_then(|b| b.note.as_deref()),
+                Some("antes do diálogo"),
+                "a nota já está no store antes do diálogo"
+            );
+            assert_eq!(found[0].page, page);
+            match &session {
+                Session::Ready(tabs) => {
+                    assert!(tabs.marks_dirty(), "a marcação ainda espera o Salvar");
+                    assert!(tabs.save_warning, "o aviso de assinatura segura o Salvar");
+                    assert_eq!(tabs.close_ask, Some(CloseTarget::Document));
+                    assert!(tabs.bookmark_note.is_none(), "a nota já foi gravada");
+                }
+                other => panic!("esperava o documento aberto, veio {other:?}"),
+            }
+        });
+        let _ = std::fs::remove_file(&store);
+    }
+
+    /// #221: falha ao gravar não pode fechar o editor nem dizer que guardou.
+    #[test]
+    fn bookmark_note_unreadable_store_keeps_the_draft_and_reports() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-broken",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        let _ = std::fs::remove_dir(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("rascunho".into()),
+            );
+            // O store vira diretório: gravar ali falha de verdade.
+            std::fs::create_dir_all(&store).unwrap();
+            apply(&mut session, Message::BookmarkNoteSave);
+            let doc = active_ready(&session);
+            let draft = doc
+                .bookmark_note
+                .as_ref()
+                .expect("editor continua aberto com o texto");
+            assert_eq!(draft.text, "rascunho");
+            assert!(doc.bookmarks.is_empty());
+            let status = doc.save_status.clone().unwrap_or_default();
+            assert!(status.contains("Erro ao ler marcador"), "{status}");
+            assert!(
+                !status.contains("salva"),
+                "sem gravação não há promessa de salvamento: {status}"
+            );
+        });
+        let _ = std::fs::remove_dir(&store);
+    }
+
+    /// Store legível e gravação impossível: a leitura passa, quem falha é
+    /// `save_bookmarks`. O editor continua aberto com o texto digitado, o
+    /// status diz que não gravou e o arquivo fica intacto.
+    #[cfg(unix)]
+    #[test]
+    fn bookmark_note_write_failure_keeps_the_draft_and_reports() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-readonly",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("bookmarks");
+        std::fs::write(&store, "").unwrap();
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(
+                &mut session,
+                Message::BookmarkNoteChanged("rascunho".into()),
+            );
+            let open = std::fs::metadata(&dir).unwrap().permissions();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // Raiz ignora o bit de escrita do dono: sem como forçar a falha.
+            let forced = std::fs::write(dir.join("probe"), b"x").is_err();
+            let _ = std::fs::remove_file(dir.join("probe"));
+            if !forced {
+                std::fs::set_permissions(&dir, open).unwrap();
+                return;
+            }
+            apply(&mut session, Message::BookmarkNoteSave);
+            std::fs::set_permissions(&dir, open).unwrap();
+            let doc = active_ready(&session);
+            let draft = doc
+                .bookmark_note
+                .as_ref()
+                .expect("editor continua aberto com o texto");
+            assert_eq!(draft.text, "rascunho");
+            assert!(doc.bookmarks.is_empty());
+            let status = doc.save_status.clone().unwrap_or_default();
+            assert!(status.contains("Erro ao salvar nota"), "{status}");
+            assert!(
+                !status.contains("Nota do marcador salva"),
+                "sem gravação não há promessa de salvamento: {status}"
+            );
+            assert_eq!(std::fs::read_to_string(&store).unwrap(), "", "nada gravado");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -23627,11 +27551,11 @@ mod tests {
     }
 
     #[test]
-    fn catalog_all_twelve_titles() {
+    fn catalog_actions_are_all_discoverable() {
         use std::collections::HashSet;
         let titles: HashSet<&str> = PaletteAction::ALL
             .iter()
-            .map(|id| match PaletteItem::action(*id, Lang::Pt) {
+            .map(|id| match PaletteItem::action(*id, Lang::Pt, false) {
                 PaletteItem::Action { title, .. } => title,
                 other => panic!("esperava Action, veio {other:?}"),
             })
@@ -23649,37 +27573,16 @@ mod tests {
                 "Painel de páginas",
                 "Buscar no documento",
                 "Alternar marcador",
+                "Nota do marcador…",
                 "Marcações nesta página",
                 "Marcações em todos os PDFs abertos",
+                "Alternar ferramenta",
+                "Modo foco",
             ])
         );
-        assert_eq!(PaletteAction::ALL.len(), 12);
-        for id in PaletteAction::ALL {
-            match PaletteItem::action(id, Lang::Pt) {
-                PaletteItem::Action { id: got, hint, .. } => {
-                    assert_eq!(got, id);
-                    let expect = match id {
-                        PaletteAction::OpenFile => shortcut_hint(&Message::PickFile),
-                        PaletteAction::GoToPage => Some("Digite o número"),
-                        PaletteAction::ZoomIn => Some("+"),
-                        PaletteAction::ZoomOut => Some("-"),
-                        PaletteAction::RotateView => Some("R"),
-                        PaletteAction::OpenPrintDialog => shortcut_hint(&Message::OpenPrintDialog),
-                        PaletteAction::SaveCopyRequested => {
-                            shortcut_hint(&Message::SaveCopyRequested)
-                        }
-                        PaletteAction::TogglePages => None,
-                        PaletteAction::FocusSearch => shortcut_hint(&Message::FocusSearch),
-                        PaletteAction::ToggleBookmark => None,
-                        PaletteAction::FindAnnotsPage | PaletteAction::FindAnnotsDocs => {
-                            Some("Escopo de marcações")
-                        }
-                    };
-                    assert_eq!(hint, expect, "{id:?}");
-                }
-                other => panic!("esperava Action, veio {other:?}"),
-            }
-        }
+        assert_eq!(PaletteAction::ALL.len(), 15);
+        // Toda ação registrada entra na lista — descoberta não depende de
+        // uma segunda tabela — e carrega uma segunda linha útil.
         let mut palette = PaletteState::fresh(PaletteContext::default());
         let refreshed: HashSet<String> = palette
             .items()
@@ -23694,6 +27597,582 @@ mod tests {
             .map(|item| item.title().into_owned())
             .collect();
         assert_eq!(again, titles.iter().map(|t| t.to_string()).collect());
+        // Rótulo não vazio nos dois idiomas; a tecla na segunda linha é
+        // provada contra o handler em
+        // `palette_shortcut_hints_match_keyboard_dispatch`, não contra o
+        // próprio registro (que a produziria por construção).
+        for id in PaletteAction::ALL {
+            for lang in [Lang::Pt, Lang::En] {
+                let item = PaletteItem::action(id, lang, false);
+                assert!(
+                    !item.title().trim().is_empty(),
+                    "{id:?} sem título em {lang:?}"
+                );
+            }
+        }
+    }
+
+    /// Identidade do comando para comparação: `Message` não é `PartialEq` e
+    /// o `Debug` distingue também a carga (`Nav(Next)` × `Nav(Previous)`).
+    fn command_tag(msg: &Message) -> String {
+        format!("{msg:?}")
+    }
+
+    /// Converte o rótulo da paleta ("Cmd+P", "+", "R") no evento que o
+    /// teclado entregaria nesta plataforma.
+    fn shortcut_event(hint: &str) -> (Key, iced::keyboard::Modifiers) {
+        use iced::keyboard::Modifiers;
+        let (prefix, cmd) = if cfg!(target_os = "macos") {
+            ("Cmd+", Modifiers::LOGO)
+        } else {
+            ("Ctrl+", Modifiers::CTRL)
+        };
+        match hint.strip_prefix(prefix) {
+            Some(rest) => (Key::Character(rest.to_lowercase().into()), cmd),
+            // "+" e "-" chegam sem modificador (o "+" traz Shift no teclado
+            // real, mas o handler aceita o glifo cru).
+            None => (
+                Key::Character(hint.to_lowercase().into()),
+                Modifiers::empty(),
+            ),
+        }
+    }
+
+    /// Rótulo do atalho na paleta × execução real: a tecla que o rótulo
+    /// promete é entregue ao handler de verdade, que devolve o comando da
+    /// mesma ação. Um não deriva do outro: o rótulo descreve a plataforma
+    /// corrente e o handler decide.
+    #[test]
+    fn palette_shortcut_hints_match_keyboard_dispatch() {
+        use iced::event::Status;
+        let mut proven = 0;
+        for id in PaletteAction::ALL {
+            let Some(hint) = id.shortcut() else {
+                continue;
+            };
+            let (key, modifiers) = shortcut_event(hint);
+            let dispatched = keyboard_message(key, modifiers, Status::Ignored);
+            assert!(
+                id.message().is_some(),
+                "{id:?} promete {hint:?} sem comando para despachar"
+            );
+            assert_eq!(
+                dispatched.as_ref().map(command_tag),
+                id.message().as_ref().map(command_tag),
+                "{id:?}: rótulo {hint:?} não é o atalho que roda"
+            );
+            proven += 1;
+        }
+        assert!(proven >= 4, "poucos atalhos provados na paleta: {proven}");
+        // Teclas de uma letra: a expectativa vem do handler, não do registro,
+        // então trocar a ação por outra (ToggleTool → TogglePages) quebra.
+        for (ch, id) in [
+            ("r", PaletteAction::RotateView),
+            ("t", PaletteAction::ToggleTool),
+            ("+", PaletteAction::ZoomIn),
+            ("-", PaletteAction::ZoomOut),
+        ] {
+            let msg = keyboard_message(
+                Key::Character(ch.into()),
+                iced::keyboard::Modifiers::empty(),
+                Status::Ignored,
+            )
+            .unwrap_or_else(|| panic!("{ch:?} não mapeia"));
+            assert_eq!(
+                id.message().as_ref().map(command_tag),
+                Some(command_tag(&msg)),
+                "{ch:?} não despacha {id:?}"
+            );
+            let row = PaletteItem::action(id, Lang::Pt, false);
+            assert_eq!(
+                row.subtitle().map(str::to_lowercase),
+                Some(ch.to_string()),
+                "{id:?} não mostra {ch:?}"
+            );
+        }
+    }
+
+    /// Atalho e paleta são o mesmo comando: os dois caminhos chegam ao mesmo
+    /// estado do leitor (não só ao mesmo `Message`).
+    #[test]
+    fn palette_and_shortcut_reach_the_same_state() {
+        use iced::event::Status;
+        let probed = [
+            PaletteAction::ZoomIn,
+            PaletteAction::ZoomOut,
+            PaletteAction::RotateView,
+            PaletteAction::ToggleTool,
+            PaletteAction::ToggleFocusMode,
+        ];
+        isolated(|| {
+            for id in probed {
+                let Some(fresh) = sample_ready() else {
+                    return;
+                };
+                let hint = id.shortcut().expect("ação com atalho");
+                let (key, modifiers) = shortcut_event(hint);
+                let msg = keyboard_message(key, modifiers, Status::Ignored)
+                    .unwrap_or_else(|| panic!("{id:?}: {hint:?} não mapeia"));
+                let mut by_key = Session::Ready(Tabs::single(fresh));
+                apply(&mut by_key, msg);
+                let Some(fresh) = sample_ready() else {
+                    return;
+                };
+                let mut by_palette = Session::Ready(Tabs::single(fresh));
+                confirm_palette_action(&mut by_palette, id);
+                assert_eq!(
+                    palette_state(&by_key),
+                    palette_state(&by_palette),
+                    "{id:?}: paleta e {hint:?} divergem"
+                );
+            }
+            // Ação sem atalho também despacha pela paleta, e cada uma mexe no
+            // seu campo: trocar uma pela outra (Painel de páginas ↔ Alternar
+            // marcador) muda o campo errado e quebra aqui.
+            let Some(fresh) = sample_ready() else {
+                return;
+            };
+            let base = palette_state(&Session::Ready(Tabs::single(fresh)));
+            let run = |id: PaletteAction| -> (f32, u8, String, bool, usize, bool) {
+                let Some(fresh) = sample_ready() else {
+                    return base.clone();
+                };
+                let mut session = Session::Ready(Tabs::single(fresh));
+                confirm_palette_action(&mut session, id);
+                palette_state(&session)
+            };
+            let pages = run(PaletteAction::TogglePages);
+            assert!(pages.3 && !base.3, "Painel de páginas abre o painel");
+            assert_eq!(pages.4, base.4, "Painel de páginas não mexe em marcador");
+            let bookmark = run(PaletteAction::ToggleBookmark);
+            assert_eq!(bookmark.4, base.4 + 1, "Alternar marcador cria o marcador");
+            assert_eq!(bookmark.3, base.3, "Alternar marcador não abre o painel");
+        });
+    }
+
+    /// Com o Início na tela, os comandos de documento ficam barrados no
+    /// router — inclusive os dois que só a paleta oferece, que de outro modo
+    /// editariam o documento escondido.
+    #[test]
+    fn palette_document_actions_follow_the_router_guard() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::GoHome);
+            apply(&mut session, Message::TogglePages);
+            apply(&mut session, Message::ToggleBookmark);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            let doc = tabs.active();
+            assert!(!doc.pages_open, "painel não abre com o Início na tela");
+            assert!(doc.bookmarks.is_empty(), "marcador não nasce escondido");
+            // O modo foco não tem guarda própria no handler — `set_focus`
+            // já recusa o Início —, então quem carrega a disponibilidade é o
+            // router: sem `Message::ToggleFocusMode` em
+            // `acts_on_active_document` a linha seguiria despachável aqui e o
+            // Enter fecharia a paleta.
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::PaletteQuery("Modo foco".into()));
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            let row = tabs
+                .home()
+                .and_then(|home| home.palette.as_ref())
+                .expect("paleta do Início aberta")
+                .selected_item()
+                .expect("linha do modo foco");
+            assert_eq!(row.title(), "Modo foco");
+            assert!(row.blocked(), "no Início a linha espera um documento");
+            apply(&mut session, Message::PaletteConfirm);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            assert!(
+                tabs.home().is_some_and(|home| home.palette.is_some()),
+                "comando de documento não despacha no Início"
+            );
+        });
+    }
+
+    /// O modo foco é comando de documento como a linha do ⋯: rótulo nos dois
+    /// idiomas, tecla F e, sem PDF aberto, barrado em vez de no-op.
+    #[test]
+    fn palette_offers_focus_mode_like_the_menu() {
+        let id = PaletteAction::ToggleFocusMode;
+        for (lang, title) in [(Lang::Pt, "Modo foco"), (Lang::En, "Focus mode")] {
+            let item = PaletteItem::action(id, lang, false);
+            assert_eq!(item.title(), title, "{lang:?}");
+            assert_eq!(item.subtitle(), Some("F"), "{lang:?} não mostra a tecla");
+            assert!(!item.blocked(), "{lang:?}: com documento na tela vale");
+        }
+        let home = PaletteItem::action(id, Lang::Pt, true);
+        assert!(home.blocked(), "sem PDF a linha é descoberta, não despacho");
+        isolated(|| {
+            let Some(fresh) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(fresh));
+            confirm_palette_action(&mut session, id);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            assert!(tabs.focus_active(), "a paleta entra no modo foco");
+            confirm_palette_action(&mut session, id);
+            let Session::Ready(tabs) = &session else {
+                panic!("esperava Ready");
+            };
+            assert!(!tabs.focus_active(), "a segunda vez sai do modo foco");
+        });
+    }
+
+    /// O que a linha mostra como atalho é a tecla, nunca a condição que falta
+    /// nem a dica de uso: só ações com mensagem despachável têm atalho.
+    #[test]
+    fn palette_hints_do_not_pass_requirements_off_as_shortcuts() {
+        // A explicação do bloqueio é uma frase, não uma tecla: nenhuma ação
+        // bloqueada a exibe no lugar do atalho.
+        let note = PaletteAction::blocked_reason(Lang::Pt);
+        let palette = PaletteState::fresh(PaletteContext {
+            home: true,
+            ..PaletteContext::default()
+        });
+        assert_eq!(palette.blocked_note(), Some(note));
+        for item in palette.items() {
+            assert_ne!(
+                item.subtitle(),
+                Some(note),
+                "{:?} repete a condição",
+                item.title()
+            );
+        }
+        // Dica de uso (`Ir para página…`) não vira atalho de teclado.
+        let item = PaletteItem::action(PaletteAction::GoToPage, Lang::Pt, false);
+        assert_eq!(item.subtitle(), Some("Digite o número"));
+    }
+
+    /// Estado observável que os comandos globais mexem, para comparar dois
+    /// caminhos de despacho.
+    fn palette_state(session: &Session) -> (f32, u8, String, bool, usize, bool) {
+        match session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                (
+                    ready.zoom_step_factor(),
+                    ready.view_rotation,
+                    format!("{:?}", ready.tool),
+                    ready.pages_open,
+                    ready.bookmarks.len(),
+                    tabs.focus_active(),
+                )
+            }
+            other => panic!("esperava Ready, veio {other:?}"),
+        }
+    }
+
+    /// Contexto muda com a paleta aberta: o item guardado não vale mais e o
+    /// Enter revalida em vez de despachar (F-NAV-04).
+    #[test]
+    fn palette_confirm_revalidates_action_after_context_change() {
+        // Item obsoleto que ainda se diz habilitado: a lista é reconstruída
+        // com o contexto atual e o comando não roda.
+        let mut session = Session::Empty(EmptyState::default());
+        apply(&mut session, Message::OpenPalette);
+        // Único ponto que toca o estado interno: o item obsoleto não nasce de
+        // nenhum caminho de UI (o contexto só muda com a paleta fechada), e é
+        // justamente o que o Enter precisa recusar. Do resto do teste, o
+        // clique é `PaletteSelect` e a leitura são os acessores.
+        let stale = if let Session::Empty(empty) = &mut session {
+            let palette = empty.palette.as_mut().expect("paleta aberta");
+            palette.items.push(PaletteItem::Action {
+                id: PaletteAction::ZoomIn,
+                title: "Aumentar zoom",
+                hint: Some("+"),
+                blocked: false,
+            });
+            palette.items.len() - 1
+        } else {
+            panic!("esperava Empty");
+        };
+        apply(&mut session, Message::PaletteSelect(stale));
+        match &session {
+            Session::Empty(empty) => {
+                let palette = empty.palette.as_ref().expect("paleta segue aberta");
+                assert!(palette.blocked_note().is_some(), "relê o contexto atual");
+                let zoom = palette
+                    .items()
+                    .iter()
+                    .find(|item| item.title() == "Aumentar zoom")
+                    .expect("zoom na lista atualizada");
+                assert!(zoom.blocked(), "o item foi remarcado, não despachado");
+            }
+            other => panic!("esperava Empty, veio {other:?}"),
+        }
+    }
+
+    /// Paleta na tela: a do Início (vazio ou por cima das abas) ou a do
+    /// documento ativo, pelo mesmo critério do app.
+    fn shown_palette(session: &Session) -> Option<&PaletteState> {
+        match session {
+            Session::Empty(empty) => empty.palette.as_ref(),
+            Session::Ready(tabs) => match tabs.home() {
+                Some(home) => home.palette.as_ref(),
+                None => tabs.palette(),
+            },
+            _ => None,
+        }
+    }
+
+    /// Desce o cursor até `index` pela tecla, como o leitor faz.
+    fn navigate_to(session: &mut Session, index: usize) {
+        for _ in 0..index {
+            apply(session, Message::PanelKey(PanelKey::Next));
+        }
+        assert_eq!(
+            shown_palette(session).expect("paleta aberta").selected(),
+            Some(index),
+            "o cursor não chegou na linha {index}"
+        );
+    }
+
+    /// Enter numa linha que já se diz bloqueada só refoca o campo: sem
+    /// reconstruir a lista a seleção não volta para o topo e o Enter não
+    /// parece morto.
+    #[test]
+    fn palette_confirm_on_blocked_row_keeps_the_selection() {
+        // No Início vazio e sobre as abas, Enter repetido numa linha bloqueada
+        // não despacha (nem abre o seletor de arquivo) e não perde a seleção.
+        // O alvo fica fora da linha 0 de propósito: um rebuild devolveria a
+        // seleção para o topo e o teste precisa ver a diferença.
+        let blocked_at = |palette: &PaletteState| -> usize {
+            let index = palette
+                .items()
+                .iter()
+                .position(PaletteItem::blocked)
+                .expect("linha bloqueada na lista");
+            assert_ne!(index, 0, "alvo do Enter tem que estar fora do topo");
+            index
+        };
+        let mut session = Session::Empty(EmptyState::default());
+        apply(&mut session, Message::OpenPalette);
+        let target = match &session {
+            Session::Empty(empty) => blocked_at(empty.palette.as_ref().expect("paleta aberta")),
+            other => panic!("esperava Empty, veio {other:?}"),
+        };
+        // Cursor desce pela lista como o leitor faz (↑/↓), sem escrever campo.
+        navigate_to(&mut session, target);
+        for _ in 0..3 {
+            apply(&mut session, Message::PaletteConfirm);
+            match &session {
+                Session::Empty(empty) => {
+                    let palette = empty.palette.as_ref().expect("paleta segue aberta");
+                    assert!(palette.items()[target].blocked());
+                    assert_eq!(
+                        palette.selected(),
+                        Some(target),
+                        "Enter bloqueado não devolve a seleção ao topo"
+                    );
+                }
+                other => panic!("esperava Empty, veio {other:?}"),
+            }
+        }
+        isolated(|| {
+            let Some(mut ready) = sample_ready() else {
+                return;
+            };
+            ready.view_rotation = 1;
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::GoHome);
+            apply(&mut session, Message::OpenPalette);
+            let target = match &session {
+                Session::Ready(tabs) => blocked_at(
+                    tabs.home()
+                        .expect("Início aberto")
+                        .palette
+                        .as_ref()
+                        .expect("paleta aberta"),
+                ),
+                other => panic!("esperava Ready, veio {other:?}"),
+            };
+            navigate_to(&mut session, target);
+            for _ in 0..3 {
+                apply(&mut session, Message::PaletteConfirm);
+                let Session::Ready(tabs) = &session else {
+                    panic!("esperava Ready");
+                };
+                let palette = tabs
+                    .home()
+                    .expect("Início segue na tela")
+                    .palette
+                    .as_ref()
+                    .expect("paleta segue aberta");
+                assert_eq!(palette.selected(), Some(target));
+                assert_eq!(tabs.active().view_rotation, 1, "nada despachou");
+                assert!(tabs.pending_gen().is_none(), "nenhum arquivo aberto");
+            }
+        });
+    }
+
+    /// Com campo de texto focado a tecla é digitação, não comando global.
+    #[test]
+    fn typing_in_a_field_does_not_run_global_commands() {
+        use iced::event::Status;
+        use iced::keyboard::Modifiers;
+        let typing = [
+            Key::Character("r".into()),
+            Key::Character("R".into()),
+            Key::Character("t".into()),
+            Key::Character("h".into()),
+            Key::Character("u".into()),
+            Key::Character("s".into()),
+            Key::Character("n".into()),
+            Key::Character("m".into()),
+            Key::Character("1".into()),
+            Key::Character("+".into()),
+            Key::Character("-".into()),
+            Key::Character(" ".into()),
+            Key::Named(Named::Backspace),
+            Key::Named(Named::Delete),
+            Key::Named(Named::Space),
+            Key::Named(Named::Home),
+            Key::Named(Named::End),
+            Key::Named(Named::PageUp),
+            Key::Named(Named::PageDown),
+            Key::Named(Named::ArrowLeft),
+            Key::Named(Named::ArrowRight),
+            Key::Named(Named::ArrowUp),
+            Key::Named(Named::ArrowDown),
+            Key::Named(Named::Enter),
+        ];
+        for key in typing {
+            for modifiers in [Modifiers::empty(), Modifiers::SHIFT] {
+                let got = keyboard_message(key.clone(), modifiers, Status::Captured);
+                assert!(
+                    got.is_none(),
+                    "{key:?} com {modifiers:?} virou {got:?} com o campo focado"
+                );
+            }
+        }
+    }
+
+    /// Teclas locais que não viram item de paleta, com a razão de cada grupo
+    /// (F-NAV-04: exceção explícita, nunca silêncio).
+    fn local_key_exemption(msg: &Message) -> bool {
+        matches!(
+            msg,
+            // Navegação do leitor: setas, PageUp/Down, Home/End, Espaço.
+            Message::Nav(_)
+                | Message::SearchNext
+                | Message::SearchPrev
+                // Marcas na seleção: H/U/S/N, cor 1–5/0, Delete, desfazer.
+                | Message::Annotate(_)
+                | Message::SetAnnotColor(_)
+                | Message::DeleteSelectedAnnot
+                | Message::AnnotUndo
+                | Message::AnnotRedo
+                // Listas (sumário/marcações) e abas: cursor e faixa próprios.
+                | Message::PanelKey(_)
+                | Message::CycleTab(_)
+                | Message::CloseTabActive
+                // Modal aberto: Esc/Enter salvam ou fecham o que está na tela.
+                | Message::EscapeCaptured
+                | Message::NoteSave
+                | Message::ClosePrintDialog
+                // Cópia e chrome já têm porta fixa (menu, toolbar, atalho do
+                // sistema); listar na paleta seria um segundo caminho.
+                | Message::CopySelection
+                | Message::CopyParagraph
+                | Message::CopyAnnotations
+                | Message::ExportAnnotations
+                | Message::ToggleSettings
+                | Message::OpenPalette
+                | Message::HistoryBack
+                | Message::HistoryForward
+        )
+    }
+
+    /// Comando novo no teclado entra na paleta — ou vira exceção declarada.
+    #[test]
+    fn every_keyboard_command_is_discoverable_or_an_explicit_exception() {
+        use iced::event::Status;
+        use iced::keyboard::Modifiers;
+        let palette: Vec<String> = PaletteAction::ALL
+            .iter()
+            .filter_map(|id| id.message())
+            .map(|msg| command_tag(&msg))
+            .collect();
+        #[cfg(target_os = "macos")]
+        let hist = Modifiers::LOGO;
+        #[cfg(not(target_os = "macos"))]
+        let hist = Modifiers::ALT;
+        let combos = [
+            Modifiers::empty(),
+            Modifiers::SHIFT,
+            Modifiers::CTRL,
+            Modifiers::LOGO,
+            Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            hist,
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        let mut probe = |key: Key, modifiers: Modifiers| {
+            if let Some(msg) = keyboard_message(key, modifiers, Status::Ignored) {
+                let tag = command_tag(&msg);
+                assert!(
+                    palette.contains(&tag) || local_key_exemption(&msg),
+                    "comando sem paleta nem exceção declarada: {tag}"
+                );
+                seen.push(tag);
+            }
+        };
+        for ch in 'a'..='z' {
+            let lower: String = ch.to_string();
+            let upper: String = ch.to_ascii_uppercase().to_string();
+            for modifiers in combos {
+                probe(Key::Character(lower.clone().into()), modifiers);
+                probe(Key::Character(upper.clone().into()), modifiers);
+            }
+        }
+        for sym in ["+", "-", "=", ","] {
+            for modifiers in combos {
+                probe(Key::Character(sym.into()), modifiers);
+            }
+        }
+        for named in [
+            Named::F3,
+            Named::ArrowLeft,
+            Named::ArrowRight,
+            Named::ArrowUp,
+            Named::ArrowDown,
+            Named::Enter,
+            Named::Escape,
+            Named::Tab,
+            Named::Delete,
+            Named::Backspace,
+            Named::Home,
+            Named::End,
+            Named::PageUp,
+            Named::PageDown,
+            Named::Space,
+        ] {
+            for modifiers in combos {
+                probe(Key::Named(named), modifiers);
+            }
+        }
+        // A isenção não pode ser isenção morta: nenhuma ação da paleta pode
+        // cair na lista de teclas locais.
+        for id in PaletteAction::ALL {
+            if let Some(msg) = id.message() {
+                assert!(
+                    !local_key_exemption(&msg),
+                    "{id:?} está na paleta e na isenção ao mesmo tempo"
+                );
+            }
+        }
+        assert!(seen.len() > 20, "poucas teclas sondadas: {}", seen.len());
     }
 
     #[test]
@@ -24031,11 +28510,11 @@ mod tests {
     fn plant_text(ready: &mut Ready, pages: &[(u32, &str)]) {
         for (idx, plain) in pages {
             let page = PageNo::from_index(*idx);
-            ready.pages.text[*idx as usize] = Some(TextLayer {
+            ready.pages.text[*idx as usize] = Some(TextLayer::new(
                 page,
-                plain: plain.to_string(),
-                glyphs: vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
-            });
+                plain.to_string(),
+                vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
         }
     }
 
@@ -24575,7 +29054,7 @@ mod tests {
     #[test]
     fn palette_scroll_offset_sums_plain_and_sub_rows() {
         let items = vec![
-            PaletteItem::action(PaletteAction::TogglePages, Lang::Pt),
+            PaletteItem::action(PaletteAction::TogglePages, Lang::Pt, false),
             PaletteItem::DocHit {
                 page: PageNo::first(),
                 range: TextRange { start: 0, end: 1 },
@@ -26033,10 +30512,21 @@ mod tests {
             ..EmptyState::default()
         });
         apply(&mut session, Message::OpenPalette);
+        // No Início a paleta lista também as ações de documento, bloqueadas
+        // (`SourceRank::Unavailable`); o que este teste prova é que o recente
+        // não fica em branco e não some no meio delas.
+        let kinds = palette_kinds(home_palette(&session).expect("paleta aberta"));
+        assert!(
+            kinds.contains(&"recent relat\u{FFFD}rio.pdf".to_string()),
+            "o recente aparece com o nome legível, não em branco: {kinds:?}"
+        );
         assert_eq!(
-            palette_kinds(home_palette(&session).expect("paleta aberta")),
-            ["action Abrir PDF…", "recent relat\u{FFFD}rio.pdf"],
-            "o recente aparece com o nome legível, não em branco"
+            kinds
+                .iter()
+                .filter(|kind| kind.starts_with("recent "))
+                .count(),
+            1,
+            "só o recente entre os resultados: {kinds:?}"
         );
         apply(&mut session, Message::PaletteQuery("relat".into()));
         assert_eq!(
@@ -26060,10 +30550,10 @@ mod tests {
             ..EmptyState::default()
         });
         apply(&mut session, Message::OpenPalette);
-        assert_eq!(
-            palette_kinds(home_palette(&session).expect("paleta aberta")),
-            ["action Abrir PDF…", "file relat\u{FFFD}rio.pdf"],
-            "o PDF da pasta aparece nomeado, não em branco"
+        let kinds = palette_kinds(home_palette(&session).expect("paleta aberta"));
+        assert!(
+            kinds.contains(&"file relat\u{FFFD}rio.pdf".to_string()),
+            "o PDF da pasta aparece nomeado, não em branco: {kinds:?}"
         );
     }
 }

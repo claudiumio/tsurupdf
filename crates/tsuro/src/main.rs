@@ -20,7 +20,17 @@ fn main() -> ExitCode {
             println!("TsuruPDF {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Cli::Run(paths) => Session::from_cli(paths),
+        Cli::Run(paths) => {
+            // Sem display declarado não há janela para abrir: sai antes do
+            // iced paniquear. Display declarado e morto é o caminho do
+            // `run_guarded`, que lê o pânico.
+            #[cfg(target_os = "linux")]
+            if !has_display_env() {
+                eprintln!("{}", no_display());
+                return ExitCode::FAILURE;
+            }
+            Session::from_cli(paths)
+        }
     };
     match run_guarded(session) {
         Ok(()) => ExitCode::SUCCESS,
@@ -89,6 +99,15 @@ Usage: tsurupdf [FILE.pdf ...]
     );
 }
 
+/// Alguma variável de display posta e não vazia? `WAYLAND_SOCKET` entra
+/// porque um cliente Wayland já conectado não precisa de `WAYLAND_DISPLAY`.
+#[cfg(target_os = "linux")]
+fn has_display_env() -> bool {
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Sessão gráfica ausente ou morta: a mensagem do guard de display (L33).
 #[cfg(target_os = "linux")]
 fn no_display() -> &'static str {
@@ -112,13 +131,15 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
 /// O pânico é a conexão com a sessão gráfica? Só o que o `iced_winit` levanta
 /// ao criar o event loop conta: X morto, Wayland sem compositor, nenhuma
 /// variável de display. Qualquer outro pânico segue o caminho normal (L33).
+/// `Create event loop: Os(` sozinho não é sinal: ele embrulha qualquer erro de
+/// sistema do event loop e transformaria um bug de outra causa em "sem
+/// display" com exit 1 — cada caso conhecido tem marcador próprio.
 #[cfg(target_os = "linux")]
 fn is_display_failure(text: &str) -> bool {
-    const SIGNS: [&str; 4] = [
+    const SIGNS: [&str; 3] = [
         "XOpenDisplayFailed",
         "WaylandError(Connection",
         "neither WAYLAND_DISPLAY",
-        "Create event loop: Os(",
     ];
     SIGNS.iter().any(|sign| text.contains(sign))
 }
@@ -307,6 +328,13 @@ mod tests {
         assert!(
             !super::is_display_failure("index out of bounds: the len is 3 but the index is 7"),
             "bug de verdade não vira 'sem display'"
+        );
+        // O embrulho do event loop não basta: outro erro de sistema dentro dele
+        // não é falta de display e tem de seguir subindo.
+        let other_os_error = r#"Create event loop: Os(OsError { line: 12, file: "/winit/src/platform_impl/linux/mod.rs", error: Misc("event loop already running") })"#;
+        assert!(
+            !super::is_display_failure(other_os_error),
+            "erro de sistema do event loop sem sinal de display não é 'sem display'"
         );
         assert!(!super::is_display_failure(""));
     }

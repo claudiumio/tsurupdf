@@ -5,9 +5,12 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
@@ -20,6 +23,48 @@ const PDF_USER_SPACE_DPI: f32 = 72.0;
 /// Teto do stepper de cópias: limita tempo de montagem e tamanho do PDF.
 pub const MAX_COPIES: u32 = 99;
 static PRINT_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Nome fixo dentro da pasta privada: fora dela nada é exposto.
+const PRINT_TEMP_FILE: &str = "selecao.pdf";
+/// Pastas de impressão que **esta** instância criou. Só elas podem ser
+/// removidas, e só quando estritamente vazias — o usuário apagou o PDF e
+/// deixou a pasta. Varrer o temp alheio e apagar PDF em uso ficam fora por
+/// construção: a lista é nossa, não um `read_dir` do sistema.
+static PRINT_TEMP_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Gancho de teste: para uma gravação entre a criação da pasta e a escrita do
+/// PDF, para provar que a poda de outra impressão não apaga a pasta debaixo
+/// dela (#323). Só existe em build de teste.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::sync::{Mutex, OnceLock};
+
+    type Pause = Box<dyn Fn() + Send>;
+
+    static PAUSE: OnceLock<Mutex<Option<(std::thread::ThreadId, Pause)>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<(std::thread::ThreadId, Pause)>> {
+        PAUSE.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Arma a pausa só para a thread que fizer a próxima gravação.
+    pub(crate) fn pause_on_this_thread(pause: impl Fn() + Send + 'static) {
+        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) =
+            Some((std::thread::current().id(), Box::new(pause)));
+    }
+
+    pub(crate) fn pause_before_writing_the_pdf() {
+        let armed = {
+            let mut slot = slot().lock().unwrap_or_else(|poison| poison.into_inner());
+            match slot.as_ref() {
+                Some((thread, _)) if *thread == std::thread::current().id() => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, pause)) = armed {
+            pause();
+        }
+    }
+}
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -363,20 +408,48 @@ fn write_print_page(
 
 /// Rota de fuga do diálogo ("Abrir PDF"): grava o PDF da seleção em temp e abre
 /// no visualizador padrão, em todas as plataformas.
-pub fn write_and_open_print_pdf(bytes: &[u8], source: &Path) -> Result<PathBuf, PrintError> {
+///
+/// O temporário não pode ser apagado depois de aberto — o visualizador externo
+/// lê o arquivo no ritmo dele, e o app não tem como saber quando terminou. Por
+/// isso o diálogo avisa antes de gravar (#145); aqui o descarte só acontece
+/// quando nada chegou a ler o arquivo.
+pub fn write_and_open_print_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
+    let path = write_print_temp_pdf(bytes)?;
+    if let Err(err) = open_fallback_viewer(&path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+        return Err(err);
+    }
+    Ok(path)
+}
+
+/// Grava a seleção numa pasta privada por impressão, sem o nome do documento
+/// (#145). A pasta é o que separa o arquivo do resto: ela nasce `0700` e a
+/// criação é exclusiva, então um nome previsível não deixa ninguém de fora
+/// entrar nem roubar o caminho — quem chegar primeiro só faz o app tentar o
+/// próximo número.
+fn write_print_temp_pdf(bytes: &[u8]) -> Result<PathBuf, PrintError> {
+    prune_empty_print_dirs();
     let mut last_err = None;
     for _ in 0..8 {
-        let path = print_temp_path(source);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(PrintError(format!(
-                        "não foi possível gravar o PDF de impressão: {err}"
-                    )));
+        let dir = print_temp_dir();
+        match create_private_dir(&dir) {
+            Ok(()) => {
+                let path = dir.join(PRINT_TEMP_FILE);
+                #[cfg(test)]
+                probe::pause_before_writing_the_pdf();
+                let written = create_private_file(&path).and_then(|mut file| file.write_all(bytes));
+                match written {
+                    Ok(()) => {
+                        remember_print_dir(&dir);
+                        return Ok(path);
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(PrintError(format!(
+                            "não foi possível gravar o PDF de impressão: {err}"
+                        )));
+                    }
                 }
-                open_fallback_viewer(&path)?;
-                return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_err = Some(err);
@@ -392,31 +465,62 @@ pub fn write_and_open_print_pdf(bytes: &[u8], source: &Path) -> Result<PathBuf, 
         "não foi possível gravar o PDF de impressão: {}",
         last_err
             .map(|err| err.to_string())
-            .unwrap_or_else(|| "arquivo temporário em uso".into())
+            .unwrap_or_else(|| "pasta temporária em uso".into())
     )))
 }
 
-pub fn print_temp_path(source: &Path) -> PathBuf {
-    let stem = source
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("documento")
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-        .take(40)
-        .collect::<String>();
-    let stem = if stem.is_empty() {
-        "documento".to_string()
-    } else {
-        stem
-    };
+/// Só entra no registro a pasta que já tem o PDF dentro: enquanto a gravação
+/// corre, a poda de uma impressão concorrente não pode apagar a pasta debaixo
+/// dela (#323).
+fn remember_print_dir(dir: &Path) {
+    let mut dirs = PRINT_TEMP_DIRS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    dirs.push(dir.to_path_buf());
+}
+
+/// Fecha a conta das impressões anteriores desta instância: pasta conhecida e
+/// estritamente vazia sai; com o PDF (ou qualquer coisa) dentro, fica — o
+/// visualizador pode ainda estar lendo.
+fn prune_empty_print_dirs() {
+    let mut dirs = PRINT_TEMP_DIRS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    dirs.retain(|dir| {
+        let empty = std::fs::read_dir(dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        !(empty && std::fs::remove_dir(dir).is_ok())
+    });
+}
+
+/// Pasta exclusiva com o modo privado já na criação (`0700` no unix), o mesmo
+/// par que o diário de recuperação usa.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Cria o arquivo sem sobrescrever nada e com o modo já privado: `0600` chega
+/// junto com o arquivo, sem a janela de `chmod` em que outro processo leria.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
+/// Nome sem o documento: a pasta temp é legível por outros processos do
+/// usuário, e o nome já contaria o que foi impresso (#145).
+fn print_temp_dir() -> PathBuf {
     let seq = PRINT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "tsuro-print-{}-{}-{}.pdf",
-        stem,
-        std::process::id(),
-        seq
-    ))
+    std::env::temp_dir().join(format!("tsuro-print-{}-{}", std::process::id(), seq))
 }
 
 fn open_fallback_viewer(path: &Path) -> Result<(), PrintError> {
@@ -750,11 +854,126 @@ mod tests {
     }
 
     #[test]
-    fn print_temp_path_sanitizes_stem() {
-        let path = print_temp_path(Path::new("/tmp/Contrato (final).PDF"));
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap();
-        assert!(name.starts_with("tsuro-print-Contratofinal-"));
-        assert!(name.ends_with(".pdf"));
+    fn a_print_temp_carries_no_document_name_in_its_path() {
+        let path = write_print_temp_pdf(b"%PDF-1.7 sonda").expect("temp");
+        let dir = path.parent().expect("parent");
+        let name = dir.file_name().and_then(|n| n.to_str()).expect("nome");
+        let parts = name
+            .trim_start_matches("tsuro-print-")
+            .split('-')
+            .collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2, "{name}");
+        assert!(
+            parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit())),
+            "{name}"
+        );
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(PRINT_TEMP_FILE)
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 sonda");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_print_temp_is_private_at_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = write_print_temp_pdf(b"%PDF-1.7 sonda").expect("temp");
+        let dir = path.parent().expect("parent");
+        let dir_mode = std::fs::metadata(dir).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "{}", dir.display());
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// A exclusividade da criação é o que sustenta o "quem chegar primeiro só faz
+    /// a impressão tentar o próximo número"; é a única asserção que toca o
+    /// primitivo, porque pelo seam a mesma pasta nunca é pedida duas vezes.
+    #[test]
+    fn a_private_print_dir_is_never_reused() {
+        let dir = print_temp_dir();
+        create_private_dir(&dir).expect("create");
+        let err = create_private_dir(&dir).expect_err("não reaproveita");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_known_folder_left_empty_is_removed_on_the_next_print() {
+        let first = write_print_temp_pdf(b"%PDF-1.7 um").expect("temp");
+        let first_dir = first.parent().expect("parent").to_path_buf();
+        // O usuário apagou o PDF e deixou a pasta: a próxima impressão fecha a conta.
+        std::fs::remove_file(&first).expect("apaga o PDF");
+        let second = write_print_temp_pdf(b"%PDF-1.7 dois").expect("temp");
+        assert!(!first_dir.exists(), "{}", first_dir.display());
+        std::fs::remove_dir_all(second.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_known_folder_still_holding_the_pdf_is_kept() {
+        let first = write_print_temp_pdf(b"%PDF-1.7 um").expect("temp");
+        let first_dir = first.parent().expect("parent").to_path_buf();
+        // O visualizador pode ainda estar lendo: nada é apagado debaixo dele.
+        let second = write_print_temp_pdf(b"%PDF-1.7 dois").expect("temp");
+        assert_eq!(std::fs::read(&first).expect("read"), b"%PDF-1.7 um");
+        std::fs::remove_dir_all(&first_dir).expect("cleanup");
+        std::fs::remove_dir_all(second.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_foreign_folder_is_never_pruned() {
+        let foreign =
+            std::env::temp_dir().join(format!("tsuro-print-{}-9", std::process::id() + 1));
+        std::fs::create_dir(&foreign).expect("foreign dir");
+        let ours = write_print_temp_pdf(b"%PDF-1.7").expect("temp");
+        assert!(foreign.exists(), "varredura alheia não acontece");
+        std::fs::remove_dir(&foreign).expect("cleanup");
+        std::fs::remove_dir_all(ours.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_prune_during_a_print_never_removes_its_folder() {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let printing = std::thread::spawn(move || {
+            probe::pause_on_this_thread(move || {
+                reached_tx.send(()).expect("reached");
+                release_rx.recv().expect("release");
+            });
+            write_print_temp_pdf(b"%PDF-1.7 em curso")
+        });
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a gravação começou");
+        // A poda de uma segunda impressão roda exatamente aqui: a pasta da
+        // primeira já existe e o PDF ainda não.
+        let second = write_print_temp_pdf(b"%PDF-1.7 seguinte").expect("temp");
+        release_tx.send(()).expect("release");
+        let first = printing
+            .join()
+            .expect("join")
+            .expect("a primeira impressão sobrevive à poda");
+        assert_eq!(std::fs::read(&first).expect("read"), b"%PDF-1.7 em curso");
+        std::fs::remove_dir_all(first.parent().expect("parent")).expect("cleanup");
+        std::fs::remove_dir_all(second.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_print_temp_file_is_never_overwritten() {
+        let dir = print_temp_dir();
+        create_private_dir(&dir).expect("create");
+        let path = dir.join(PRINT_TEMP_FILE);
+        let mut file = create_private_file(&path).expect("create");
+        file.write_all(b"%PDF-1.7 keep").expect("write");
+        drop(file);
+        let err = create_private_file(&path).expect_err("não sobrescreve");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).expect("read"), b"%PDF-1.7 keep");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
