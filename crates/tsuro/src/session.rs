@@ -24727,6 +24727,93 @@ mod tests {
     }
 
     #[test]
+    fn reload_of_same_path_drops_negative_perms_cache_for_new_snapshot() {
+        let _guard = lock_signature_tests();
+        isolated(|| {
+            reset_analyses();
+            reset_linked_checks();
+            let Some((mut ready, dir)) = temp_copy_ready() else {
+                return;
+            };
+            let path = ready.source.path().to_path_buf();
+            let original = ready.bytes.clone();
+            assert!(matches!(
+                ready.signatures,
+                Signatures::Pending(SignaturePresence::NoneDetected)
+            ));
+            assert_eq!(linked_checks(), 0);
+            assert!(!save_copy_signature_warning(&mut ready));
+            assert_eq!(linked_checks(), 1);
+            assert!(ready.linked_perms_absent);
+
+            let linked = compressed_objstm_pdf(true, true);
+            std::fs::write(&path, &linked).expect("troca o arquivo no disco");
+            let on_disk = std::fs::read(&path).expect("lê o arquivo novo");
+            assert_ne!(on_disk.as_slice(), original.as_ref());
+            assert_eq!(
+                ready.bytes.as_ref(),
+                original.as_ref(),
+                "o snapshot da sessão continua o antigo até o reload"
+            );
+            assert!(!save_copy_signature_warning(&mut ready));
+            assert_eq!(
+                linked_checks(),
+                1,
+                "sem reload não consulta nem reparseia o disco novo"
+            );
+            assert!(ready.linked_perms_absent);
+
+            let mut session = Session::Ready(Tabs::single(ready));
+            let old_gen = active_ready(&session).open_gen;
+            let fresh = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(open_ready(OpenSource::Path(path.clone()), None))
+                .expect("reabre o mesmo caminho no reload");
+            let identity = crate::positions::file_identity(&path);
+            apply(
+                &mut session,
+                Message::Reloaded {
+                    doc_gen: old_gen,
+                    result: Ok(fresh),
+                    identity,
+                },
+            );
+            let ready = active_ready(&session);
+            assert_eq!(ready.bytes.as_ref(), linked.as_slice());
+            assert!(matches!(
+                ready.signatures,
+                Signatures::Pending(SignaturePresence::NoneDetected)
+            ));
+            assert!(
+                !ready.linked_perms_absent,
+                "o cache do snapshot antigo morre no reload"
+            );
+            assert_eq!(linked_checks(), 1, "reload em si não consulta /Perms");
+            assert_eq!(analyses_ran(), 0);
+
+            let Session::Ready(tabs) = &mut session else {
+                unreachable!()
+            };
+            tabs.active_mut().annotations.push(unsaved_mark());
+            apply(&mut session, Message::SaveCopyRequested);
+            assert!(active_ready(&session).save_warning);
+            assert_eq!(linked_checks(), 2, "o snapshot novo é consultado de novo");
+            assert!(matches!(
+                active_ready(&session).signatures,
+                Signatures::Pending(SignaturePresence::Indicated)
+            ));
+            assert!(!active_ready(&session).linked_perms_absent);
+            apply(&mut session, Message::SaveCopyCancelled);
+            apply(&mut session, Message::SaveCopyRequested);
+            assert!(active_ready(&session).save_warning);
+            assert_eq!(linked_checks(), 2, "o positivo não reparseia");
+            assert_eq!(analyses_ran(), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
     fn linked_perms_query_failure_warns_without_claiming_absence() {
         let _guard = lock_signature_tests();
         reset_analyses();
