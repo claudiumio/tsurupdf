@@ -996,8 +996,8 @@ fn middle_truncate(name: &str, max: usize) -> String {
 
 /// Contador da busca (#43): `None` sem consulta, `"0"` sem hits, total puro
 /// digitando (`"12"`) e `"3 de 12"` navegando. O sufixo `+` marca total que
-/// não cobre o documento: cortado pelo teto de hits ou com página densa fora
-/// da busca (`search_count_tip` diz qual).
+/// não cobre o documento: cortado pelo teto de hits ou com página fora da
+/// busca (`search_count_tip` diz qual).
 /// `scanning`: ainda há páginas sem texto na fila da busca — o "…" avisa
 /// que o total pode crescer.
 fn search_count_text(search: &Search, scanning: bool, lang: Lang) -> Option<String> {

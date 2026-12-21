@@ -183,7 +183,8 @@ impl Glyph {
 pub enum TextRead {
     /// Texto inteiro (ou página que de fato não tem texto).
     Whole,
-    /// Página densa demais: ficou fora da busca.
+    /// Página fora da busca: densa demais para o `text page` ou texto que o
+    /// Pdfium não entregou.
     Skipped,
     /// Texto cortado no teto de caracteres: busca parcial nessa página.
     Capped,

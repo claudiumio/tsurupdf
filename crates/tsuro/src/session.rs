@@ -3573,7 +3573,8 @@ struct PageCatalog {
     text: Vec<Option<TextLayer>>,
     /// Links declarados no PDF, por página; `None` até o `PageData` chegar.
     links: Vec<Option<Vec<PageLink>>>,
-    /// Páginas que ficaram fora da busca (densas demais para o `text page`).
+    /// Páginas que ficaram fora da busca: densas demais para o `text page` ou
+    /// texto que o Pdfium não entregou.
     text_skipped: bool,
     /// Páginas cujo texto foi cortado no teto de caracteres: busca parcial.
     text_capped: bool,
