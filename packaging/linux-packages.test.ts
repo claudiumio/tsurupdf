@@ -24,7 +24,9 @@ import { dirname, join, resolve } from "node:path";
 const REPO = resolve(import.meta.dir, "..");
 const FIXTURES = join(import.meta.dir, "arch", "fixtures", "release");
 const SCRIPT = join(REPO, "scripts", "bundle-linux-packages.sh");
-const VERSION = "9.9.9-test";
+// X.Y.Z sem sufixo: é o único formato com canal nos dois pacotes (um
+// `-rc1` ordenaria acima da final no dpkg e dividiria a NEVRA final no rpm).
+const VERSION = "9.9.9";
 
 // Membros que bundle-linux.sh põe no tarball dentro de TsuruPDF-<versão>/.
 const ARCHIVE_FILES = ["TsuruPDF", "libpdfium.so", "tsurupdf.desktop", "tsurupdf.png", "LICENSE"];
@@ -69,6 +71,7 @@ const RPM_SONAME_BY_SONAME: Record<string, string> = {
 const linux = process.platform === "linux";
 const hasBash = Bun.which("bash") !== null;
 const hasDpkgDeb = Bun.which("dpkg-deb") !== null;
+const hasDpkg = Bun.which("dpkg") !== null;
 const hasRpmbuild = Bun.which("rpmbuild") !== null;
 const hasRpm = Bun.which("rpm") !== null;
 const hasReadelf = Bun.which("readelf") !== null;
@@ -351,6 +354,105 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
       const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--deb-only"], { cwd: REPO });
       expect(run.exitCode).not.toBe(0);
       expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("sem data/run reconhecivel");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // O contrato é UMA raiz TsuruPDF-<versão>/: com duas entradas no topo o
+  // `head -n 1` antigo escolhia uma e o resto sumia do pacote em silêncio.
+  test("o empacotador recusa tarball com mais de uma entrada no topo", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-toptwo-"));
+    try {
+      const tarball = buildTarball(root);
+      const stage = join(root, "stage");
+      writeFileSync(join(stage, "solta.txt"), "solta\n");
+      const two = join(root, "TsuruPDF-two.tar.xz");
+      sh(["tar", "-cJf", two, "-C", stage, `TsuruPDF-${VERSION}`, "solta.txt"]);
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, two, out, "--deb-only"], { cwd: REPO });
+      expect(run.exitCode).not.toBe(0);
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("mais de uma entrada no topo");
+      expect(readdirSync(out)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // A versão sai do nome da pasta do tarball, não de um `git describe`: sem
+  // validação, um nome torto viraria o Version do .deb e o nome do arquivo.
+  // `1.2` é versão Debian válida (`dpkg --compare-versions 1.2 lt 1.2.0`), então
+  // o teste morde pela guarda e não pelo erro do `dpkg-deb`.
+  test("versão estável fora do semver é recusada com mensagem", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-badversion-"));
+    try {
+      const tarball = buildTarball(root, { version: "1.2" });
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--deb-only"], { cwd: REPO });
+      expect(run.exitCode).not.toBe(0);
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("versao semver esperada");
+      expect(readdirSync(out)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // Um sufixo de pré-release é semver, mas os dois formatos não têm canal para
+  // ele: `1.2.3-rc1` fica ACIMA de `1.2.3` no dpkg e divide a NEVRA final do
+  // rpm, então quem instala o rc nunca sobe para a final por `apt upgrade`.
+  test.skipIf(!hasDpkg)("versão de pré-release é recusada: não há canal nos dois formatos", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-prerelease-"));
+    try {
+      const above = Bun.spawnSync(["dpkg", "--compare-versions", "1.2.3-rc1", "gt", "1.2.3"]);
+      expect(above.exitCode).toBe(0);
+      const tarball = buildTarball(root, { version: "1.2.3-rc1" });
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, tarball, out], { cwd: REPO });
+      expect(run.exitCode).not.toBe(0);
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("versao semver esperada");
+      expect(readdirSync(out)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // Os valores entram em `s|||` via sed: `&` expande para o match inteiro e
+  // `|`/`\` fecham o comando. O helper tem de devolver o literal intacto.
+  test("o substituidor de template escapa & | e \\ do valor", () => {
+    const script = readFileSync(SCRIPT, "utf8");
+    const start = script.indexOf("sed_value() {");
+    expect(start).toBeGreaterThan(-1);
+    const helper = script.slice(start, script.indexOf("\n}", start) + 2);
+    const run = Bun.spawnSync([
+      "bash",
+      "-c",
+      `${helper}\nprintf '%s\\n' '@V@' | sed -e "s|@V@|$(sed_value '1.0.0&x|y\\z')|g"`,
+    ]);
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout.toString().trim()).toBe("1.0.0&x|y\\z");
+  });
+
+  // rpmbuild lê $HOME/.rpmmacros: o do runner (ou de quem empacota) não pode
+  // reescrever o build. HOME próprio no script é o que isola isso.
+  test.skipIf(!hasRpmbuild)("o rpmbuild não herda o ~/.rpmmacros de quem empacota", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-home-"));
+    try {
+      const tarball = buildTarball(root);
+      const home = join(root, "home");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, ".rpmmacros"), "%_buildshell /bin/false\n");
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--rpm-only"], {
+        cwd: REPO,
+        env: { ...process.env, HOME: home },
+      });
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).not.toContain("/bin/false");
+      expect(run.exitCode).toBe(0);
+      expect(existsSync(join(out, `TsuruPDF-${VERSION}-x86_64.rpm`))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
