@@ -44,7 +44,12 @@ trap 'rm -rf "$STAGE"' EXIT
 # O tarball é a fonte única: extrai e confere o contrato de membros
 # (o mesmo que packaging/arch/PKGBUILD e o instalador Bun exigem).
 tar -xJf "$TARBALL" -C "$STAGE"
-SRCDIR="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+# Uma raiz só: com duas entradas no topo, pegar a primeira com `head -n 1`
+# empacotaria a pasta e deixaria o resto de fora sem avisar.
+TOP_ENTRIES="$(find "$STAGE" -mindepth 1 -maxdepth 1)"
+[ "$(printf '%s\n' "$TOP_ENTRIES" | wc -l)" -eq 1 ] \
+  || { echo "tarball com mais de uma entrada no topo: $TARBALL" >&2; exit 1; }
+SRCDIR="$TOP_ENTRIES"
 [ -n "$SRCDIR" ] && [ -f "$SRCDIR/TsuruPDF" ] || { echo "tarball sem a pasta TsuruPDF-<versão>/TsuruPDF: $TARBALL" >&2; exit 1; }
 VERSION="$(basename "$SRCDIR" | sed 's/^TsuruPDF-//')"
 for f in TsuruPDF libpdfium.so tsurupdf.desktop tsurupdf.png LICENSE; do
@@ -160,12 +165,16 @@ assert_rpm_requires() {
   done
 }
 
+# Os valores vão para dentro de `s|||`: sem escape, `&` expande para o match
+# inteiro e `|`/`\` fecham o comando sed.
+sed_value() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
+
 control_template() {
   local tmpl="$1"
   sed \
-    -e "s/@VERSION@/$DEB_VERSION/g" \
-    -e "s/@ARCH@/$(dpkg --print-architecture 2>/dev/null || echo amd64)/g" \
-    -e "s/@GLIBC@/$GLIBC_FLOOR/g" \
+    -e "s|@VERSION@|$(sed_value "$DEB_VERSION")|g" \
+    -e "s|@ARCH@|$(sed_value "$(dpkg --print-architecture 2>/dev/null || echo amd64)")|g" \
+    -e "s|@GLIBC@|$(sed_value "$GLIBC_FLOOR")|g" \
     "$tmpl"
 }
 
@@ -191,6 +200,13 @@ case "$VERSION" in
         exit 1
         ;;
     esac
+    # A versão vem do nome da pasta do tarball. Só X.Y.Z tem canal nos dois
+    # formatos: um `1.2.3-rc1` viraria `Version: 1.2.3-rc1`, que o dpkg ordena
+    # ACIMA da 1.2.3 final, e o mesmo NEVRA `1.2.3-1` do rpm — quem instala o
+    # rc nunca sobe para a final. Sem canal, recusa explícita (o nightly tem o
+    # dele: `~nightly` no Debian e `Release 0.1` no rpm).
+    [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+      || { echo "versao semver esperada no tarball (X.Y.Z sem sufixo): $VERSION" >&2; exit 1; }
     DEB_VERSION="$VERSION"; RPM_RELEASE="1"
     ;;
 esac
@@ -219,8 +235,10 @@ fi
 
 # --- .rpm -------------------------------------------------------------------
 if [ "$ONLY" != "deb" ]; then
-# rpmbuild roda dentro de um HOME temporário: o script não depende da
-# configuração do usuário/runner (o erro clássico é %_topdir ausente).
+# rpmbuild roda com HOME próprio: um ~/.rpmmacros do runner (ou de quem
+# empacota) não pode injetar macro no build (o erro clássico é %_topdir).
+export HOME="$STAGE/home"
+mkdir -p "$HOME"
 RPMROOT="$STAGE/rpm"
 mkdir -p "$RPMROOT"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 # rpmbuild recusa '-' no Version (era o mesmo motivo de o PKGBUILD não
@@ -228,8 +246,9 @@ mkdir -p "$RPMROOT"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 # data e o run; a estável fica Version=versão, Release=1. O spec extrai
 # o tarball no %prep e reparte o payload — o BUILD nasce do %setup.
 cp "$TARBALL" "$RPMROOT/SOURCES/TsuruPDF-$BASE_VERSION-x86_64.tar.xz"
-sed -e "s/@VERSION@/$BASE_VERSION/g" -e "s/@RELEASE@/$RPM_RELEASE/g" \
-  -e "s/@GLIBC@/$GLIBC_FLOOR/g" \
+sed -e "s|@VERSION@|$(sed_value "$BASE_VERSION")|g" \
+  -e "s|@RELEASE@|$(sed_value "$RPM_RELEASE")|g" \
+  -e "s|@GLIBC@|$(sed_value "$GLIBC_FLOOR")|g" \
   "$ROOT/packaging/rpm/tsurupdf.spec.in" > "$RPMROOT/SPECS/tsurupdf.spec"
 assert_rpm_requires "$RPMROOT/SPECS/tsurupdf.spec"
 RPMBUILD=(rpmbuild --define "_topdir $RPMROOT" --define "_build_id_links none" -bb)
