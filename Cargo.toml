@@ -11,5 +11,8 @@ license = "MIT"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# Sem `panic = "abort"`: o guard de sessão gráfica (L33) depende de
+# `catch_unwind` ao redor do `run`, e com abort o pânico do winit sai cru
+# (exit 134) no binário publicado. Custa ~2,2 MB medidos no Linux e 0 ms no
+# boot (decisão do Claudio, 2026-12-18).
 strip = true

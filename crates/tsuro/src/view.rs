@@ -321,8 +321,11 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         Session::Empty(empty) => empty_browser(empty, false, t),
         Session::Loading { source, phase, .. } => opening(source, *phase, t),
         Session::Failed {
-            source, message, ..
-        } => failed(source, message, t),
+            source,
+            message,
+            warning,
+            ..
+        } => failed(source, message, warning.as_deref(), t),
         Session::Ready(ready) => ready_body(ready, t),
     };
 
@@ -2900,6 +2903,8 @@ fn print_controls<'a>(
         .text_size(kiri::text_style(kiri::TextKind::Body, false).size)
         .padding(Padding::from([6, 8]))
         .width(Length::Fill)
+        .style(kiri::pick_list_style(t))
+        .menu_style(kiri::pick_list_menu_style(t))
         .into()
     };
     let printer_hint: Element<'a, Message> =
@@ -3855,6 +3860,19 @@ fn about_card(t: Tokens) -> Element<'static, Message> {
             text(t.lang.pick(
                 "Leitor padrão: Finder › Obter Informações › Abrir com › TsuruPDF › Alterar tudo.",
                 "Default reader: Finder › Get Info › Open With › TsuruPDF › Change All.",
+            ))
+            .size(12)
+            .color(t.muted),
+        );
+    }
+    // Linux: o item de menu roda `xdg-mime` no escopo do usuário; a linha fica
+    // como o caminho manual, para o gerenciador que teimar em abrir outro app.
+    #[cfg(target_os = "linux")]
+    {
+        body = body.push(
+            text(t.lang.pick(
+                "Leitor padrão: xdg-mime default tsurupdf.desktop application/pdf",
+                "Default reader: xdg-mime default tsurupdf.desktop application/pdf",
             ))
             .size(12)
             .color(t.muted),
@@ -7519,16 +7537,29 @@ fn skeleton_line(width: f32, color: Color) -> Element<'static, Message> {
 /// Falha ao abrir (issue #41): o erro toma o lugar da barra — nunca spinner
 /// preso. A ação fica na própria tela (spec v0.9, estado B): tentar o mesmo
 /// arquivo de novo ou abrir outro.
-fn failed<'a>(source: &'a OpenSource, message: &'a str, t: Tokens) -> Element<'a, Message> {
+fn failed<'a>(
+    source: &'a OpenSource,
+    message: &'a str,
+    warning: Option<&'a str>,
+    t: Tokens,
+) -> Element<'a, Message> {
+    let mut lines = column![
+        text(t.lang.pick(
+            "Não foi possível abrir o documento",
+            "Could not open the document"
+        ))
+        .size(16),
+        text(source_name(source)).size(13).color(t.muted),
+        text(message).size(13).color(t.danger),
+    ];
+    // Aviso do gesto que não deu em nada (seletor que não abriu): fica na
+    // tela de erro, onde o botão "Abrir outro" vive (L34).
+    if let Some(warning) = warning {
+        lines = lines.push(text(warning).size(13).color(t.warn));
+    }
     container(
         column![
-            text(t.lang.pick(
-                "Não foi possível abrir o documento",
-                "Could not open the document"
-            ))
-            .size(16),
-            text(source_name(source)).size(13).color(t.muted),
-            text(message).size(13).color(t.danger),
+            lines,
             row![
                 button(text(t.lang.pick("Tentar novamente", "Try again")).size(13))
                     .on_press(Message::RetryOpen)

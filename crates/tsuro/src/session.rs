@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use iced::clipboard;
 use iced::event::{self, Event};
@@ -246,8 +246,9 @@ impl OpenSource {
             .add_filter("PDF", &["pdf"])
             .pick_file();
         async move {
-            let picked = picking.await?;
-            Some(OpenSource::Path(picked.path().to_path_buf()))
+            picking
+                .await
+                .map(|picked| OpenSource::Path(picked.path().to_path_buf()))
         }
     }
 
@@ -1526,23 +1527,33 @@ impl PaletteItem {
         matches!(self, Self::Action { blocked: true, .. })
     }
 
-    pub(crate) fn title(&self) -> &str {
+    /// Nome do arquivo como `to_string_lossy`: nome não-UTF-8 (válido no
+    /// Linux) continua legível e buscável na paleta, em vez de virar linha em
+    /// branco (D-U4-2).
+    pub(crate) fn title(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            Self::Action { title, .. } => title,
-            Self::DocHit { excerpt, .. } | Self::GlobalHit { excerpt, .. } => excerpt,
-            Self::OutlineRow { title, .. } => title,
-            Self::Recent { path } | Self::File { path } => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .or_else(|| path.as_os_str().to_str())
-                .unwrap_or(""),
+            Self::Action { title, .. } => std::borrow::Cow::Borrowed(title),
+            Self::DocHit { excerpt, .. } | Self::GlobalHit { excerpt, .. } => {
+                std::borrow::Cow::Borrowed(excerpt)
+            }
+            Self::OutlineRow { title, .. } => std::borrow::Cow::Borrowed(title),
+            Self::Recent { path } | Self::File { path } => std::borrow::Cow::Owned(
+                path.file_name()
+                    .unwrap_or_else(|| path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             Self::AnnotHit {
                 note,
                 excerpt,
                 label,
                 ..
-            } => note.as_deref().or(excerpt.as_deref()).unwrap_or(label),
-            Self::BookmarkHit { note, label, .. } => note.as_deref().unwrap_or(label),
+            } => {
+                std::borrow::Cow::Borrowed(note.as_deref().or(excerpt.as_deref()).unwrap_or(label))
+            }
+            Self::BookmarkHit { note, label, .. } => {
+                std::borrow::Cow::Borrowed(note.as_deref().unwrap_or(label))
+            }
         }
     }
 
@@ -1636,11 +1647,16 @@ struct AnnotEntry {
 }
 
 impl AnnotEntry {
-    fn doc_name(&self) -> &str {
-        self.path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
+    /// Mesmo tratamento do título da paleta: `to_string_lossy`, nunca vazio
+    /// para um nome válido no sistema de arquivos (D-U4-2).
+    fn doc_name(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(
+            self.path
+                .file_name()
+                .unwrap_or_else(|| self.path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 
@@ -1731,7 +1747,7 @@ impl PaletteState {
                         } else {
                             SourceRank::Action
                         };
-                        palette_match(query, item.title()).map(|score| (score, rank, item))
+                        palette_match(query, &item.title()).map(|score| (score, rank, item))
                     })
                     .collect();
                 scored.extend(self.context.outline_scored(query));
@@ -1908,7 +1924,7 @@ impl PaletteContext {
             .iter()
             .filter_map(|path| {
                 let recent = PaletteItem::Recent { path: path.clone() };
-                palette_match(query, recent.title())
+                palette_match(query, &recent.title())
                     .map(|score| (score, SourceRank::Recent, recent))
             })
             .collect()
@@ -1920,7 +1936,7 @@ impl PaletteContext {
             .iter()
             .filter_map(|path| {
                 let file = PaletteItem::File { path: path.clone() };
-                palette_match(query, file.title()).map(|score| (score, SourceRank::File, file))
+                palette_match(query, &file.title()).map(|score| (score, SourceRank::File, file))
             })
             .collect()
     }
@@ -2230,6 +2246,13 @@ pub enum Session {
         phase: u16,
         /// Fechado aqui; guardado até a aba abrir.
         settings: SettingsPanel,
+        /// Arquivos da linha de comando que ainda não foram abertos
+        /// (`tsurupdf a.pdf b.pdf …`): cada um vira uma aba, na ordem (L32).
+        queued: Vec<OpenSource>,
+        /// Falha de um arquivo anterior da mesma fila: entra em
+        /// `Tabs::open_error` quando as abas existem, para o lote não perder
+        /// a notícia do que não abriu.
+        prior_error: Option<String>,
     },
     Ready(Tabs),
     Failed {
@@ -2243,6 +2266,11 @@ pub enum Session {
         render_scale: f32,
         /// Fechado aqui; guardado até a aba abrir.
         settings: SettingsPanel,
+        /// Resto da fila da linha de comando, quando este arquivo falhou.
+        queued: Vec<OpenSource>,
+        /// Segunda linha da tela de erro: o seletor que não abriu, um aviso
+        /// do disco. `None` = só o erro (L34).
+        warning: Option<String>,
     },
 }
 
@@ -2284,6 +2312,9 @@ pub struct Tabs {
     /// Maior geração de uma aba que já saiu da faixa. Guardada para que fechar a
     /// aba de maior geração não faça a próxima reusá-la: respostas velhas casariam.
     retired_gen: u64,
+    /// Arquivos da linha de comando ainda por abrir (L32): uma aba cada, na
+    /// ordem. Some quando a fila esvazia.
+    queued: Vec<OpenSource>,
 }
 
 /// Fechamento que ainda precisa de confirmação.
@@ -2313,6 +2344,7 @@ impl Tabs {
             hud: HudState::default(),
             focus: FocusMode::default(),
             retired_gen: 0,
+            queued: Vec::new(),
         }
     }
 
@@ -2609,7 +2641,9 @@ impl Tabs {
         ready.viewport = self.active().viewport;
         let before = self.chrome_total();
         self.pending = None;
-        self.open_error = None;
+        // O aviso da faixa fica: `begin_open` já limpa a cada abertura nova, e
+        // limpar aqui apagava a falha de um arquivo da fila assim que o
+        // seguinte abria (`a.pdf missing.pdf b.pdf` ficava sem o aviso).
         self.home = None;
         self.docs.push(ready);
         self.active = self.docs.len() - 1;
@@ -3334,9 +3368,8 @@ fn print_job_title(ready: &Ready) -> String {
         .source
         .path()
         .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("documento")
-        .to_string()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "documento".into())
 }
 
 /// Puro: o documento tem assinatura digital que a cópia marcada invalidaria?
@@ -3841,7 +3874,10 @@ pub enum Message {
     PickFile,
     /// Abrir de novo o mesmo arquivo que falhou (spec v0.9, estado B).
     RetryOpen,
-    /// Escolha do seletor nativo (assíncrona): `None` quando o usuário cancela.
+    /// Resposta da consulta ao tema do desktop (L47), fora do boot.
+    OsThemeQueried(Option<bool>),
+    /// Escolha do seletor nativo (assíncrona): `None` é cancelamento — o
+    /// backend sem diálogo é barrado antes por `file_dialog_available`.
     PickedFile(Option<OpenSource>),
     FileDropped(PathBuf),
     Opened {
@@ -4299,9 +4335,24 @@ impl Session {
     }
 
     pub fn open_path(path: PathBuf) -> Self {
+        Self::open_queue(OpenSource::Path(path), Vec::new())
+    }
+
+    /// Abertura pedida pela linha de comando: o primeiro arquivo entra na
+    /// tela e o resto espera na fila, uma aba cada (L32 — o `.desktop` declara
+    /// `%F`, então N arquivos selecionados são N abas, como no macOS).
+    pub fn from_cli(mut paths: Vec<PathBuf>) -> Self {
+        if paths.is_empty() {
+            return Self::empty();
+        }
+        let first = OpenSource::Path(paths.remove(0));
+        Self::open_queue(first, paths.into_iter().map(OpenSource::Path).collect())
+    }
+
+    fn open_queue(source: OpenSource, queued: Vec<OpenSource>) -> Self {
         let (pref, theme) = boot_theme();
         Session::Loading {
-            source: OpenSource::Path(path),
+            source,
             recents: read_recents(),
             gen: 1,
             theme,
@@ -4313,13 +4364,27 @@ impl Session {
                 channel: read_channel(),
                 ..SettingsPanel::default()
             },
+            queued,
+            prior_error: None,
         }
     }
 
     pub fn boot(mut self) -> (Self, Task<Message>) {
         #[cfg(target_os = "windows")]
         update::prune_staged_installers();
-        let check = self.settings_mut().check_update();
+        // Onde a instalação pelo app é `Unsupported` (Linux hoje), um `curl`
+        // em todo launch não tem o que oferecer: a checagem fica para o
+        // clique em Configurações (L42).
+        let check = if can_install_in_app() {
+            self.settings_mut().check_update()
+        } else {
+            Task::none()
+        };
+        let os_theme = if self.settings().theme_pref == ThemePref::System {
+            os_theme_task()
+        } else {
+            Task::none()
+        };
         let open = match &self {
             Session::Loading { source, gen, .. } => {
                 let source = source.clone();
@@ -4332,7 +4397,10 @@ impl Session {
             Session::Empty(_) => empty_tasks(self.lang()),
             _ => Task::none(),
         };
-        (self, Task::batch([open, check, crate::font::register()]))
+        (
+            self,
+            Task::batch([open, check, os_theme, crate::font::register()]),
+        )
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -4408,17 +4476,7 @@ impl Session {
                 // canal que cada estado já renderiza, em vez do futuro.
                 if !OpenSource::file_dialog_available() {
                     let notice = OpenSource::no_file_dialog_message(self.lang());
-                    match self {
-                        Session::Ready(tabs) => {
-                            if let Some(home) = tabs.home.as_mut() {
-                                home.open_notice = Some(notice);
-                            } else {
-                                tabs.open_error = Some(notice);
-                            }
-                        }
-                        Session::Empty(empty) => empty.open_notice = Some(notice),
-                        Session::Loading { .. } | Session::Failed { .. } => {}
-                    }
+                    self.picker_unavailable(notice);
                     return Task::none();
                 }
                 // Limpa o aviso anterior: nova tentativa, destino novo.
@@ -4430,7 +4488,8 @@ impl Session {
                         }
                     }
                     Session::Empty(empty) => empty.open_notice = None,
-                    Session::Loading { .. } | Session::Failed { .. } => {}
+                    Session::Failed { warning, .. } => *warning = None,
+                    Session::Loading { .. } => {}
                 }
                 Task::future(OpenSource::pick_file_async()).map(Message::PickedFile)
             }
@@ -4468,7 +4527,7 @@ impl Session {
                 }
             }
             Message::Opened { gen, result } => {
-                self.apply_open(gen, result);
+                let applied = self.apply_open(gen, result);
                 // Modo contínuo restaurado: a primeira vista já fica na página.
                 let follow = match self {
                     Session::Ready(ready) => nav_follow(ready),
@@ -4480,7 +4539,7 @@ impl Session {
                 let metrics = matches!(self, Session::Ready(_))
                     .then(query_window_metrics)
                     .unwrap_or_else(Task::none);
-                Task::batch([self.schedule_work(), follow, metrics])
+                Task::batch([applied, self.schedule_work(), follow, metrics])
             }
             // Tela de abertura: só o contador da barra; nada mais reage a isto.
             Message::LoadingTick => {
@@ -5758,6 +5817,13 @@ impl Session {
                     self.close_overflow();
                     open_default_apps_settings();
                 }
+                // Linux troca de verdade e no escopo do usuário: `xdg-mime`
+                // escreve em `~/.config/mimeapps.list` (sem root). O Sobre
+                // continua abrindo com o comando à mão, para o caso de o
+                // gerenciador de arquivos ignorar o palpite ou de o
+                // `tsurupdf.desktop` não estar instalado (L50).
+                #[cfg(target_os = "linux")]
+                let _ = set_default_reader();
                 // Windows bloqueia troca silenciosa de padrão (UserChoice com
                 // hash); no macOS a troca é do usuário no Finder (a ponte em
                 // `native_open` só recebe os arquivos). Nos dois casos o
@@ -6516,14 +6582,26 @@ impl Session {
             }
             Message::SetTheme(pref) => {
                 self.settings_mut().theme_pref = pref;
-                let os_dark = if pref == ThemePref::System {
-                    query_os_dark()
-                } else {
-                    None
-                };
-                self.set_theme(resolve_theme(pref, os_dark));
                 self.close_overflow();
                 let _ = save_theme_pref(pref);
+                if pref == ThemePref::System {
+                    // O desktop responde depois (`OsThemeQueried`): consultar
+                    // aqui congelava o clique enquanto o portal respondia.
+                    return os_theme_task();
+                }
+                self.set_theme(resolve_theme(pref, None));
+                Task::none()
+            }
+            Message::OsThemeQueried(os_dark) => {
+                // Só vale enquanto a preferência continua `Sistema`: a pessoa
+                // pode ter escolhido claro/escuro no meio da consulta. Sem
+                // resposta (`None`, portal e gsettings mudos) o Sistema aplica
+                // o default dele — senão sair de Claro para Sistema deixaria a
+                // janela clara até reiniciar, com a preferência dizendo outra
+                // coisa.
+                if self.settings().theme_pref == ThemePref::System {
+                    self.set_theme(resolve_theme(ThemePref::System, os_dark));
+                }
                 Task::none()
             }
             Message::CheckUpdate => self.settings_mut().start_update_check(),
@@ -6694,11 +6772,15 @@ impl Session {
                 iced::time::every(LOADING_TICK).map(|_| Message::LoadingTick),
             ])
         } else if let Session::Ready(tabs) = self {
-            // Poll de auto-reload (issue #46): `Ready` sempre tem aba aberta.
-            let mut subs = vec![
-                events,
-                iced::time::every(RELOAD_POLL).map(|_| Message::FileTick),
-            ];
+            // Auto-reload (issue #46): `Ready` sempre tem aba aberta. A
+            // assinatura só emite `FileTick` quando a identidade de um arquivo
+            // muda — um tique cego a cada `RELOAD_POLL` repintava a janela
+            // inteira parada (L41).
+            let watch = self.disk_watch();
+            let mut subs = vec![events];
+            if !watch.0.is_empty() {
+                subs.push(iced::Subscription::run_with(watch, disk_changes));
+            }
             // Tique do HUD só com ele na tela: escondido, nada roda.
             if tabs.hud.visible() {
                 subs.push(iced::time::every(HUD_TICK).map(|_| Message::HudTick));
@@ -6722,12 +6804,63 @@ impl Session {
         }
     }
 
+    /// Título da janela: o documento ativo, como a faixa de abas o nomeia.
+    /// Sem documento na tela (Início, abertura, erro) fica o nome do app, como
+    /// o `.title` do iced no boot (L49).
+    pub fn window_title(&self) -> String {
+        let name = match self {
+            Session::Ready(tabs) if tabs.home().is_none() => tabs
+                .active()
+                .source
+                .path()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        match name {
+            Some(name) => format!("{name} — TsuruPDF"),
+            None => "TsuruPDF".to_string(),
+        }
+    }
+
+    /// Identidade no disco de cada aba, como a sessão a conhece.
+    fn disk_watch(&self) -> DiskWatch {
+        match self {
+            Session::Ready(tabs) => DiskWatch(
+                tabs.docs()
+                    .iter()
+                    .map(|doc| (doc.source.path().to_path_buf(), doc.disk_identity))
+                    .collect(),
+            ),
+            _ => DiskWatch(Vec::new()),
+        }
+    }
+
+    /// Aviso de que não há seletor de arquivos vai para o canal que o estado
+    /// atual já desenha: faixa de abas (ou Início, quando aberto), Início na
+    /// tela vazia e a segunda linha da tela de erro (L34).
+    fn picker_unavailable(&mut self, notice: String) {
+        match self {
+            Session::Ready(tabs) => match tabs.home.as_mut() {
+                Some(home) => home.open_notice = Some(notice),
+                None => tabs.open_error = Some(notice),
+            },
+            Session::Empty(empty) => empty.open_notice = Some(notice),
+            Session::Failed { warning, .. } => *warning = Some(notice),
+            Session::Loading { .. } => {}
+        }
+    }
+
     pub fn begin_open(&mut self, source: OpenSource) -> Task<Message> {
         let recents = self.recents();
         let theme = self.theme();
         let lang = self.lang();
         let render_scale = self.render_scale();
         let settings = self.settings().carried();
+        // A fila da linha de comando atravessa a troca de estado (L32): perde-la
+        // aqui faria os arquivos restantes sumirem sem aviso, que é o defeito.
+        let queued = self.take_queued();
+        let prior_error = self.prior_error();
         let mut gen = self.open_gen().wrapping_add(1);
         if gen == 0 {
             gen = 1;
@@ -6740,6 +6873,7 @@ impl Session {
                 tabs.settings = settings;
                 tabs.pending = Some((gen, source.clone()));
                 tabs.open_error = None;
+                tabs.queued = queued;
             }
             _ => {
                 *self = Session::Loading {
@@ -6751,6 +6885,8 @@ impl Session {
                     render_scale,
                     phase: 0,
                     settings,
+                    queued,
+                    prior_error,
                 };
             }
         }
@@ -6760,14 +6896,69 @@ impl Session {
         )
     }
 
-    pub fn finish_open(&mut self, result: Result<Ready, OpenError>) {
-        let Some(gen) = self.loading_gen() else {
-            return;
+    /// Abre o próximo arquivo da fila da linha de comando, se houver. Uma
+    /// abertura por vez: o próximo só sai quando o anterior terminou, senão o
+    /// estado intermediário (e a fila) se perde.
+    fn drain_queued(&mut self) -> Task<Message> {
+        let Some(next) = self
+            .queued_mut()
+            .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)))
+        else {
+            return Task::none();
         };
-        self.apply_open(gen, result);
+        // O aviso de um arquivo que falhou na mesma leva não pode sumir só
+        // porque o seguinte começou a abrir: ele fica na faixa até outro
+        // arquivo falhar (ou até o lote terminar sem novidade).
+        let carried = match self {
+            Session::Ready(tabs) => tabs.open_error.take(),
+            _ => None,
+        };
+        let task = self.begin_open(next);
+        if let (Some(carried), Session::Ready(tabs)) = (carried, &mut *self) {
+            tabs.open_error = Some(carried);
+        }
+        task
     }
 
-    fn apply_open(&mut self, gen: u64, result: Result<Ready, OpenError>) {
+    fn queued_mut(&mut self) -> Option<&mut Vec<OpenSource>> {
+        match self {
+            Session::Loading { queued, .. } => Some(queued),
+            Session::Failed { queued, .. } => Some(queued),
+            Session::Ready(tabs) => Some(&mut tabs.queued),
+            Session::Empty(_) => None,
+        }
+    }
+
+    /// Tira a fila do estado atual (quem chama a devolve ao próximo estado).
+    fn take_queued(&mut self) -> Vec<OpenSource> {
+        self.queued_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Falha de um arquivo anterior que a próxima abertura carrega junto. Na
+    /// faixa de abas o texto precisa do nome do arquivo: a tela de erro o
+    /// mostra ao lado, a faixa não (L32).
+    fn prior_error(&self) -> Option<String> {
+        match self {
+            Session::Loading { prior_error, .. } => prior_error.clone(),
+            Session::Failed {
+                source, message, ..
+            } => Some(format!(
+                "{} {}: {message}",
+                self.lang().pick("Falha ao abrir", "Could not open"),
+                doc_file_name(source.path())
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn finish_open(&mut self, result: Result<Ready, OpenError>) -> Task<Message> {
+        let Some(gen) = self.loading_gen() else {
+            return Task::none();
+        };
+        self.apply_open(gen, result)
+    }
+
+    fn apply_open(&mut self, gen: u64, result: Result<Ready, OpenError>) -> Task<Message> {
         // Segunda aba (a janela já estava mostrando um documento) ou primeira?
         let new_tab = match self {
             Session::Loading { gen: current, .. } if *current == gen => false,
@@ -6778,7 +6969,7 @@ impl Session {
                 if let Ok(ready) = &result {
                     ready.close_engine();
                 }
-                return;
+                return Task::none();
             }
         };
         let recents = merge_recents(self.recents(), read_recents());
@@ -6811,13 +7002,18 @@ impl Session {
                 if new_tab {
                     // Aba nova: o documento que estava na tela continua inteiro.
                     let Session::Ready(tabs) = self else {
-                        return;
+                        return Task::none();
                     };
                     tabs.push(ready);
                 } else {
                     let settings = self.settings().carried();
                     let mut tabs = Tabs::single(ready);
                     tabs.settings = settings;
+                    // Fila e falhas anteriores da linha de comando atravessam a
+                    // primeira abertura: a faixa de abas é o lugar do aviso,
+                    // agora que existe faixa.
+                    tabs.open_error = self.prior_error();
+                    tabs.queued = self.take_queued();
                     *self = Session::Ready(tabs);
                 }
             }
@@ -6837,32 +7033,38 @@ impl Session {
                             err.message(lang)
                         ));
                     }
-                    return;
+                } else {
+                    let source = match self {
+                        Session::Loading { source, .. } => source.clone(),
+                        Session::Failed { source, .. } => source.clone(),
+                        Session::Ready(r) => r.source.clone(),
+                        Session::Empty(_) => return Task::none(),
+                    };
+                    let recents = match &err {
+                        OpenError::Io(_) => drop_recent(recents, source.path()),
+                        _ => recents,
+                    };
+                    let _ = save_recents(&recents);
+                    let settings = self.settings().carried();
+                    let queued = self.take_queued();
+                    *self = Session::Failed {
+                        source,
+                        message: err.message(lang),
+                        recents,
+                        gen,
+                        theme,
+                        lang,
+                        render_scale,
+                        settings,
+                        queued,
+                        warning: None,
+                    };
                 }
-                let source = match self {
-                    Session::Loading { source, .. } => source.clone(),
-                    Session::Failed { source, .. } => source.clone(),
-                    Session::Ready(r) => r.source.clone(),
-                    Session::Empty(_) => return,
-                };
-                let recents = match &err {
-                    OpenError::Io(_) => drop_recent(recents, source.path()),
-                    _ => recents,
-                };
-                let _ = save_recents(&recents);
-                let settings = self.settings().carried();
-                *self = Session::Failed {
-                    source,
-                    message: err.message(lang),
-                    recents,
-                    gen,
-                    theme,
-                    lang,
-                    render_scale,
-                    settings,
-                };
             }
         }
+        // O resto da linha de comando segue depois deste arquivo: cada um vira
+        // uma aba (a abertura em `Ready` entra como aba nova).
+        Task::batch([self.drain_queued()])
     }
 
     /// Liga/desliga o modo foco (issue #153). O painel ganha a altura do chrome
@@ -6919,7 +7121,7 @@ impl Session {
                 ..EmptyState::default()
             }));
         }
-        empty_tasks(lang)
+        Task::batch([empty_tasks(lang)])
     }
 
     /// Prévias dos cartões do Início, uma por vez (a worker do Pdfium é uma
@@ -7010,7 +7212,7 @@ impl Session {
             settings,
             ..EmptyState::default()
         });
-        empty_tasks(lang)
+        Task::batch([empty_tasks(lang)])
     }
 
     /// Fecha a aba `index` (⌘W ou o × da faixa). A última aba fecha a janela,
@@ -8003,16 +8205,28 @@ impl Session {
     }
 }
 
-/// OS appearance, queried once per process: the boot path and every test
-/// binary pay for a single spawn (`LazyLock`, as in `engine.rs`).
-static OS_DARK: LazyLock<Option<bool>> = LazyLock::new(query_os_dark);
-
 /// Boot theme read: the preference from prefs (missing/invalid → System) and
-/// the resolved `kiri::Theme`. `System` consults the OS appearance once and
-/// caches it for the process lifetime.
+/// the resolved `kiri::Theme`. `System` pinta com o escuro e pergunta ao
+/// desktop depois da primeira pintura (`Message::OsThemeQueried`): a consulta
+/// é um processo do sistema que pode demorar segundos, e abrir a janela não
+/// espera por ela (L47).
 fn boot_theme() -> (ThemePref, Theme) {
     let pref = read_theme_pref();
-    (pref, resolve_theme(pref, *OS_DARK))
+    (pref, resolve_theme(pref, None))
+}
+
+/// Consulta do tema do desktop fora do boot, numa thread própria: o futuro do
+/// `Task::perform` não segura a pintura nem a thread do `update`.
+fn os_theme_task() -> Task<Message> {
+    // Teste não sobe processo do desktop (o `Task::perform` já roda na
+    // criação): a resposta é injetada à mão em `OsThemeQueried`.
+    if cfg!(test) {
+        return Task::none();
+    }
+    Task::perform(
+        async { std::thread::spawn(query_os_dark).join().ok().flatten() },
+        Message::OsThemeQueried,
+    )
 }
 
 /// Preference → rendered theme. `os_dark: None` (query unavailable or
@@ -8068,10 +8282,73 @@ fn query_os_dark() -> Option<bool> {
     }
 }
 
-/// Platforms without a query (Linux today): `None` → Dark.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Linux: o tema do sistema vem do portal de aparência quando ele é
+/// exportado (`org.freedesktop.portal.Settings`) e do `gsettings` do GNOME
+/// quando não — o Ubuntu 24.04 não exporta o portal Settings, e é o
+/// `color-scheme` do desktop que responde (A4 do TSUR-124). Sem ninguém para
+/// responder, `None` e o `System` segue no escuro.
+#[cfg(target_os = "linux")]
 fn query_os_dark() -> Option<bool> {
-    None
+    // `gdbus call … Read org.freedesktop.appearance color-scheme` responde
+    // `(<uint32 1>,)` quando o portal existe.
+    if let Ok(out) = std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "-t",
+            "1",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            "/org/freedesktop/portal/desktop",
+            "--method",
+            "org.freedesktop.portal.Settings.Read",
+            "org.freedesktop.appearance",
+            "color-scheme",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            if let Some(dark) = parse_portal_color_scheme(&String::from_utf8_lossy(&out.stdout)) {
+                return Some(dark);
+            }
+        }
+    }
+    let out = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_gsettings_color_scheme(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `(<uint32 1>,)` = escuro, `2` = claro, `0` = sem preferência (A4).
+#[cfg(target_os = "linux")]
+fn parse_portal_color_scheme(stdout: &str) -> Option<bool> {
+    let digits: String = stdout
+        .split("uint32")
+        .nth(1)?
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    match digits.as_str() {
+        "1" => Some(true),
+        "2" => Some(false),
+        _ => None,
+    }
+}
+
+/// `'prefer-dark'` / `'prefer-light'` / `'default'` (A4).
+#[cfg(target_os = "linux")]
+fn parse_gsettings_color_scheme(stdout: &str) -> Option<bool> {
+    match stdout.trim().trim_matches('\'') {
+        "prefer-dark" => Some(true),
+        "prefer-light" => Some(false),
+        _ => None,
+    }
 }
 
 /// Eventos da janela e do teclado que viram mensagem (sem mouse).
@@ -8657,6 +8934,104 @@ fn open_default_apps_settings() {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "ms-settings:defaultapps"])
         .spawn();
+}
+
+/// Id do desktop entry que o bundle instala.
+#[cfg(target_os = "linux")]
+const DESKTOP_ID: &str = "tsurupdf.desktop";
+
+#[cfg(all(target_os = "linux", test))]
+thread_local! {
+    /// Diretórios de busca trocados no teste: o `~/.local/share` da máquina que
+    /// roda não decide o resultado nem recebe escrita.
+    static READER_DIRS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Troca os diretórios de busca do `.desktop` durante `f` (só teste).
+#[cfg(all(target_os = "linux", test))]
+fn with_reader_dirs<R>(dirs: Vec<PathBuf>, f: impl FnOnce() -> R) -> R {
+    let previous = READER_DIRS.with(|slot| slot.borrow_mut().replace(dirs));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    READER_DIRS.with(|slot| *slot.borrow_mut() = previous);
+    match result {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Roda `f` como se nenhum `tsurupdf.desktop` estivesse instalado (só teste).
+#[cfg(all(test, target_os = "linux"))]
+fn no_installed_desktop_entry<R>(f: impl FnOnce() -> R) -> R {
+    with_reader_dirs(Vec::new(), f)
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+fn no_installed_desktop_entry<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Onde um `tsurupdf.desktop` instalado pode estar, na ordem do XDG: dados do
+/// usuário, dados do sistema (incluindo o runtime do Flatpak).
+#[cfg(target_os = "linux")]
+fn desktop_entry_dirs() -> Vec<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dirs) = READER_DIRS.with(|slot| slot.borrow().clone()) {
+            return dirs;
+        }
+    }
+    let mut dirs = Vec::new();
+    match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        Some(home) => dirs.push(PathBuf::from(home).join("applications")),
+        None => {
+            if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+                dirs.push(PathBuf::from(home).join(".local/share/applications"));
+            }
+        }
+    }
+    match std::env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty()) {
+        Some(list) => {
+            dirs.extend(std::env::split_paths(&list).map(|dir| dir.join("applications")));
+        }
+        None => {
+            dirs.push(PathBuf::from("/usr/local/share/applications"));
+            dirs.push(PathBuf::from("/usr/share/applications"));
+        }
+    }
+    dirs.push(PathBuf::from("/app/share/applications"));
+    dirs
+}
+
+/// Primeiro `.desktop` instalado. Sem ele o `xdg-mime` gravaria no
+/// `mimeapps.list` uma associação para um id que não existe, e o gerenciador
+/// de arquivos ficaria com um padrão quebrado.
+#[cfg(target_os = "linux")]
+fn find_desktop_entry(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(DESKTOP_ID))
+        .find(|path| path.is_file())
+}
+
+/// Leitor padrão no Linux pelo próprio sistema (`xdg-mime`, escopo do
+/// usuário: `~/.config/mimeapps.list`, sem root). Fire-and-forget, como os
+/// Ajustes do SO: a linha do Sobre é o caminho manual (L50).
+#[cfg(target_os = "linux")]
+fn default_reader_command() -> std::process::Command {
+    let mut command = std::process::Command::new("xdg-mime");
+    command
+        .args(["default", DESKTOP_ID, "application/pdf"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn set_default_reader() -> bool {
+    if find_desktop_entry(&desktop_entry_dirs()).is_none() {
+        return false;
+    }
+    default_reader_command().spawn().is_ok()
 }
 
 /// Abre os Ajustes do macOS na tela Arquivos e Pastas (o prompt do TCC não
@@ -11834,6 +12209,45 @@ fn should_reload(
     !has_unsaved && stored != current
 }
 
+/// O que a assinatura de auto-reload vigia: cada aba com a identidade que a
+/// sessão conhece. É a chave da assinatura (`run_with`), então quando uma aba
+/// muda de identidade o stream nasce de novo com a nova linha de base — e
+/// parado ele só faz `stat`, sem emitir nada (L41).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiskWatch(Vec<(PathBuf, Option<(u64, u64)>)>);
+
+/// Stream do auto-reload: a cada `RELOAD_POLL` compara a identidade dos
+/// arquivos com a linha de base e emite `FileTick` só se alguma mudou. A
+/// linha de base anda junto, então um arquivo que muda e não recarrega
+/// (trabalho não salvo) não volta a acender a cada tique.
+fn disk_changes(watch: &DiskWatch) -> impl iced::futures::Stream<Item = Message> {
+    disk_changes_with(watch, RELOAD_POLL)
+}
+
+/// O mesmo stream com intervalo explícito (o teste não espera 2 s).
+fn disk_changes_with(
+    watch: &DiskWatch,
+    poll: std::time::Duration,
+) -> impl iced::futures::Stream<Item = Message> {
+    let seen = watch.0.clone();
+    iced::futures::stream::unfold(seen, move |mut seen| async move {
+        loop {
+            tokio::time::sleep(poll).await;
+            let mut changed = false;
+            for (path, identity) in &mut seen {
+                let current = file_identity(path);
+                if current != *identity {
+                    *identity = current;
+                    changed = true;
+                }
+            }
+            if changed {
+                return Some((Message::FileTick, seen));
+            }
+        }
+    })
+}
+
 fn schedule_reload(doc: &mut Ready, current: Option<(u64, u64)>) -> Task<Message> {
     doc.reload_inflight = true;
     let doc_gen = doc.open_gen;
@@ -12863,7 +13277,7 @@ mod tests {
 
             // Abrir com uma aba aberta entra em aba nova (não substitui).
             let _ = session.begin_open(second.source.clone());
-            session.finish_open(Ok(second));
+            let _ = session.finish_open(Ok(second));
             apply(&mut session, Message::Nav(NavCmd::GoTo(PageNo::first())));
             apply(
                 &mut session,
@@ -12918,7 +13332,7 @@ mod tests {
             let source = ready.source.clone();
             let mut session = Session::Ready(Tabs::single(ready));
             let _ = session.begin_open(source);
-            session.finish_open(Err(OpenError::Engine("motor quebrou".into())));
+            let _ = session.finish_open(Err(OpenError::Engine("motor quebrou".into())));
             let Session::Ready(tabs) = &session else {
                 panic!("esperava Ready, veio {session:?}");
             };
@@ -13122,7 +13536,7 @@ mod tests {
                 ..EmptyState::default()
             });
             let _ = session.begin_open(OpenSource::Path(pdf.clone()));
-            session.finish_open(Err(OpenError::Engine("sem motor no teste".into())));
+            let _ = session.finish_open(Err(OpenError::Engine("sem motor no teste".into())));
             match &session {
                 Session::Failed { recents, .. } => {
                     assert!(recents.contains(&PathBuf::from("/tmp/older.pdf")));
@@ -13137,7 +13551,7 @@ mod tests {
                 ..EmptyState::default()
             });
             let _ = session.begin_open(ready.source.clone());
-            session.finish_open(Ok(ready));
+            let _ = session.finish_open(Ok(ready));
             match &session {
                 Session::Ready(ready) => {
                     assert!(!ready.signatures_open);
@@ -13168,7 +13582,7 @@ mod tests {
         isolated(|| {
             let mut session = Session::Empty(EmptyState::default());
             let _ = session.begin_open(OpenSource::Path(PathBuf::from("/tmp/falha.pdf")));
-            session.finish_open(Err(OpenError::Engine("motor quebrou".into())));
+            let _ = session.finish_open(Err(OpenError::Engine("motor quebrou".into())));
             assert!(matches!(session, Session::Failed { .. }));
             apply(&mut session, Message::Close);
             assert!(matches!(session, Session::Empty(_)));
@@ -13184,7 +13598,7 @@ mod tests {
                 ..EmptyState::default()
             });
             let _ = session.begin_open(OpenSource::Path(missing.clone()));
-            session.finish_open(Err(OpenError::Io("arquivo em falta".into())));
+            let _ = session.finish_open(Err(OpenError::Io("arquivo em falta".into())));
             match &session {
                 Session::Failed {
                     recents, message, ..
@@ -15046,9 +15460,13 @@ mod tests {
         apply(&mut session, Message::OpenPalette);
         apply(&mut session, Message::PaletteQuery("open".into()));
         let palette = home_palette(&session).expect("paleta aberta");
-        let titles: Vec<&str> = palette.items().iter().map(|item| item.title()).collect();
+        let titles: Vec<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
         assert!(
-            titles.contains(&"Open PDF…"),
+            titles.iter().any(|title| title == "Open PDF…"),
             "títulos das ações seguem o idioma da sessão: {titles:?}"
         );
     }
@@ -16392,7 +16810,73 @@ mod tests {
     }
 
     #[test]
+    fn boot_skips_the_update_check_where_the_app_cannot_install() {
+        if can_install_in_app() {
+            return;
+        }
+        // Linux: instalar pelo app é `Unsupported`, então um `curl` em todo
+        // launch não teria o que oferecer — a checagem fica para o clique (L42).
+        let (mut session, _) = Session::empty().boot();
+        assert_eq!(session.settings().update, UpdateState::Idle);
+        apply(&mut session, Message::ToggleSettings);
+        assert_eq!(session.settings().update, UpdateState::Checking);
+    }
+
+    /// A resposta do desktop chega depois da primeira pintura e manda só
+    /// enquanto a preferência é `Sistema` (L47).
+    #[test]
+    fn the_desktop_theme_applies_after_the_first_paint() {
+        isolated(|| {
+            let mut session = Session::empty();
+            apply(&mut session, Message::OsThemeQueried(Some(false)));
+            assert_eq!(session.theme(), Theme::Light, "a resposta do desktop vale");
+
+            // Escolha explícita não é sobrescrita por consulta atrasada.
+            apply(&mut session, Message::SetTheme(ThemePref::Dark));
+            apply(&mut session, Message::OsThemeQueried(Some(false)));
+            assert_eq!(session.theme(), Theme::Dark);
+
+            // Sem resposta (portal e gsettings mudos) o `Sistema` pinta o
+            // default dele: sair de Claro não deixa a janela clara com a
+            // preferência dizendo `Sistema`.
+            apply(&mut session, Message::SetTheme(ThemePref::Light));
+            assert_eq!(session.theme(), Theme::Light);
+            apply(&mut session, Message::SetTheme(ThemePref::System));
+            apply(&mut session, Message::OsThemeQueried(None));
+            assert_eq!(session.theme(), Theme::Dark);
+            assert_eq!(session.settings().theme_pref, ThemePref::System);
+        });
+    }
+
+    /// O `color-scheme` do desktop decide o tema `Sistema` no Linux (L47).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_desktop_color_scheme_decides_the_system_theme() {
+        // Portal Settings (quando exportado).
+        assert_eq!(parse_portal_color_scheme("(<uint32 1>,)\n"), Some(true));
+        assert_eq!(parse_portal_color_scheme("(<uint32 2>,)\n"), Some(false));
+        assert_eq!(parse_portal_color_scheme("(<uint32 0>,)\n"), None);
+        assert_eq!(parse_portal_color_scheme(""), None);
+        assert_eq!(parse_portal_color_scheme("Error: no such interface"), None);
+        // gsettings (Ubuntu 24.04, que não exporta o portal Settings).
+        assert_eq!(parse_gsettings_color_scheme("'prefer-dark'\n"), Some(true));
+        assert_eq!(
+            parse_gsettings_color_scheme("'prefer-light'\n"),
+            Some(false)
+        );
+        assert_eq!(parse_gsettings_color_scheme("'default'\n"), None);
+        assert_eq!(parse_gsettings_color_scheme(""), None);
+        // A decisão combinada com a preferência.
+        assert_eq!(resolve_theme(ThemePref::System, Some(false)), Theme::Light);
+        assert_eq!(resolve_theme(ThemePref::System, Some(true)), Theme::Dark);
+        assert_eq!(resolve_theme(ThemePref::System, None), Theme::Dark);
+    }
+
+    #[test]
     fn boot_checks_for_update_once_without_opening_settings() {
+        if !can_install_in_app() {
+            return;
+        }
         let (mut session, _) = Session::empty().boot();
         assert_eq!(session.settings().update, UpdateState::Checking);
         assert!(!session.settings().open);
@@ -16413,6 +16897,294 @@ mod tests {
 
         let (opening, _) = Session::open_path(PathBuf::from("/tmp/nao-existe.pdf")).boot();
         assert_eq!(opening.settings().update, UpdateState::Checking);
+    }
+
+    /// `tsurupdf a.pdf b.pdf` (o `%F` do `.desktop`) abre os dois: o primeiro
+    /// entra na tela e o segundo fica na fila de abas (L32).
+    #[test]
+    fn cli_opens_every_file_in_its_own_tab() {
+        isolated(|| {
+            let Some(first) = sample_ready() else {
+                return;
+            };
+            let second_path = PathBuf::from("/tmp/segundo.pdf");
+            let mut session =
+                Session::from_cli(vec![first.source.path().to_path_buf(), second_path.clone()]);
+            let Session::Loading { queued, .. } = &session else {
+                panic!("o primeiro arquivo abre na tela: {session:?}");
+            };
+            assert_eq!(queued.len(), 1, "o segundo espera na fila");
+            let _ = session.finish_open(Ok(first));
+            let Session::Ready(tabs) = &session else {
+                panic!("o primeiro arquivo virou aba: {session:?}");
+            };
+            assert_eq!(tabs.len(), 1);
+            let (gen, pending) = tabs.pending.clone().expect("o segundo já foi pedido");
+            assert_eq!(pending.path(), second_path.as_path());
+            assert_eq!(pending.path(), second_path.as_path());
+            // A segunda aba entra como aba nova quando o arquivo chega.
+            let Some(mut second) = sample_ready() else {
+                return;
+            };
+            second.source = OpenSource::Path(second_path.clone());
+            let _ = session.finish_open(Ok(second));
+            let Session::Ready(tabs) = &session else {
+                panic!("o segundo arquivo virou aba nova: {session:?}");
+            };
+            assert_eq!(tabs.len(), 2, "N arquivos, N abas");
+            assert_eq!(tabs.active().source.path(), second_path.as_path());
+            assert_eq!(tabs.pending_gen(), None, "fila vazia: nada pendente");
+            let _ = gen;
+        });
+    }
+
+    /// Arquivo que falha no meio da fila não some calado: a falha fica na
+    /// faixa de abas e os seguintes continuam abrindo (L32).
+    #[test]
+    fn a_failed_file_in_the_cli_queue_keeps_the_rest_going() {
+        isolated(|| {
+            let mut session = Session::from_cli(vec![
+                PathBuf::from("/tmp/primeiro.pdf"),
+                PathBuf::from("/tmp/segundo.pdf"),
+            ]);
+            let _ = session.finish_open(Err(OpenError::Io("sumiu".into())));
+            // O próximo da fila já está sendo aberto, e a falha viaja com ele
+            // para a faixa de abas.
+            let Session::Loading {
+                source,
+                prior_error,
+                ..
+            } = &session
+            else {
+                panic!("a fila segue: {session:?}");
+            };
+            assert_eq!(source.path(), Path::new("/tmp/segundo.pdf"));
+            let prior = prior_error.clone().expect("a falha do primeiro viaja");
+            assert!(prior.contains("primeiro.pdf"), "{prior}");
+        });
+    }
+
+    /// O aviso de um arquivo que falhou no meio do lote continua na faixa de
+    /// abas enquanto o seguinte abre (L32).
+    #[test]
+    fn a_batch_error_stays_in_the_tab_strip_while_the_next_file_opens() {
+        isolated(|| {
+            let Some(first) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::from_cli(vec![
+                first.source.path().to_path_buf(),
+                PathBuf::from("/tmp/nao-abre.pdf"),
+                PathBuf::from("/tmp/ultimo.pdf"),
+            ]);
+            let _ = session.finish_open(Ok(first));
+            // Segundo arquivo da fila é o que falha; o terceiro segue.
+            let Session::Ready(tabs) = &mut session else {
+                panic!("o primeiro abriu: {session:?}");
+            };
+            let (_, pending) = tabs.pending.take().expect("o segundo foi pedido");
+            assert_eq!(pending.path(), Path::new("/tmp/nao-abre.pdf"));
+            tabs.pending = Some((1, pending));
+            let _ = session.finish_open(Err(OpenError::Io("nao abriu".into())));
+            let Session::Ready(tabs) = &session else {
+                panic!("a janela segue com abas: {session:?}");
+            };
+            let (_, pending) = tabs.pending.clone().expect("o terceiro foi pedido");
+            assert_eq!(pending.path(), Path::new("/tmp/ultimo.pdf"));
+            let notice = tabs.open_error.clone().expect("a falha fica na faixa");
+            assert!(notice.contains("nao-abre.pdf"), "{notice}");
+            // O último da fila abre: entrar a aba nova não pode apagar o aviso
+            // do arquivo que falhou no mesmo lote.
+            let Some(mut last) = sample_ready() else {
+                return;
+            };
+            last.source = OpenSource::Path(PathBuf::from("/tmp/ultimo.pdf"));
+            let _ = session.finish_open(Ok(last));
+            let Session::Ready(tabs) = &session else {
+                panic!("o terceiro abriu: {session:?}");
+            };
+            assert_eq!(tabs.len(), 2, "duas abas abertas");
+            let notice = tabs
+                .open_error
+                .clone()
+                .expect("o aviso sobrevive à aba nova");
+            assert!(notice.contains("nao-abre.pdf"), "{notice}");
+        });
+    }
+
+    /// O `.desktop` do bundle autoriza o `xdg-mime`: sem ele instalado o
+    /// `mimeapps.list` ganharia um id que não existe (L50). A busca roda sobre
+    /// diretórios temporários — o `~/.local/share` da máquina não é tocado.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_default_reader_needs_an_installed_desktop_entry() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("tsuro-desktop-{}-{stamp}", std::process::id()));
+        let empty = root.join("sem-entrada");
+        let installed = root.join("com-entrada");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        assert_eq!(find_desktop_entry(std::slice::from_ref(&empty)), None);
+        assert!(
+            !with_reader_dirs(vec![empty.clone()], set_default_reader),
+            "sem `.desktop` instalado nada é registrado"
+        );
+        std::fs::write(
+            installed.join(DESKTOP_ID),
+            "[Desktop Entry]\nName=TsuruPDF\n",
+        )
+        .unwrap();
+        assert_eq!(
+            find_desktop_entry(&[empty.clone(), installed.clone()]),
+            Some(installed.join(DESKTOP_ID)),
+            "pula o diretório sem o arquivo"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        // O comando montado é o do XDG: `xdg-mime default <id> <mime>`.
+        assert_eq!(
+            default_reader_command()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["default", DESKTOP_ID, "application/pdf"]
+        );
+    }
+
+    /// "Abrir outro" na tela de erro: sem seletor no ambiente, o gesto deixa de
+    /// ser mudo — o aviso aparece na segunda linha da tela (L34).
+    #[test]
+    fn a_picker_without_backend_warns_where_the_state_can_show_it() {
+        isolated(|| {
+            let mut failed = Session::from_cli(vec![PathBuf::from("/tmp/sumiu.pdf")]);
+            let _ = failed.finish_open(Err(OpenError::Io("sumiu".into())));
+            let Session::Failed { warning, .. } = &failed else {
+                panic!("arquivo ilegível cai em Failed: {failed:?}");
+            };
+            assert_eq!(warning, &None, "a tela abre sem aviso");
+            failed.picker_unavailable(OpenSource::no_file_dialog_message(Lang::Pt));
+            let Session::Failed { warning, .. } = &failed else {
+                panic!("o aviso não troca o estado: {failed:?}");
+            };
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("seletor") || w.contains("picker")),
+                "o aviso explica o seletor: {warning:?}"
+            );
+
+            // Na tela vazia o mesmo aviso vai para a linha do Início.
+            let mut empty = Session::empty();
+            empty.picker_unavailable("sem seletor".into());
+            assert!(
+                matches!(&empty, Session::Empty(home) if home.open_notice.as_deref() == Some("sem seletor")),
+                "o Início mostra o aviso"
+            );
+        });
+    }
+
+    /// O botão "Abrir outro" continua ligado ao seletor: uma escolha na tela de
+    /// erro leva direto a abrir o arquivo (L34). O `PickFile` em si levanta o
+    /// painel do SO e não roda em teste — o que se prova aqui é o roteamento
+    /// da escolha, que era onde o gesto morria.
+    #[test]
+    fn a_pick_from_the_failed_screen_opens_the_chosen_document() {
+        isolated(|| {
+            let mut session = Session::from_cli(vec![PathBuf::from("/tmp/sumiu.pdf")]);
+            let _ = session.finish_open(Err(OpenError::Io("sumiu".into())));
+            assert!(matches!(session, Session::Failed { .. }));
+            apply(
+                &mut session,
+                Message::PickedFile(Some(OpenSource::Path(PathBuf::from("/tmp/outro.pdf")))),
+            );
+            let Session::Loading { source, .. } = &session else {
+                panic!("a escolha abre o arquivo: {session:?}");
+            };
+            assert_eq!(source.path(), Path::new("/tmp/outro.pdf"));
+        });
+    }
+
+    /// Mesmo wiring na tela vazia: o botão "Abrir PDF" abre o que foi escolhido.
+    #[test]
+    fn a_pick_from_the_empty_screen_opens_the_chosen_document() {
+        isolated(|| {
+            let mut session = Session::empty();
+            apply(
+                &mut session,
+                Message::PickedFile(Some(OpenSource::Path(PathBuf::from("/tmp/a.pdf")))),
+            );
+            assert!(
+                matches!(session, Session::Loading { .. }),
+                "o arquivo escolhido abre"
+            );
+        });
+    }
+
+    /// Título da janela pelo documento ativo (L49).
+    #[test]
+    fn window_title_follows_the_active_document() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let name = ready
+            .source
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut session = Session::Ready(Tabs::single(ready));
+        assert_eq!(session.window_title(), format!("{name} — TsuruPDF"));
+        apply(&mut session, Message::GoHome);
+        assert_eq!(
+            session.window_title(),
+            "TsuruPDF",
+            "Início não tem documento"
+        );
+        let mut failed = Session::from_cli(vec![PathBuf::from("/tmp/sumiu.pdf")]);
+        let _ = failed.finish_open(Err(OpenError::Io("sumiu".into())));
+        assert_eq!(failed.window_title(), "TsuruPDF");
+    }
+
+    /// O poll de auto-reload só fala quando o arquivo muda (L41): parado, ele
+    /// faz `stat` e não emite nada — antes o tique cru repintava a janela.
+    #[test]
+    fn disk_watch_emits_only_when_the_file_changes() {
+        use iced::futures::StreamExt;
+        use std::time::Duration;
+
+        let Some((ready, dir)) = temp_copy_ready() else {
+            return;
+        };
+        let path = ready.source.path().to_path_buf();
+        let watch = DiskWatch(vec![(path.clone(), ready.disk_identity)]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime do teste");
+        let mut stream = Box::pin(disk_changes_with(&watch, Duration::from_millis(20)));
+        let idle = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(120), stream.next()).await
+        });
+        assert!(idle.is_err(), "sem mudança no disco, nenhum tique");
+
+        std::fs::write(&path, b"%PDF-1.4 mudou").unwrap();
+        let tick = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), stream.next()).await });
+        assert!(
+            matches!(tick, Ok(Some(Message::FileTick))),
+            "a mudança emite um tique: {tick:?}"
+        );
+        // Depois de emitir, a linha de base anda: o mesmo arquivo parado não
+        // volta a acender (senão a repintura de 2 s continuaria).
+        let again = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(120), stream.next()).await
+        });
+        assert!(again.is_err(), "arquivo parado não repete o tique");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -16490,13 +17262,15 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn set_default_reader_on_home_opens_about_and_closes_settings() {
-        let mut session = Session::empty();
-        apply(&mut session, Message::ToggleSettings);
-        apply(&mut session, Message::SetDefaultReader);
-        assert!(!session.settings().open);
-        assert!(matches!(&session, Session::Empty(home) if home.about_open));
-        apply(&mut session, Message::ClosePrintDialog);
-        assert!(matches!(&session, Session::Empty(home) if !home.about_open));
+        no_installed_desktop_entry(|| {
+            let mut session = Session::empty();
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::SetDefaultReader);
+            assert!(!session.settings().open);
+            assert!(matches!(&session, Session::Empty(home) if home.about_open));
+            apply(&mut session, Message::ClosePrintDialog);
+            assert!(matches!(&session, Session::Empty(home) if !home.about_open));
+        });
     }
 
     #[test]
@@ -16517,7 +17291,7 @@ mod tests {
                 "abrir um PDF não refaz a checagem"
             );
             let ready = sample_ready().expect("settings regression requires fixture and Pdfium");
-            session.finish_open(Ok(ready));
+            let _ = session.finish_open(Ok(ready));
             let Session::Ready(tabs) = &session else {
                 panic!("opened document must become the tab");
             };
@@ -17604,11 +18378,11 @@ mod tests {
             };
             assert_eq!(tabs.settings.update, UpdateState::Current);
             #[cfg(not(target_os = "windows"))]
-            {
+            no_installed_desktop_entry(|| {
                 apply(&mut session, Message::SetDefaultReader);
                 assert!(active_ready(&session).about_open);
                 assert!(!session.settings().open);
-            }
+            });
         });
         let _ = std::fs::remove_file(prefs);
     }
@@ -17631,7 +18405,7 @@ mod tests {
                 Some(path.as_path())
             );
             assert_eq!(tabs.settings.update, UpdateState::Checking);
-            session.finish_open(Ok(second));
+            let _ = session.finish_open(Ok(second));
             apply(
                 &mut session,
                 Message::UpdateChecked(Channel::Stable, Ok("v0.4.0".into())),
@@ -18497,7 +19271,7 @@ mod tests {
             "documento novo nasce sem prefs"
         );
         let _ = session.begin_open(OpenSource::Path(sample_pdf()));
-        session.finish_open(Ok(other));
+        let _ = session.finish_open(Ok(other));
         apply(&mut session, Message::OpenPrintDialog);
         let dialog = active_ready(&session)
             .print_dialog
@@ -18973,7 +19747,7 @@ mod tests {
             second.annotations.push(unsaved_mark());
             let mut session = Session::Ready(Tabs::single(first));
             let _ = session.begin_open(second.source.clone());
-            session.finish_open(Ok(second));
+            let _ = session.finish_open(Ok(second));
             apply(&mut session, Message::CloseTabActive);
             match &session {
                 Session::Ready(tabs) => {
@@ -20557,7 +21331,7 @@ mod tests {
                     return;
                 };
                 let _ = session.begin_open(OpenSource::Path(path.clone()));
-                session.finish_open(Ok(reopened));
+                let _ = session.finish_open(Ok(reopened));
                 match &session {
                     Session::Ready(ready) => {
                         assert_eq!(ready.visible, target);
@@ -21345,7 +22119,7 @@ mod tests {
                 return;
             };
             let _ = session.begin_open(OpenSource::Path(path));
-            session.finish_open(Ok(ready));
+            let _ = session.finish_open(Ok(ready));
             match &session {
                 Session::Ready(ready) => {
                     assert!(!ready.signatures_open);
@@ -21362,7 +22136,7 @@ mod tests {
             save_recents(&[PathBuf::from("/tmp/disk.pdf")]).unwrap();
             let mut session = Session::Empty(EmptyState::default());
             let _ = session.begin_open(OpenSource::Path(PathBuf::from("/tmp/new.pdf")));
-            session.finish_open(Err(OpenError::Engine("sem motor no teste".into())));
+            let _ = session.finish_open(Err(OpenError::Engine("sem motor no teste".into())));
             match &session {
                 Session::Failed { recents, .. } => {
                     assert!(recents.contains(&PathBuf::from("/tmp/disk.pdf")));
@@ -21383,6 +22157,8 @@ mod tests {
             render_scale: 1.0,
             phase: 0,
             settings: SettingsPanel::default(),
+            queued: Vec::new(),
+            prior_error: None,
         };
         apply(
             &mut session,
@@ -21831,7 +22607,7 @@ mod tests {
         let Some(second) = second else {
             return;
         };
-        session.finish_open(Ok(second));
+        let _ = session.finish_open(Ok(second));
         let Session::Ready(tabs) = &session else {
             panic!("expected Ready");
         };
@@ -22787,7 +23563,8 @@ mod tests {
         crate::prefs::with_prefs_path(prefs.clone(), || {
             let _ = std::fs::remove_file(&prefs);
             let mut session = Session::empty();
-            assert_eq!(session.lang(), Lang::Pt);
+            // Sem prefs, o idioma é o do locale do sistema (L48): o teste crava
+            // o escolhido em vez de supor PT.
             apply(&mut session, Message::SetLang(Lang::En));
             assert_eq!(session.lang(), Lang::En);
             assert_eq!(crate::prefs::read_lang(), Lang::En);
@@ -26076,7 +26853,7 @@ mod tests {
                 .expect("paleta aberta")
                 .selected_item()
                 .map(PaletteItem::title),
-            Some(title),
+            Some(std::borrow::Cow::Borrowed(title)),
             "{id:?}: a query não isolou a linha da ação"
         );
         apply(session, Message::PaletteConfirm);
@@ -26929,11 +27706,19 @@ mod tests {
         // Toda ação registrada entra na lista — descoberta não depende de
         // uma segunda tabela — e carrega uma segunda linha útil.
         let mut palette = PaletteState::fresh(PaletteContext::default());
-        let refreshed: HashSet<&str> = palette.items().iter().map(|item| item.title()).collect();
-        assert_eq!(refreshed, titles);
+        let refreshed: HashSet<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
+        assert_eq!(refreshed, titles.iter().map(|t| t.to_string()).collect());
         palette.set_query(String::new());
-        let again: HashSet<&str> = palette.items().iter().map(|item| item.title()).collect();
-        assert_eq!(again, titles);
+        let again: HashSet<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
+        assert_eq!(again, titles.iter().map(|t| t.to_string()).collect());
         // Rótulo não vazio nos dois idiomas; a tecla na segunda linha é
         // provada contra o handler em
         // `palette_shortcut_hints_match_keyboard_dispatch`, não contra o
@@ -27523,7 +28308,11 @@ mod tests {
         assert_eq!(palette_match("   ", "qualquer"), Some(0));
         let mut palette = PaletteState::fresh(PaletteContext::default());
         palette.set_query("im".into());
-        let titles: Vec<&str> = palette.items().iter().map(|item| item.title()).collect();
+        let titles: Vec<String> = palette
+            .items()
+            .iter()
+            .map(|item| item.title().into_owned())
+            .collect();
         assert_eq!(
             titles,
             vec!["Diminuir zoom", "Imprimir…", "Salvar cópia com marcações…",]
@@ -27643,16 +28432,23 @@ mod tests {
         match &session {
             Session::Ready(tabs) => {
                 let palette = tabs.palette().expect("aberta");
-                let titles: Vec<&str> = palette.items().iter().map(|item| item.title()).collect();
+                let titles: Vec<String> = palette
+                    .items()
+                    .iter()
+                    .map(|item| item.title().into_owned())
+                    .collect();
                 for expect in ["A", "A1", "A2", "B", "outro.pdf", "terceiro.pdf"] {
-                    assert!(titles.contains(&expect), "falta {expect} em {titles:?}");
+                    assert!(
+                        titles.iter().any(|title| title == expect),
+                        "falta {expect} em {titles:?}"
+                    );
                 }
                 let current_name = current
                     .file_name()
                     .and_then(|name| name.to_str())
                     .expect("nome do fixture");
                 assert!(
-                    !titles.contains(&current_name),
+                    !titles.iter().any(|title| title == current_name),
                     "atual vazou para recents: {titles:?}"
                 );
                 assert_eq!(
@@ -27680,12 +28476,12 @@ mod tests {
         apply(&mut session, Message::PaletteQuery("a1".into()));
         match &session {
             Session::Ready(tabs) => {
-                let titles: Vec<&str> = tabs
+                let titles: Vec<String> = tabs
                     .palette()
                     .expect("aberta")
                     .items()
                     .iter()
-                    .map(|item| item.title())
+                    .map(|item| item.title().into_owned())
                     .collect();
                 assert_eq!(titles, vec!["A1"]);
             }
@@ -27694,12 +28490,12 @@ mod tests {
         apply(&mut session, Message::PaletteQuery("atas".into()));
         match &session {
             Session::Ready(tabs) => {
-                let titles: Vec<&str> = tabs
+                let titles: Vec<String> = tabs
                     .palette()
                     .expect("aberta")
                     .items()
                     .iter()
-                    .map(|item| item.title())
+                    .map(|item| item.title().into_owned())
                     .collect();
                 // "atas" casa o recent por substring e a ação de escopo por
                 // subsequência (a, t, a, s em "Marcações em todos os PDFs abertos").
@@ -29091,7 +29887,7 @@ mod tests {
     fn annot_titles(items: Vec<(u8, SourceRank, PaletteItem)>) -> Vec<String> {
         items
             .into_iter()
-            .map(|(_, _, item)| item.title().to_owned())
+            .map(|(_, _, item)| item.title().into_owned())
             .collect()
     }
 
@@ -29651,6 +30447,243 @@ mod tests {
         assert!(
             ready.surface(page, scale).is_none(),
             "a superfície antiga não vale como atual: o próximo render repinta"
+        );
+    }
+
+    // ============================================================
+    // Candidatos U4 (CLA-122) — lacunas de teste da frente Linux:
+    // cold start, vários PDFs, PDFs grandes e nome não-UTF-8.
+    // ============================================================
+
+    /// PDF cru com `pages` páginas vazias e um único stream de conteúdo
+    /// compartilhado: fixture sintética para medir o custo de abertura sem
+    /// depender de `public/samples` (que é somente leitura).
+    fn synthetic_pdf(pages: usize) -> Vec<u8> {
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", i + 4)).collect();
+        let mut body = String::from("%PDF-1.4\n");
+        let mut offsets: Vec<usize> = Vec::new();
+        let mut push = |body: &mut String, num: usize, payload: String| {
+            offsets.push(body.len());
+            body.push_str(&format!("{num} 0 obj\n{payload}\nendobj\n"));
+        };
+        push(
+            &mut body,
+            1,
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        );
+        push(
+            &mut body,
+            2,
+            format!(
+                "<< /Type /Pages /Count {pages} /Kids [{}] >>",
+                kids.join(" ")
+            ),
+        );
+        push(
+            &mut body,
+            3,
+            "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+        );
+        for page in 0..pages {
+            push(
+                &mut body,
+                page + 4,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 3 0 R >>"
+                    .to_string(),
+            );
+        }
+        let xref_at = body.len();
+        let size = offsets.len() + 1;
+        body.push_str(&format!("xref\n0 {size}\n0000000000 65535 f \n"));
+        for offset in &offsets {
+            body.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        body.push_str(&format!(
+            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
+        ));
+        body.into_bytes()
+    }
+
+    /// O custo de abrir não cresce com a contagem de páginas: a sessão pede o
+    /// render da página visível e nada mais. Um PDF de 400 páginas é o que
+    /// separa "abre em 1 s" de "abre em 40 s" na primeira pintura.
+    #[test]
+    fn a_long_document_opens_without_touching_every_page() {
+        let pages = 400;
+        let bytes = synthetic_pdf(pages);
+        let path = std::env::temp_dir().join("u4-long.pdf");
+        if std::fs::write(&path, &bytes).is_err() {
+            return;
+        }
+        let doc =
+            match Document::from_bytes(OpenSource::Path(path.clone()), Arc::<[u8]>::from(bytes)) {
+                Ok(doc) => doc,
+                Err(OpenError::Engine(err)) if err.contains("Pdfium") => {
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                Err(err) => panic!("o PDF sintético não abriu: {}", err.message(Lang::Pt)),
+            };
+        assert_eq!(doc.page_count(), pages as u32);
+        let mut session = Session::Ready(Tabs::single(doc));
+        let _ = session.schedule_work();
+        let ready = ready_mut(&mut session);
+        let mut requested: Vec<u32> = ready.render_inflight.iter().map(|key| key.0).collect();
+        requested.sort_unstable();
+        assert_eq!(
+            requested,
+            vec![0],
+            "só a página visível é pedida na abertura"
+        );
+        assert!(
+            ready.pages.text.iter().all(Option::is_none),
+            "nenhum texto é extraído na abertura, em página nenhuma"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// O auto-reload (L41) vigia todas as abas, não a primeira: fechar uma aba
+    /// tira o arquivo da vigia, senão um arquivo que não está mais aberto
+    /// continua acordando o app a cada 2 s.
+    #[test]
+    fn disk_watch_covers_every_open_tab_and_drops_a_closed_one() {
+        let Some((first, dir_a)) = temp_copy_ready() else {
+            return;
+        };
+        let Some((second, dir_b)) = temp_copy_ready() else {
+            return;
+        };
+        let path_a = first.source.path().to_path_buf();
+        let path_b = second.source.path().to_path_buf();
+        let mut session = Session::Ready(Tabs::single(first));
+        let _ = session.begin_open(second.source.clone());
+        let _ = session.finish_open(Ok(second));
+        let watched: Vec<PathBuf> = session
+            .disk_watch()
+            .0
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(watched, vec![path_a.clone(), path_b], "N abas, N vigias");
+
+        apply(&mut session, Message::CloseTab(1));
+        let watched: Vec<PathBuf> = session
+            .disk_watch()
+            .0
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(watched, vec![path_a], "aba fechada sai da vigia");
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Com duas abas, mudar um arquivo só emite um tique e a linha de base
+    /// anda para o outro também: o app não volta a repintar sozinho.
+    #[test]
+    fn a_change_in_one_of_two_tabs_ticks_once() {
+        use iced::futures::StreamExt;
+        use std::time::Duration;
+
+        let Some((first, dir_a)) = temp_copy_ready() else {
+            return;
+        };
+        let Some((second, dir_b)) = temp_copy_ready() else {
+            return;
+        };
+        let path_a = first.source.path().to_path_buf();
+        let path_b = second.source.path().to_path_buf();
+        let watch = DiskWatch(vec![
+            (path_a, first.disk_identity),
+            (path_b.clone(), second.disk_identity),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime do teste");
+        let mut stream = Box::pin(disk_changes_with(&watch, Duration::from_millis(20)));
+        std::fs::write(&path_b, b"%PDF-1.4 mudou").unwrap();
+        let tick = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), stream.next()).await });
+        assert!(
+            matches!(tick, Ok(Some(Message::FileTick))),
+            "a aba alterada emite um tique: {tick:?}"
+        );
+        let again = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(120), stream.next()).await
+        });
+        assert!(again.is_err(), "arquivo parado não repete o tique");
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Nome de arquivo não-UTF-8 é aceito na CLI (L31), mas a linha da paleta
+    /// fica em branco: o título vira "" e o arquivo deixa de ser achável pelo
+    /// nome. `window_title` já usa `to_string_lossy`; a paleta não.
+    /// (Defeito reproduzido em 2026-12-18 no candidato do stack Linux.)
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_recent_stays_named_and_findable_in_the_palette() {
+        use std::os::unix::ffi::OsStringExt;
+        let recent = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/docs/relat\xf3rio.pdf".to_vec(),
+        ));
+        let mut session = Session::Empty(EmptyState {
+            recents: vec![recent],
+            cwd: Some(PathBuf::from("/docs")),
+            ..EmptyState::default()
+        });
+        apply(&mut session, Message::OpenPalette);
+        // No Início a paleta lista também as ações de documento, bloqueadas
+        // (`SourceRank::Unavailable`); o que este teste prova é que o recente
+        // não fica em branco e não some no meio delas.
+        let kinds = palette_kinds(home_palette(&session).expect("paleta aberta"));
+        assert!(
+            kinds.contains(&"recent relat\u{FFFD}rio.pdf".to_string()),
+            "o recente aparece com o nome legível, não em branco: {kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| kind.starts_with("recent "))
+                .count(),
+            1,
+            "só o recente entre os resultados: {kinds:?}"
+        );
+        apply(&mut session, Message::PaletteQuery("relat".into()));
+        assert_eq!(
+            palette_kinds(home_palette(&session).unwrap()),
+            ["recent relat\u{FFFD}rio.pdf"],
+            "o recente se acha pelo nome que a pessoa digita"
+        );
+
+        // A pasta aberta mostra o nome legível na lista (`FsEntry.name` é
+        // lossy); a linha da paleta não pode perder esse nome de novo.
+        let entry = FsEntry {
+            path: PathBuf::from(std::ffi::OsString::from_vec(
+                b"/docs/relat\xf3rio.pdf".to_vec(),
+            )),
+            name: "relat\u{FFFD}rio.pdf".into(),
+            is_dir: false,
+        };
+        let mut session = Session::Empty(EmptyState {
+            listing: vec![entry],
+            cwd: Some(PathBuf::from("/docs")),
+            ..EmptyState::default()
+        });
+        apply(&mut session, Message::OpenPalette);
+        let kinds = palette_kinds(home_palette(&session).expect("paleta aberta"));
+        assert!(
+            kinds.contains(&"file relat\u{FFFD}rio.pdf".to_string()),
+            "o PDF da pasta aparece nomeado, não em branco: {kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| kind.starts_with("file "))
+                .count(),
+            1,
+            "só o PDF da pasta entre os resultados: {kinds:?}"
         );
     }
 }

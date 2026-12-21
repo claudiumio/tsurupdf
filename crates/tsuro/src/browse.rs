@@ -11,6 +11,12 @@ use crate::session::{PaletteState, SettingsPanel};
 
 pub const RECENTS_CAP: usize = 12;
 
+/// A primeira linha do arquivo diz se o resto está escapado. Arquivo sem ela
+/// tem **duas** procedências: versão anterior que gravava o caminho cru e build
+/// intermediária que já gravava escapado sem a marca. Quem desempata é o disco
+/// (`legacy_recent_path`), não a adivinhação.
+const RECENTS_FORMAT: &str = "#tsuru-recents-v2";
+
 #[cfg(test)]
 thread_local! {
     static RECENTS_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -128,13 +134,23 @@ fn read_recents_from(file: &Path) -> Vec<PathBuf> {
     let Ok(raw) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
+    let escaped = raw.starts_with(&format!("{RECENTS_FORMAT}\n"));
+    let body = if escaped {
+        &raw[RECENTS_FORMAT.len() + 1..]
+    } else {
+        raw.as_str()
+    };
     let mut out: Vec<PathBuf> = Vec::new();
-    for line in raw.lines() {
+    for line in body.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let path = PathBuf::from(line);
+        let path = if escaped {
+            crate::positions::unescape_path(line)
+        } else {
+            legacy_recent_path(line)
+        };
         if !is_pdf(&path) {
             continue;
         }
@@ -149,14 +165,32 @@ fn read_recents_from(file: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Linha de arquivo **sem** a marca. Duas builds antigas gravaram ali — uma o
+/// caminho cru, outra já escapado — e a mesma string quer dizer coisas
+/// diferentes em cada uma. Um recente aponta para arquivo que existe, então o
+/// disco desempata nesta ordem: o literal que existe, senão o desescapado que
+/// existe, senão o literal. Linha sem escape nenhum não paga `stat`.
+fn legacy_recent_path(line: &str) -> PathBuf {
+    let literal = PathBuf::from(line);
+    if !line.contains('\\') || literal.exists() {
+        return literal;
+    }
+    let unescaped = crate::positions::unescape_path(line);
+    if unescaped != literal && unescaped.exists() {
+        return unescaped;
+    }
+    literal
+}
+
 pub fn save_recents(paths: &[PathBuf]) -> std::io::Result<()> {
     let file = recents_file();
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut body = String::new();
+    let mut body = String::from(RECENTS_FORMAT);
+    body.push('\n');
     for path in paths.iter().take(RECENTS_CAP) {
-        body.push_str(&path.to_string_lossy());
+        body.push_str(&crate::positions::escape_path(path));
         body.push('\n');
     }
     crate::io_atomic::write_file(&file, body)
@@ -546,5 +580,138 @@ mod tests {
             assert!(!tmp.exists());
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Arquivo de versão anterior (sem a marca de formato) grava o caminho
+    /// cru: um nome com barra invertida seguida de `t` ou `x41` é literal, e
+    /// desescapar ali abriria `/tmp/a<TAB>b.pdf` em vez de `/tmp/a\tb.pdf`.
+    #[test]
+    fn a_legacy_recents_line_is_read_literally() {
+        let file = std::env::temp_dir().join(format!(
+            "tsuro-recents-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&file, "/tmp/a\\tb.pdf\n/tmp/x\\x41y.pdf\n").unwrap();
+        assert_eq!(
+            read_recents_from(&file),
+            vec![
+                PathBuf::from("/tmp/a\\tb.pdf"),
+                PathBuf::from("/tmp/x\\x41y.pdf"),
+            ],
+            "barra invertida de um nome antigo não vira tab nem `A`"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Arquivo sem a marca também vem de build intermediária, que já gravava
+    /// escapado. Aí o literal não existe e o desescapado sim, e o disco decide:
+    /// o literal que existe ganha; sem literal, o desescapado que existe; sem
+    /// nenhum dos dois, o literal (coberto no teste anterior).
+    #[cfg(unix)]
+    #[test]
+    fn a_markerless_line_follows_the_path_that_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsuro-recents-legacy-stat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // (linha do arquivo, caminho que o disco deve escolher)
+        let mut cases: Vec<(String, PathBuf)> = Vec::new();
+        // Tab escapado por uma build intermediária: só o nome com tab existe.
+        let tabbed = dir.join("tab\tname.pdf");
+        std::fs::write(&tabbed, b"x").unwrap();
+        cases.push((format!("{}/tab\\tname.pdf", dir.display()), tabbed));
+        // Barra invertida literal (build anterior): os dois existem, e o
+        // literal é o que a pessoa abriu.
+        let literal = dir.join("a\\tb.pdf");
+        std::fs::write(&literal, b"x").unwrap();
+        std::fs::write(dir.join("a\tb.pdf"), b"x").unwrap();
+        cases.push((format!("{}/a\\tb.pdf", dir.display()), literal));
+        // `\x41` de build intermediária: só `xAy.pdf` existe.
+        let a41 = dir.join("xAy.pdf");
+        std::fs::write(&a41, b"x").unwrap();
+        cases.push((format!("{}/x\\x41y.pdf", dir.display()), a41));
+        // Byte não-UTF-8 escapado: só o nome de bytes existe. O APFS recusa
+        // nome que não é UTF-8, então o caso só entra onde o disco aceita.
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = dir.join(std::ffi::OsString::from_vec(b"relat\xf3rio.pdf".to_vec()));
+            std::fs::write(&raw, b"x").unwrap();
+            cases.push((format!("{}/relat\\xf3rio.pdf", dir.display()), raw));
+        }
+        let file = dir.join("recents");
+        let lines: Vec<String> = cases.iter().map(|(line, _)| line.clone()).collect();
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let expected: Vec<PathBuf> = cases.into_iter().map(|(_, path)| path).collect();
+        assert_eq!(
+            read_recents_from(&file),
+            expected,
+            "sem marca, o caminho que existe no disco desempata o escape"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Os mesmos nomes, gravados pelo formato de hoje, voltam iguais — a marca
+    /// na primeira linha é o que libera desescapar.
+    #[test]
+    fn a_backslash_recent_survives_the_round_trip() {
+        let file = std::env::temp_dir().join(format!(
+            "tsuro-recents-backslash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let recents = vec![
+            PathBuf::from("/tmp/a\\tb.pdf"),
+            PathBuf::from("/tmp/x\\x41y.pdf"),
+            PathBuf::from("/tmp/caf\u{e9}.pdf"),
+        ];
+        with_recents_path(file.clone(), || {
+            save_recents(&recents).unwrap();
+            assert_eq!(read_recents(), recents, "ida e volta sem ambiguidade");
+        });
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(raw.starts_with(RECENTS_FORMAT), "{raw:?}");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Um recente com nome não-UTF-8 (válido no Linux) volta do arquivo com o
+    /// caminho intacto. Gravar com `to_string_lossy` troca os bytes por U+FFFD
+    /// e o recente passa a apontar para um arquivo que não existe.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_recent_survives_the_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+        let file = std::env::temp_dir().join(format!(
+            "tsuro-recents-nonutf8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let recent = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/relat\xf3rio.pdf".to_vec(),
+        ));
+        with_recents_path(file.clone(), || {
+            save_recents(std::slice::from_ref(&recent)).unwrap();
+            assert_eq!(
+                read_recents(),
+                vec![recent],
+                "o caminho volta byte a byte depois de reabrir o app"
+            );
+        });
+        let _ = std::fs::remove_file(&file);
     }
 }
