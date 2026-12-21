@@ -61,7 +61,13 @@ function collectAtoms(expr: Expr, out: Set<string>): void {
 
 /** Avalia o ramo; átomo sem valor (cláusula de ref) vale `false`. */
 function evaluate(expr: Expr, values: Map<string, boolean>): boolean {
-  if (expr.op === "atom") return values.get(expr.text) ?? false;
+  if (expr.op === "atom") {
+    // `true`/`false` são literais, não variáveis: livres, um `&& false` no fim
+    // da guarda se faria verdadeiro e a mutação passaria.
+    if (expr.text === "true") return true;
+    if (expr.text === "false") return false;
+    return values.get(expr.text) ?? false;
+  }
   return expr.op === "and"
     ? evaluate(expr.left, values) && evaluate(expr.right, values)
     : evaluate(expr.left, values) || evaluate(expr.right, values);
@@ -77,18 +83,55 @@ const REF_CLAUSE = /^github\.(ref|ref_type) == '[^']+'$/;
  * a publicação.
  */
 function impliesTrustedRef(expr: string): boolean {
+  const { ast, others } = splitExpression(expr);
+  return !anyAssignment(ast, others, new Map());
+}
+
+/**
+ * A expressão **pode** disparar com ref confiável? Só a implicação prova o
+ * fechamento; sem isto um `&& false` no fim desliga o publish em silêncio e a
+ * suíte fica verde. `refValue` diz o valor de cada cláusula de ref: `main`
+ * verdadeiro e `tag` falso é uma sessão na main.
+ */
+function canFireWithRef(expr: string, refValue: (clause: string) => boolean): boolean {
+  const { ast, atoms, others } = splitExpression(expr);
+  const refs = [...atoms].filter((atom) => REF_CLAUSE.test(atom));
+  const fixed = new Map(refs.map((atom) => [atom, refValue(atom)]));
+  return anyAssignment(ast, others, fixed);
+}
+
+const onMain = (clause: string) => clause === "github.ref == 'refs/heads/main'";
+
+/** A guarda com um `&& false` no fim: nunca dispara, e a suíte tem de ver. */
+function withSilencer(expr: string): string {
+  const end = expr.lastIndexOf("}}");
+  return `${expr.slice(0, end).trimEnd()} && false ${expr.slice(end)}`;
+}
+
+function splitExpression(expr: string) {
   const body = expr.slice(expr.indexOf("${{") + 3, expr.lastIndexOf("}}")).trim();
   const ast = parseExpr(body);
   const atoms = new Set<string>();
   collectAtoms(ast, atoms);
-  const others = [...atoms].filter((atom) => !REF_CLAUSE.test(atom));
+  const others = [...atoms].filter(
+    (atom) => !REF_CLAUSE.test(atom) && atom !== "true" && atom !== "false",
+  );
+  return { ast, atoms, others };
+}
+
+/** Existe atribuição dos átomos livres que faça a expressão valer `true`? */
+function anyAssignment(
+  ast: Expr,
+  others: string[],
+  fixed: Map<string, boolean>,
+): boolean {
   if (others.length > 10) return false;
   for (let mask = 0; mask < 1 << others.length; mask += 1) {
-    const values = new Map<string, boolean>();
+    const values = new Map(fixed);
     others.forEach((atom, index) => values.set(atom, (mask & (1 << index)) !== 0));
-    if (evaluate(ast, values)) return false;
+    if (evaluate(ast, values)) return true;
   }
-  return true;
+  return false;
 }
 
 const asExpression = (condition: string) =>
@@ -128,6 +171,7 @@ describe("guardas de ref do nightly", () => {
     const expr = signPathExpr(nightly);
     expect(expr).toContain("github.event_name != 'pull_request'");
     expect(impliesTrustedRef(expr)).toBe(true);
+    expect(canFireWithRef(expr, onMain)).toBe(true);
     // O caso que o teste tem de morder: trocar a conjunção por disjunção (a
     // guarda deixa de barrar ref arbitrário) e tornar a guarda sempre
     // verdadeira. Nenhum dos dois pode passar por engano.
@@ -139,6 +183,7 @@ describe("guardas de ref do nightly", () => {
     const cond = jobCondition(nightly, "publish");
     expect(cond).toContain("needs.plan.outputs.run == 'true'");
     expect(impliesTrustedRef(cond)).toBe(true);
+    expect(canFireWithRef(cond, onMain)).toBe(true);
     // `run == 'true' || dry_run == 'false' && ref == main`: a disjunção repõe
     // a abertura do job de escrita — qualquer ref publica com `run == 'true'`.
     expect(impliesTrustedRef(cond.replace("&& needs.plan", "|| needs.plan"))).toBe(false);
@@ -147,6 +192,8 @@ describe("guardas de ref do nightly", () => {
     expect(
       impliesTrustedRef(cond.replace("github.ref == 'refs/heads/main'", "(github.ref == 'refs/heads/main' || true)")),
     ).toBe(false);
+    // Desligada em silêncio: `&& false` fecha a guarda para todo ref.
+    expect(canFireWithRef(withSilencer(cond), onMain)).toBe(false);
   });
 });
 
@@ -156,6 +203,7 @@ describe("guardas de ref da release", () => {
   test("a assinatura só rode em main ou tag", () => {
     const expr = signPathExpr(release);
     expect(impliesTrustedRef(expr)).toBe(true);
+    expect(canFireWithRef(expr, onMain)).toBe(true);
     // Conjunção trocada por disjunção e guarda sempre verdadeira: as duas
     // mutações têm de reprovar.
     expect(impliesTrustedRef(expr.replace("&& secrets", "|| secrets"))).toBe(false);
@@ -164,11 +212,22 @@ describe("guardas de ref da release", () => {
         expr.replace("(github.ref == 'refs/heads/main' || github.ref_type == 'tag')", "true"),
       ),
     ).toBe(false);
+    // Desligada em silêncio: `&& false` fecha a guarda para todo ref.
+    expect(canFireWithRef(withSilencer(expr), onMain)).toBe(false);
   });
 
   test("o publish, que escreve tag e release, só roda na main ou em tag", () => {
     const cond = jobCondition(release, "publish");
     expect(impliesTrustedRef(cond)).toBe(true);
+    // Main dispara e tag dispara; as duas ao mesmo tempo nunca acontecem.
+    expect(canFireWithRef(cond, onMain)).toBe(true);
+    expect(
+      canFireWithRef(
+        cond,
+        (clause) =>
+          clause === "github.ref == 'refs/heads/main'" || clause === "github.ref_type == 'tag'",
+      ),
+    ).toBe(true);
     expect(impliesTrustedRef(cond.replace("&& (github.ref", "|| (github.ref"))).toBe(false);
     expect(
       impliesTrustedRef(
@@ -183,5 +242,7 @@ describe("guardas de ref da release", () => {
         cond.replace("(github.ref == 'refs/heads/main' || github.ref_type == 'tag')", "true"),
       ),
     ).toBe(false);
+    // Desligada em silêncio: `&& false` fecha a guarda para todo ref.
+    expect(canFireWithRef(withSilencer(cond), onMain)).toBe(false);
   });
 });
