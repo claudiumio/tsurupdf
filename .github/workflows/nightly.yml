@@ -167,8 +167,10 @@ jobs:
     timeout-minutes: 90
     env:
       # Mesmo contrato do release.yml: só assina quando os quatro valores existem,
-      # e nunca em PR, onde a branch controla este arquivo e o segredo.
-      SIGNPATH: ${{ github.event_name != 'pull_request' && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+      # nunca em PR (a branch controla este arquivo e o segredo) e só na main —
+      # `workflow_dispatch` roda o workflow e os scripts do ref disparado, então
+      # uma branch qualquer não pode chegar ao token de assinatura.
+      SIGNPATH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -349,11 +351,13 @@ jobs:
           PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
         run: bash scripts/publish-nightly.sh --dry-run artifacts
 
-  # A escrita de verdade: agenda, push na main ou dispatch sem dry_run.
+  # A escrita de verdade: agenda, push na main ou dispatch sem dry_run. A guarda
+  # de ref é a mesma do release.yml: tag e release só nascem da main, nunca de um
+  # dispatch de branch.
   publish:
     name: Publicar
     needs: [plan, macos, windows, linux]
-    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.dry_run == 'false'
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.dry_run == 'false' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

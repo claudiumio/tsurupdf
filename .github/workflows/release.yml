@@ -145,8 +145,9 @@ jobs:
     env:
       # Ligado só quando o projeto estiver aceito na SignPath Foundation e os
       # quatro valores existirem. É um booleano, não o token: o segredo entra
-      # apenas no step que o envia à SignPath.
-      SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+      # apenas no step que o envia à SignPath. A guarda de ref é a do publish:
+      # main ou tag — `workflow_dispatch` de branch roda o código do ref.
+      SIGNPATH: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
     outputs:
       signed: ${{ steps.sign.outcome == 'success' }}
     steps:
