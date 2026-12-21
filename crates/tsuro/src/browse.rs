@@ -614,7 +614,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_markerless_line_follows_the_path_that_exists() {
-        use std::os::unix::ffi::OsStringExt;
         let dir = std::env::temp_dir().join(format!(
             "tsuro-recents-legacy-stat-{}-{}",
             std::process::id(),
@@ -624,36 +623,38 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // (linha do arquivo, caminho que o disco deve escolher)
+        let mut cases: Vec<(String, PathBuf)> = Vec::new();
         // Tab escapado por uma build intermediária: só o nome com tab existe.
         let tabbed = dir.join("tab\tname.pdf");
         std::fs::write(&tabbed, b"x").unwrap();
+        cases.push((format!("{}/tab\\tname.pdf", dir.display()), tabbed));
         // Barra invertida literal (build anterior): os dois existem, e o
         // literal é o que a pessoa abriu.
         let literal = dir.join("a\\tb.pdf");
         std::fs::write(&literal, b"x").unwrap();
         std::fs::write(dir.join("a\tb.pdf"), b"x").unwrap();
+        cases.push((format!("{}/a\\tb.pdf", dir.display()), literal));
         // `\x41` de build intermediária: só `xAy.pdf` existe.
         let a41 = dir.join("xAy.pdf");
         std::fs::write(&a41, b"x").unwrap();
-        // Byte não-UTF-8 escapado: só o nome de bytes existe.
-        let raw = dir.join(std::ffi::OsString::from_vec(b"relat\xf3rio.pdf".to_vec()));
-        std::fs::write(&raw, b"x").unwrap();
+        cases.push((format!("{}/x\\x41y.pdf", dir.display()), a41));
+        // Byte não-UTF-8 escapado: só o nome de bytes existe. O APFS recusa
+        // nome que não é UTF-8, então o caso só entra onde o disco aceita.
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = dir.join(std::ffi::OsString::from_vec(b"relat\xf3rio.pdf".to_vec()));
+            std::fs::write(&raw, b"x").unwrap();
+            cases.push((format!("{}/relat\\xf3rio.pdf", dir.display()), raw));
+        }
         let file = dir.join("recents");
-        std::fs::write(
-            &file,
-            [
-                format!("{}/tab\\tname.pdf", dir.display()),
-                format!("{}/a\\tb.pdf", dir.display()),
-                format!("{}/x\\x41y.pdf", dir.display()),
-                format!("{}/relat\\xf3rio.pdf", dir.display()),
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
+        let lines: Vec<String> = cases.iter().map(|(line, _)| line.clone()).collect();
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let expected: Vec<PathBuf> = cases.into_iter().map(|(_, path)| path).collect();
         assert_eq!(
             read_recents_from(&file),
-            vec![tabbed, literal, a41, raw],
+            expected,
             "sem marca, o caminho que existe no disco desempata o escape"
         );
         let _ = std::fs::remove_dir_all(&dir);
