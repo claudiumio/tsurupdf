@@ -5804,22 +5804,14 @@ fn disk_stale_row(ready: &Ready, t: Tokens) -> Element<'static, Message> {
 /// em `ui::tab_strip`, a pílula em `ui::tab`. Aqui ficam só o estado das abas e
 /// as mensagens. Só existe com 2+ abas ou com o Início por cima delas.
 fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
-    let mut line = crate::ui::tab_strip::strip(t);
+    let mut line = crate::ui::tab_strip::strip(t).on_scroll(Message::TabsScrolled);
     for (index, doc) in tabs.docs().iter().enumerate() {
         let active = tabs.home().is_none() && index == tabs.active_index();
-        let surface = if active {
-            crate::ui::tab::Surface::Active
-        } else {
-            crate::ui::tab::Surface::Rest
-        };
+        let surface = surface_of(active);
+        let label = short_name(doc.source.path());
         let name = tip(
             t,
-            crate::ui::tab::label_button(
-                t,
-                &short_name(doc.source.path()),
-                surface,
-                Message::SelectTab(index),
-            ),
+            crate::ui::tab::label_button(t, &label, surface, Message::SelectTab(index)),
             identity_tip(doc.source.path()),
             Position::Bottom,
         );
@@ -5831,7 +5823,7 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
                     .line_height(kiri::text_style(kiri::TextKind::Body, false).line_height)
                     .color(if active { t.muted } else { t.faint }),
             )
-            .padding(Padding::from([4, 6]))
+            .padding(CLOSE_PAD)
             .style(kiri::ibtn_style(t, false))
             .on_press(Message::CloseTab(index)),
             if cfg!(target_os = "macos") {
@@ -5845,9 +5837,69 @@ fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
             crate::ui::tab::tab(t, row![name, close].align_y(Alignment::Center))
                 .active(active)
                 .view(),
+            tab_width(&label, surface),
         );
     }
-    line.view()
+    line.view(
+        strip_available(tabs.active().viewport().width),
+        tabs.strip_offset(),
+    )
+}
+
+/// Papel da pílula: a aba ativa (e só ela) leva a superfície e o peso 600.
+fn surface_of(active: bool) -> crate::ui::tab::Surface {
+    if active {
+        crate::ui::tab::Surface::Active
+    } else {
+        crate::ui::tab::Surface::Rest
+    }
+}
+
+/// Padding do × da aba, o mesmo do `button` que a faixa monta.
+const CLOSE_PAD: Padding = Padding {
+    top: 4.0,
+    right: 6.0,
+    bottom: 4.0,
+    left: 6.0,
+};
+
+/// Largura em que a pílula da faixa é desenhada: rótulo cortado e medido no
+/// peso do papel, o × e o inset da pílula, lido do mesmo `spec` que a desenha.
+/// É o número que a faixa soma para centrar e para saber onde cada aba começa —
+/// medir diferente do que se desenha desalinha clique e rolagem (TSUR-138/T1).
+fn tab_width(name: &str, surface: crate::ui::tab::Surface) -> f32 {
+    let glyph = kiri::text_style(kiri::TextKind::Body, false).size;
+    let label = crate::ui::tab::label_width(&crate::ui::tab::fit_label(name, surface), surface);
+    let close = crate::fit::width_px_at("×", glyph, crate::fit::Weight::Regular);
+    let inset = crate::ui::tab::spec(crate::ui::tab::Placement::Strip).pad;
+    label
+        + crate::ui::tab::LABEL_PAD.left
+        + crate::ui::tab::LABEL_PAD.right
+        + close
+        + CLOSE_PAD.left
+        + CLOSE_PAD.right
+        + inset.left
+        + inset.right
+}
+
+/// Larguras das pílulas da faixa na ordem das abas: a mesma conta do desenho,
+/// sem passar pela vista (a rolagem da aba ativa é decidida no `session`).
+pub(crate) fn tab_widths(tabs: &Tabs) -> Vec<f32> {
+    tabs.docs()
+        .iter()
+        .enumerate()
+        .map(|(index, doc)| {
+            let active = tabs.home().is_none() && index == tabs.active_index();
+            tab_width(&short_name(doc.source.path()), surface_of(active))
+        })
+        .collect()
+}
+
+/// Largura interna da faixa: a janela menos as margens da raiz e o respiro das
+/// pontas. Janela ainda sem tamanho vira zero, e a faixa não rola.
+pub(crate) fn strip_available(window_width: f32) -> f32 {
+    let side_pad = crate::ui::tab_strip::spec(kiri::Metrics::current()).side_pad;
+    (window_width - 2.0 * (ROOT_PAD + side_pad)).max(0.0)
 }
 
 /// Nome na aba, sem o corte: o corte é do `ui::tab::fit_label`, que mede no
