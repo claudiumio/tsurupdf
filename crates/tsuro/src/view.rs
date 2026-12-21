@@ -1034,9 +1034,12 @@ fn search_count_tip(search: &Search, gaps: (bool, bool), lang: Lang) -> Option<S
         ));
     }
     if gaps.0 {
+        // Neutro de propósito: o mesmo buraco vem de página densa demais e de
+        // texto que o Pdfium não entregou — chamar tudo de denso mentiria na
+        // página corrompida.
         why.push(lang.pick(
-            "Páginas densas fora da busca",
-            "Pages too dense left out of the search",
+            "Páginas fora da busca (texto não lido)",
+            "Pages left out of the search (text not read)",
         ));
     }
     if gaps.1 {
@@ -9002,7 +9005,7 @@ mod tests {
         );
         assert_eq!(
             search_count_tip(&dense, (true, false), Lang::Pt).as_deref(),
-            Some("Páginas densas fora da busca")
+            Some("Páginas fora da busca (texto não lido)")
         );
         assert_eq!(
             search_count_tip(&dense, (false, true), Lang::Pt).as_deref(),
@@ -9011,7 +9014,7 @@ mod tests {
         );
         assert_eq!(
             search_count_tip(&dense, (true, true), Lang::Pt).as_deref(),
-            Some("Páginas densas fora da busca; Texto cortado em página longa (busca parcial)")
+            Some("Páginas fora da busca (texto não lido); Texto cortado em página longa (busca parcial)")
         );
         dense.step(1);
         assert_eq!(
@@ -9054,14 +9057,14 @@ mod tests {
         assert_eq!(
             search_count_tip(&capped, (true, true), Lang::Pt).as_deref(),
             Some(
-                "Total cortado no teto da busca; Páginas densas fora da busca; \
+                "Total cortado no teto da busca; Páginas fora da busca (texto não lido); \
                  Texto cortado em página longa (busca parcial)"
             )
         );
         assert_eq!(
             search_count_tip(&capped, (true, true), Lang::En).as_deref(),
             Some(
-                "Total cut at the search limit; Pages too dense left out of the search; \
+                "Total cut at the search limit; Pages left out of the search (text not read); \
                  Text cut on a long page (partial search)"
             )
         );
