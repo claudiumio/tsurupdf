@@ -177,6 +177,176 @@ impl Glyph {
     }
 }
 
+/// Quanto do texto da página o motor conseguiu ler. O usuário sente a
+/// diferença: `Skipped` some da busca, `Capped` deixa a busca parcial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextRead {
+    /// Texto inteiro (ou página que de fato não tem texto).
+    Whole,
+    /// Página fora da busca: densa demais para o `text page` ou texto que o
+    /// Pdfium não entregou.
+    Skipped,
+    /// Texto cortado no teto de caracteres: busca parcial nessa página.
+    Capped,
+}
+
+impl TextRead {
+    /// `true` quando o total da busca não cobre a página.
+    pub fn is_partial(self) -> bool {
+        !matches!(self, TextRead::Whole)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TextLayer {
+    pub page: PageNo,
+    pub plain: String,
+    pub glyphs: Vec<Glyph>,
+    fold: Folded,
+}
+
+/// O recorte dobrado é a minúscula do recorte do `plain` char a char, nos
+/// mesmos bytes? Então a correspondência de offsets é a identidade e o mapa não
+/// precisa de recorte.
+fn lowers_in_place(plain: &str, folded: &str) -> bool {
+    let mut lower_chars = folded.chars();
+    plain.chars().all(|ch| {
+        lower_chars.next().is_some_and(|lower| {
+            let mut to_lower = ch.to_lowercase();
+            let one = to_lower.next() == Some(lower) && to_lower.next().is_none();
+            one && lower.len_utf8() == ch.len_utf8()
+        })
+    }) && lower_chars.next().is_none()
+}
+
+/// Bytes do cluster no começo de `text`: o char base e as marcas combinantes
+/// que o seguem. Página que abre com marca conta a marca como base.
+fn cluster_end(text: &str) -> usize {
+    let mut end = 0usize;
+    for ch in text.chars() {
+        if end > 0 && canonical_combining_class(ch) == 0 {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    end
+}
+
+/// Quantos chars do começo de `rest` o NFC de `piece` cobre (0 = não abre).
+fn nfc_prefix_len(piece: &str, rest: &[char]) -> usize {
+    let mut covered = 0usize;
+    for ch in piece.chars().nfc() {
+        if rest.get(covered) != Some(&ch) {
+            return 0;
+        }
+        covered += 1;
+    }
+    covered
+}
+
+impl TextLayer {
+    pub fn new(page: PageNo, plain: String, glyphs: Vec<Glyph>) -> Self {
+        let fold = Folded::of(&plain);
+        Self {
+            page,
+            plain,
+            glyphs,
+            fold,
+        }
+    }
+
+    /// Texto dobrado que a busca varre: NFC, minúsculo.
+    pub(crate) fn folded(&self) -> &str {
+        self.fold.text(&self.plain)
+    }
+
+    /// Bytes do `plain` que o trecho dobrado `fold_start..fold_end` cobre.
+    pub(crate) fn plain_range(&self, fold_start: usize, fold_end: usize) -> (usize, usize) {
+        let start = self.fold.start(fold_start);
+        let end = self.fold.end(&self.plain, fold_end);
+        // Trecho que termina no meio de um minúsculo expandido (`İ` vira
+        // `i` + acento) ainda cobre o char original inteiro.
+        (
+            start,
+            if end > start {
+                end
+            } else {
+                next_char_boundary(&self.plain, start + 1)
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fold_bytes(&self) -> usize {
+        self.fold.bytes()
+    }
+
+    pub fn hit(&self, page_pt: [f32; 2]) -> Option<usize> {
+        let [x, y] = page_pt;
+        self.glyphs.iter().position(|g| g.quad().contains(x, y))
+    }
+
+    /// Glifo mais próximo do ponto (distância ao retângulo; 0 se dentro).
+    /// Para o arrasto acompanhar o cursor mesmo no vão entre linhas —
+    /// equivale ao `FPDFText_GetCharIndexAtPos` com tolerância.
+    pub fn hit_nearest(&self, page_pt: [f32; 2]) -> Option<usize> {
+        self.nearest(page_pt, f32::INFINITY)
+    }
+
+    /// `hit_nearest` com folga vertical de `reach` pt: ancora no vão logo
+    /// acima ou abaixo de uma linha, mas não no branco longe do texto. Sem o
+    /// teto, o press numa folha alta rolada — quase toda branca na tela —
+    /// puxava a linha mais próxima da página inteira e o arrasto selecionava
+    /// texto fora de vista (CLA-140).
+    pub fn hit_near(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
+        self.nearest(page_pt, reach)
+    }
+
+    fn nearest(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
+        let [x, y] = page_pt;
+        let mut best: Option<(f32, usize)> = None;
+        for (i, glyph) in self.glyphs.iter().enumerate() {
+            let q = glyph.quad();
+            let min_x = q.x0.min(q.x1).min(q.x2).min(q.x3);
+            let max_x = q.x0.max(q.x1).max(q.x2).max(q.x3);
+            let min_y = q.y0.min(q.y1).min(q.y2).min(q.y3);
+            let max_y = q.y0.max(q.y1).max(q.y2).max(q.y3);
+            let dy = if y < min_y {
+                min_y - y
+            } else if y > max_y {
+                y - max_y
+            } else {
+                0.0
+            };
+            if dy > reach {
+                continue;
+            }
+            let dx = if x < min_x {
+                min_x - x
+            } else if x > max_x {
+                x - max_x
+            } else {
+                0.0
+            };
+            let dist = dx * dx + dy * dy;
+            if best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    pub fn slice(&self, range: crate::session::TextRange) -> String {
+        let start = next_char_boundary(&self.plain, range.start.min(self.plain.len()));
+        let end = next_char_boundary(&self.plain, range.end.min(self.plain.len()));
+        if start >= end {
+            String::new()
+        } else {
+            self.plain[start..end].to_string()
+        }
+    }
+}
+
 /// Dobra do texto para a busca: NFC + minúscula, montada uma vez quando a
 /// camada nasce. A busca procura no dobrado com `str::find` e volta aos bytes
 /// do `plain` por `chars`, então o hit continua no lugar original — o
@@ -332,156 +502,6 @@ impl Folded {
     }
 }
 
-/// O recorte dobrado é a minúscula do recorte do `plain` char a char, nos
-/// mesmos bytes? Então a correspondência de offsets é a identidade e o mapa não
-/// precisa de recorte.
-fn lowers_in_place(plain: &str, folded: &str) -> bool {
-    let mut lower_chars = folded.chars();
-    plain.chars().all(|ch| {
-        lower_chars.next().is_some_and(|lower| {
-            let mut to_lower = ch.to_lowercase();
-            let one = to_lower.next() == Some(lower) && to_lower.next().is_none();
-            one && lower.len_utf8() == ch.len_utf8()
-        })
-    }) && lower_chars.next().is_none()
-}
-
-/// Bytes do cluster no começo de `text`: o char base e as marcas combinantes
-/// que o seguem. Página que abre com marca conta a marca como base.
-fn cluster_end(text: &str) -> usize {
-    let mut end = 0usize;
-    for ch in text.chars() {
-        if end > 0 && canonical_combining_class(ch) == 0 {
-            break;
-        }
-        end += ch.len_utf8();
-    }
-    end
-}
-
-/// Quantos chars do começo de `rest` o NFC de `piece` cobre (0 = não abre).
-fn nfc_prefix_len(piece: &str, rest: &[char]) -> usize {
-    let mut covered = 0usize;
-    for ch in piece.chars().nfc() {
-        if rest.get(covered) != Some(&ch) {
-            return 0;
-        }
-        covered += 1;
-    }
-    covered
-}
-
-#[derive(Debug, Clone)]
-pub struct TextLayer {
-    pub page: PageNo,
-    pub plain: String,
-    pub glyphs: Vec<Glyph>,
-    fold: Folded,
-}
-
-impl TextLayer {
-    pub fn new(page: PageNo, plain: String, glyphs: Vec<Glyph>) -> Self {
-        let fold = Folded::of(&plain);
-        Self {
-            page,
-            plain,
-            glyphs,
-            fold,
-        }
-    }
-
-    /// Texto dobrado que a busca varre: NFC, minúsculo.
-    pub(crate) fn folded(&self) -> &str {
-        self.fold.text(&self.plain)
-    }
-
-    /// Bytes do `plain` que o trecho dobrado `fold_start..fold_end` cobre.
-    pub(crate) fn plain_range(&self, fold_start: usize, fold_end: usize) -> (usize, usize) {
-        let start = self.fold.start(fold_start);
-        let end = self.fold.end(&self.plain, fold_end);
-        // Trecho que termina no meio de um minúsculo expandido (`İ` vira
-        // `i` + acento) ainda cobre o char original inteiro.
-        (
-            start,
-            if end > start {
-                end
-            } else {
-                next_char_boundary(&self.plain, start + 1)
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fold_bytes(&self) -> usize {
-        self.fold.bytes()
-    }
-
-    pub fn hit(&self, page_pt: [f32; 2]) -> Option<usize> {
-        let [x, y] = page_pt;
-        self.glyphs.iter().position(|g| g.quad().contains(x, y))
-    }
-
-    /// Glifo mais próximo do ponto (distância ao retângulo; 0 se dentro).
-    /// Para o arrasto acompanhar o cursor mesmo no vão entre linhas —
-    /// equivale ao `FPDFText_GetCharIndexAtPos` com tolerância.
-    pub fn hit_nearest(&self, page_pt: [f32; 2]) -> Option<usize> {
-        self.nearest(page_pt, f32::INFINITY)
-    }
-
-    /// `hit_nearest` com folga vertical de `reach` pt: ancora no vão logo
-    /// acima ou abaixo de uma linha, mas não no branco longe do texto. Sem o
-    /// teto, o press numa folha alta rolada — quase toda branca na tela —
-    /// puxava a linha mais próxima da página inteira e o arrasto selecionava
-    /// texto fora de vista (CLA-140).
-    pub fn hit_near(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
-        self.nearest(page_pt, reach)
-    }
-
-    fn nearest(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
-        let [x, y] = page_pt;
-        let mut best: Option<(f32, usize)> = None;
-        for (i, glyph) in self.glyphs.iter().enumerate() {
-            let q = glyph.quad();
-            let min_x = q.x0.min(q.x1).min(q.x2).min(q.x3);
-            let max_x = q.x0.max(q.x1).max(q.x2).max(q.x3);
-            let min_y = q.y0.min(q.y1).min(q.y2).min(q.y3);
-            let max_y = q.y0.max(q.y1).max(q.y2).max(q.y3);
-            let dy = if y < min_y {
-                min_y - y
-            } else if y > max_y {
-                y - max_y
-            } else {
-                0.0
-            };
-            if dy > reach {
-                continue;
-            }
-            let dx = if x < min_x {
-                min_x - x
-            } else if x > max_x {
-                x - max_x
-            } else {
-                0.0
-            };
-            let dist = dx * dx + dy * dy;
-            if best.is_none_or(|(bd, _)| dist < bd) {
-                best = Some((dist, i));
-            }
-        }
-        best.map(|(_, i)| i)
-    }
-
-    pub fn slice(&self, range: crate::session::TextRange) -> String {
-        let start = next_char_boundary(&self.plain, range.start.min(self.plain.len()));
-        let end = next_char_boundary(&self.plain, range.end.min(self.plain.len()));
-        if start >= end {
-            String::new()
-        } else {
-            self.plain[start..end].to_string()
-        }
-    }
-}
-
 fn next_char_boundary(s: &str, i: usize) -> usize {
     if i >= s.len() {
         return s.len();
@@ -540,6 +560,9 @@ pub struct PageData {
     pub media: MediaBox,
     pub text: TextLayer,
     pub links: Vec<PageLink>,
+    /// Quanto do texto a página entregou: inteiro, pulado pelo teto de objetos
+    /// ou cortado no teto de caracteres (#318).
+    pub read: TextRead,
 }
 
 /// Link cujo retângulo cobre o ponto, no mesmo espaço PDF do `page_pt` que a

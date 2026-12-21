@@ -24,7 +24,7 @@ use crate::kiri::Tokens;
 use crate::labels::{PageLabels, PageQuery};
 use crate::page::{
     Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageData, PageEngine, PageLink,
-    PageNo, PageSurface, PixelRect, Quad, Scale, TextLayer, Viewport,
+    PageNo, PageSurface, PixelRect, Quad, Scale, TextLayer, TextRead, Viewport,
 };
 use crate::positions::{
     content_candidates, file_identity, find_position, migrate_position, read_positions,
@@ -3573,6 +3573,23 @@ struct PageCatalog {
     text: Vec<Option<TextLayer>>,
     /// Links declarados no PDF, por página; `None` até o `PageData` chegar.
     links: Vec<Option<Vec<PageLink>>>,
+    /// Páginas que ficaram fora da busca: densas demais para o `text page` ou
+    /// texto que o Pdfium não entregou.
+    text_skipped: bool,
+    /// Páginas cujo texto foi cortado no teto de caracteres: busca parcial.
+    text_capped: bool,
+}
+
+impl PageCatalog {
+    /// Registra o que o motor leu da página: a busca deixa de cobrir o
+    /// documento todo e o contador precisa dizer isso, com o motivo.
+    fn note_text_read(&mut self, read: TextRead) {
+        match read {
+            TextRead::Whole => {}
+            TextRead::Skipped => self.text_skipped = true,
+            TextRead::Capped => self.text_capped = true,
+        }
+    }
 }
 
 impl Clone for PageCatalog {
@@ -3582,6 +3599,8 @@ impl Clone for PageCatalog {
             media: self.media.clone(),
             text: self.text.clone(),
             links: self.links.clone(),
+            text_skipped: self.text_skipped,
+            text_capped: self.text_capped,
         }
     }
 }
@@ -3844,6 +3863,7 @@ pub enum Message {
     PageData {
         page: PageNo,
         doc_gen: u64,
+        /// `PageData` carrega também quanto do texto a página entregou.
         result: Result<PageData, String>,
     },
     /// Caixas de todas as páginas (sem texto). `doc_gen` casa a aba.
@@ -4575,6 +4595,8 @@ impl Session {
                                 }
                                 ready.pages.text[i] = Some(data.text);
                                 ready.pages.links[i] = Some(data.links);
+                                ready.pages.note_text_read(data.read);
+                                ready.search.mark_text_partial(data.read.is_partial());
                             }
                         }
                         Err(_) => {
@@ -5894,8 +5916,6 @@ impl Session {
                             dialog.confirm_temp_file = false;
                             return Task::none();
                         }
-                    }
-                    if let Some(dialog) = ready.print_dialog.as_ref() {
                         ready.print_prefs = Some(dialog.prefs());
                         ready.print_dialog = None;
                         ready.print_preview = None;
@@ -10572,6 +10592,8 @@ impl Ready {
 
     pub fn set_query(&mut self, query: String) {
         self.search = Search::derive(&query, &self.pages.text);
+        self.search
+            .mark_text_partial(self.pages.text_skipped || self.pages.text_capped);
     }
 
     /// Linhas achatadas da árvore para a view: (caminho, profundidade, título,
@@ -11305,6 +11327,12 @@ impl Ready {
             .find(|page| self.wants_page_data(*page))
     }
 
+    /// Buracos do texto lido, por motivo: (alguma página fora da busca,
+    /// algum texto cortado no teto). O contador da busca diz qual dos dois.
+    pub(crate) fn text_gaps(&self) -> (bool, bool) {
+        (self.pages.text_skipped, self.pages.text_capped)
+    }
+
     /// Ainda há páginas sem texto que a busca vai ler (o contador da busca
     /// mostra que os hits podem crescer).
     pub(crate) fn search_scanning(&self) -> bool {
@@ -11860,6 +11888,8 @@ impl PageCatalog {
             media,
             text,
             links,
+            text_skipped: false,
+            text_capped: false,
         })
     }
 }
@@ -22201,6 +22231,95 @@ mod tests {
         );
     }
 
+    /// Página densa fora da busca não some em silêncio: a busca sabe que o
+    /// total não cobre o documento, inclusive depois de trocar a consulta.
+    #[test]
+    fn dense_page_data_marks_search_incomplete() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        if ready.page_count() < 2 {
+            return;
+        }
+        let page = PageNo::from_index(1);
+        let doc_gen = ready.open_gen;
+        let mut session = Session::Ready(Tabs::single(ready));
+        let Session::Ready(tabs) = &mut session else {
+            panic!("expected Ready");
+        };
+        tabs.active_mut().set_query("a".into());
+        assert!(!active_ready(&session).search.incomplete());
+        apply(
+            &mut session,
+            Message::PageData {
+                page,
+                doc_gen,
+                result: Ok(PageData {
+                    media: MediaBox {
+                        width: 612.0,
+                        height: 792.0,
+                    },
+                    text: TextLayer::new(page, "a".into(), Vec::new()),
+                    links: Vec::new(),
+                    read: TextRead::Skipped,
+                }),
+            },
+        );
+        let doc = active_ready(&session);
+        assert!(doc.pages.text_skipped, "a página densa fica registrada");
+        assert!(!doc.pages.text_capped);
+        assert!(
+            doc.search.incomplete(),
+            "a busca em curso passa a avisar que não cobre tudo"
+        );
+        let Session::Ready(tabs) = &mut session else {
+            panic!("expected Ready");
+        };
+        tabs.active_mut().set_query("b".into());
+        assert!(
+            active_ready(&session).search.incomplete(),
+            "a consulta nova continua incompleta"
+        );
+    }
+
+    /// O contrário: documento comum, todo lido, não anuncia nada.
+    #[test]
+    fn whole_page_data_keeps_search_complete() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        if ready.page_count() < 2 {
+            return;
+        }
+        let page = PageNo::from_index(1);
+        let doc_gen = ready.open_gen;
+        let mut session = Session::Ready(Tabs::single(ready));
+        let Session::Ready(tabs) = &mut session else {
+            panic!("expected Ready");
+        };
+        tabs.active_mut().set_query("a".into());
+        apply(
+            &mut session,
+            Message::PageData {
+                page,
+                doc_gen,
+                result: Ok(PageData {
+                    media: MediaBox {
+                        width: 612.0,
+                        height: 792.0,
+                    },
+                    text: TextLayer::new(page, "a".into(), Vec::new()),
+                    links: Vec::new(),
+                    read: TextRead::Whole,
+                }),
+            },
+        );
+        let doc = active_ready(&session);
+        assert!(!doc.pages.text_skipped);
+        assert!(!doc.pages.text_capped);
+        assert!(!doc.search.incomplete());
+    }
+
     #[test]
     fn thumb_cache_drops_old_scale() {
         let Some(ready) = sample_ready() else {
@@ -25897,6 +26016,7 @@ mod tests {
                     },
                     text: TextLayer::new(stale_page, "velho".into(), Vec::new()),
                     links: Vec::new(),
+                    read: TextRead::Whole,
                 }),
             },
         );
