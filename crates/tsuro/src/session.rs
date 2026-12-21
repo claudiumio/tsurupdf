@@ -321,8 +321,8 @@ impl OpenSource {
             return false;
         }
         let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-        let socket = display_socket(display.as_deref(), wayland.as_deref(), runtime.as_deref());
-        zenity_usable_at(Self::zenity_present(), socket.as_deref())
+        let sockets = display_sockets(display.as_deref(), wayland.as_deref(), runtime.as_deref());
+        zenity_usable_at(Self::zenity_present(), &sockets)
     }
 
     /// Nomes de backend `FileChooser` declarados pelos `.portal` que o
@@ -484,47 +484,104 @@ fn has_display(display: Option<&std::ffi::OsStr>, wayland: Option<&std::ffi::OsS
         .any(|value| !value.is_empty())
 }
 
-/// Socket local do display, quando existe um para provar. Wayland primeiro
-/// (numa sessão Wayland o `DISPLAY` existe por XWayland, mas o zenity fala
-/// Wayland); depois o X11 local. Display remoto (`host:0`, TCP) não tem
-/// soquete aqui, e aí nada é provado.
+/// Um endereço do display para provar. O servidor X publica o mesmo caminho
+/// no sistema de arquivos e como **nome abstrato** (`@/tmp/.X11-unix/X42`):
+/// com `/tmp` fora do namespace (`PrivateTmp=`, Flatpak, contêiner) só o
+/// abstrato responde, e provar apenas o arquivo daria `NoPicker` falso.
 #[cfg(target_os = "linux")]
-fn display_socket(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DisplaySocket {
+    File(PathBuf),
+    Abstract(String),
+}
+
+/// Candidatos, na ordem em que valem: Wayland primeiro (numa sessão Wayland o
+/// `DISPLAY` existe por XWayland, mas o zenity fala Wayland) e depois o X11 —
+/// um nome Wayland morto não pode vetar um X vivo. Display remoto (`host:0`,
+/// TCP) não tem soquete aqui, e a lista vazia quer dizer "nada a provar".
+#[cfg(target_os = "linux")]
+fn display_sockets(
     display: Option<&std::ffi::OsStr>,
     wayland: Option<&std::ffi::OsStr>,
     runtime_dir: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
+) -> Vec<DisplaySocket> {
+    let mut sockets = Vec::new();
     if let Some(name) = wayland.filter(|value| !value.is_empty()) {
         let name = PathBuf::from(name);
-        return Some(match runtime_dir.filter(|value| !value.is_empty()) {
-            Some(dir) if name.is_relative() => PathBuf::from(dir).join(name),
-            _ => name,
-        });
+        if name.is_absolute() {
+            sockets.push(DisplaySocket::File(name));
+        } else if let Some(dir) = runtime_dir.filter(|value| !value.is_empty()) {
+            // Sem `XDG_RUNTIME_DIR` um nome relativo resolveria contra o cwd,
+            // que não é o compositor: aí o candidato nem entra.
+            sockets.push(DisplaySocket::File(PathBuf::from(dir).join(name)));
+        }
     }
-    let display = display?.to_str()?;
-    let number = display
+    if let Some(number) = display
+        .and_then(|value| value.to_str())
+        .and_then(x11_display_number)
+    {
+        sockets.push(DisplaySocket::File(PathBuf::from(format!(
+            "/tmp/.X11-unix/X{number}"
+        ))));
+        sockets.push(DisplaySocket::Abstract(format!("tmp/.X11-unix/X{number}")));
+    }
+    sockets
+}
+
+/// `:0`, `:0.0` e `unix:42` são servidores locais; `host:0` é TCP e fica de
+/// fora (não há soquete local para provar).
+#[cfg(target_os = "linux")]
+fn x11_display_number(display: &str) -> Option<u32> {
+    display
         .strip_prefix("unix:")
         .or_else(|| display.strip_prefix(':'))?
         .split('.')
         .next()?
-        .parse::<u32>()
-        .ok()?;
-    Some(PathBuf::from(format!("/tmp/.X11-unix/X{number}")))
+        .parse()
+        .ok()
 }
 
-/// O servidor atende no soquete? Um soquete largado por servidor morto, ou um
-/// arquivo comum no lugar dele, recusam a conexão — é o que separa display
+/// O servidor atende neste endereço? Um soquete largado por servidor morto ou
+/// um arquivo comum no lugar dele recusam a conexão — é o que separa display
 /// vivo de `DISPLAY` apenas declarado.
 #[cfg(target_os = "linux")]
-fn socket_alive(path: &std::path::Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_ok()
+fn socket_alive(socket: &DisplaySocket) -> bool {
+    socket_alive_within(socket, std::time::Duration::from_millis(200))
 }
 
-/// `zenity` presente e display provado vivo. Sem soquete para provar (display
-/// remoto) a resposta é sim: vetar um seletor que funciona é pior.
+/// A conexão vai para uma thread porque um servidor travado com a fila de
+/// aceitação cheia segura o `connect`: o `Ctrl+O` espera no máximo o prazo e
+/// responde "não", em vez de ficar sem diálogo e sem aviso.
 #[cfg(target_os = "linux")]
-fn zenity_usable_at(present: bool, socket: Option<&std::path::Path>) -> bool {
-    present && socket.map(socket_alive).unwrap_or(true)
+fn socket_alive_within(socket: &DisplaySocket, deadline: std::time::Duration) -> bool {
+    let (done, wait) = std::sync::mpsc::channel();
+    let socket = socket.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(connect_display_socket(&socket).is_ok());
+    });
+    wait.recv_timeout(deadline).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn connect_display_socket(
+    socket: &DisplaySocket,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::net::UnixStream;
+    match socket {
+        DisplaySocket::File(path) => UnixStream::connect(path),
+        DisplaySocket::Abstract(name) => {
+            use std::os::linux::net::SocketAddrExt;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+            UnixStream::connect_addr(&addr)
+        }
+    }
+}
+
+/// `zenity` presente e algum display provado vivo. Lista vazia (display
+/// remoto) responde sim: vetar um seletor que funciona é pior.
+#[cfg(target_os = "linux")]
+fn zenity_usable_at(present: bool, sockets: &[DisplaySocket]) -> bool {
+    present && (sockets.is_empty() || sockets.iter().any(socket_alive))
 }
 
 /// Prazo de cada pergunta ao bus. Um backend que trava no arranque não pode
@@ -3909,8 +3966,9 @@ pub enum Message {
     RetryOpen,
     /// Resposta da consulta ao tema do desktop (L47), fora do boot.
     OsThemeQueried(Option<bool>),
-    /// Escolha do seletor nativo (assíncrona): `None` é cancelamento — o
-    /// backend sem diálogo é barrado antes por `file_dialog_available`.
+    /// Resposta do seletor: escolha, cancelamento ou "não há seletor" — o
+    /// backend ausente já vira `NoPicker` em `OpenSource::pick_file`, antes de
+    /// abrir qualquer coisa.
     PickedFile(PickOutcome),
     FileDropped(PathBuf),
     Opened {
@@ -20205,65 +20263,132 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn display_socket_names_the_local_server() {
+    fn display_sockets_name_the_local_server() {
         use std::ffi::OsStr;
+        use DisplaySocket::{Abstract, File};
+        // O X publica o mesmo endereço duas vezes: arquivo e nome abstrato.
         assert_eq!(
-            display_socket(Some(OsStr::new(":42")), None, None),
-            Some(PathBuf::from("/tmp/.X11-unix/X42"))
+            display_sockets(Some(OsStr::new(":42")), None, None),
+            vec![
+                File(PathBuf::from("/tmp/.X11-unix/X42")),
+                Abstract("tmp/.X11-unix/X42".into()),
+            ]
         );
         assert_eq!(
-            display_socket(Some(OsStr::new(":0.0")), None, None),
-            Some(PathBuf::from("/tmp/.X11-unix/X0"))
+            display_sockets(Some(OsStr::new(":0.0")), None, None),
+            vec![
+                File(PathBuf::from("/tmp/.X11-unix/X0")),
+                Abstract("tmp/.X11-unix/X0".into()),
+            ]
         );
         assert_eq!(
-            display_socket(Some(OsStr::new("unix:1")), None, None),
-            Some(PathBuf::from("/tmp/.X11-unix/X1"))
+            display_sockets(Some(OsStr::new("unix:1")), None, None),
+            vec![
+                File(PathBuf::from("/tmp/.X11-unix/X1")),
+                Abstract("tmp/.X11-unix/X1".into()),
+            ]
         );
         // Remoto (TCP) não tem soquete local: nada a provar.
-        assert_eq!(display_socket(Some(OsStr::new("host:0")), None, None), None);
-        // Wayland manda: o soquete mora no runtime dir (ou é caminho absoluto).
-        assert_eq!(
-            display_socket(
-                Some(OsStr::new(":0")),
-                Some(OsStr::new("wayland-0")),
-                Some(OsStr::new("/run/user/1000"))
-            ),
-            Some(PathBuf::from("/run/user/1000/wayland-0"))
+        assert!(display_sockets(Some(OsStr::new("host:0")), None, None).is_empty());
+        // Wayland manda, e o X11 continua na lista: um nome Wayland morto não
+        // pode vetar um X vivo.
+        let both = display_sockets(
+            Some(OsStr::new(":0")),
+            Some(OsStr::new("wayland-0")),
+            Some(OsStr::new("/run/user/1000")),
         );
         assert_eq!(
-            display_socket(
+            both.first(),
+            Some(&File(PathBuf::from("/run/user/1000/wayland-0")))
+        );
+        assert!(both.contains(&Abstract("tmp/.X11-unix/X0".into())));
+        assert_eq!(
+            display_sockets(
                 Some(OsStr::new(":0")),
                 Some(OsStr::new("/tmp/wl")),
                 Some(OsStr::new("/run/user/1000"))
-            ),
-            Some(PathBuf::from("/tmp/wl"))
+            )
+            .first(),
+            Some(&File(PathBuf::from("/tmp/wl")))
+        );
+        // Nome relativo sem `XDG_RUNTIME_DIR` resolveria contra o cwd: não entra.
+        let no_runtime =
+            display_sockets(Some(OsStr::new(":0")), Some(OsStr::new("wayland-0")), None);
+        assert!(
+            no_runtime
+                .iter()
+                .all(|socket| !matches!(socket, File(path) if path.is_relative())),
+            "nenhum candidato relativo ao cwd: {no_runtime:?}"
+        );
+        assert_eq!(
+            no_runtime.first(),
+            Some(&File(PathBuf::from("/tmp/.X11-unix/X0")))
         );
     }
 
     #[test]
     #[cfg(target_os = "linux")]
     fn a_dead_display_is_not_usable_zenity() {
-        use std::ffi::OsStr;
+        use std::os::linux::net::SocketAddrExt;
+        use DisplaySocket::{Abstract, File};
         let dir = std::env::temp_dir().join(format!("tsuro-display-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let live = dir.join("wayland-0");
         let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
-        assert!(socket_alive(&live));
+        assert!(socket_alive(&File(live.clone())));
         let dead = dir.join("X42");
-        assert!(!socket_alive(&dead));
+        assert!(!socket_alive(&File(dead.clone())));
         // Arquivo comum no lugar do soquete é servidor morto, não vivo.
         std::fs::write(&dead, b"").unwrap();
-        assert!(!socket_alive(&dead));
+        assert!(!socket_alive(&File(dead.clone())));
         // A decisão do CLA-139: com o `DISPLAY=:42` sem servidor o zenity nem é
         // escolhido — antes, a saída 1 com stdout vazio virava cancelamento e o
         // gesto do usuário sumia.
-        assert!(!zenity_usable_at(true, Some(&dead)));
-        assert!(!zenity_usable_at(false, Some(&live)));
-        assert!(zenity_usable_at(true, Some(&live)));
+        assert!(!zenity_usable_at(true, &[File(dead.clone())]));
+        assert!(!zenity_usable_at(false, &[File(live.clone())]));
+        assert!(zenity_usable_at(true, &[File(live.clone())]));
         // Sem soquete para provar (display remoto) não se veta o seletor.
-        assert!(zenity_usable_at(true, None));
+        assert!(zenity_usable_at(true, &[]));
+        // `/tmp` fora do namespace: só o nome abstrato responde, e ele vale —
+        // provar apenas o arquivo daria NoPicker com o display desenhando.
+        let abstract_name = format!("tsuro-x-{}", std::process::id());
+        let abstract_listener = std::os::unix::net::UnixListener::bind_addr(
+            &std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let abstract_socket = Abstract(abstract_name);
+        assert!(socket_alive(&abstract_socket));
+        assert!(zenity_usable_at(
+            true,
+            &[File(dead.clone()), abstract_socket.clone()]
+        ));
+        // Wayland morto com X vivo: a lista cai para o X antes de recusar.
+        assert!(zenity_usable_at(
+            true,
+            &[File(dead.clone()), abstract_socket]
+        ));
         drop(listener);
+        drop(abstract_listener);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Soquete que não existe responde "não" dentro do prazo: é o pior caso do
+    /// `Ctrl+O` (servidor sem soquete) e não pode segurar a UI.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probing_a_missing_socket_returns_within_the_deadline() {
+        use DisplaySocket::File;
+        let missing = std::env::temp_dir().join(format!("tsuro-ausente-{}", std::process::id()));
+        let start = std::time::Instant::now();
+        assert!(!socket_alive_within(
+            &File(missing),
+            std::time::Duration::from_millis(50)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "a sondagem não pode segurar o Ctrl+O: {:?}",
+            start.elapsed()
+        );
     }
 
     /// O zenity de verdade sai 1 com stdout vazio em display morto — o mesmo
@@ -20276,8 +20401,8 @@ mod tests {
         if !OpenSource::zenity_present() {
             return;
         }
-        let probe = display_socket(Some(OsStr::new(":42")), None, None);
-        if probe.as_deref().map(socket_alive).unwrap_or(false) {
+        let probes = display_sockets(Some(OsStr::new(":42")), None, None);
+        if zenity_usable_at(true, &probes) {
             // Alguém tem um X de verdade no :42 nesta máquina: nada a provar.
             return;
         }
@@ -20297,7 +20422,7 @@ mod tests {
         // A saída crua é indistinguível de cancelamento; a pré-checagem é o que
         // impede o silêncio.
         assert_eq!(zenity_outcome(Some(1), b""), ZenityOutcome::Cancelled);
-        assert!(!zenity_usable_at(true, probe.as_deref()));
+        assert!(!zenity_usable_at(true, &probes));
     }
 
     #[test]
