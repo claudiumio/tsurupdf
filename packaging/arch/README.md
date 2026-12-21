@@ -6,7 +6,7 @@ O tarball Linux é a fonte única: um único binário glibc-linked e a
 lado do `current_exe`). Este diretório só reparte esse artefato como
 pacote Arch — nada é compilado aqui.
 
-## Estado: preparatório até a primeira release com tarball Linux
+## Estado: preparatório até a primeira release Linux (corte 1.0)
 
 O `PKGBUILD` deste diretório aponta para a release `v${pkgver}`
 publicada e falha fechado (404 + sha marcador recusado) enquanto ela
