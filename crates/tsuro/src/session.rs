@@ -2937,11 +2937,9 @@ pub enum Signatures {
     Unreadable {
         reason: String,
         /// Os bytes carregam `/ByteRange`, o marcador que os produtores comuns
-        /// deixam em claro na assinatura: a cópia marcada pode invalidá-la, e o
-        /// aviso vale. `/ObjStm` não é gatilho do aviso porque quase todo PDF
-        /// moderno o tem, e o aviso afirmaria uma assinatura que talvez não
-        /// exista. Não cobre o arquivo assinado com dicionário em object stream
-        /// e xref quebrado, que salva cópia sem aviso.
+        /// deixam em claro na assinatura: a cópia marcada pode invalidá-la. O
+        /// aviso ao salvar/fechar é conservador mesmo quando `false`: falha de
+        /// verificação não é ausência.
         maybe_signed: bool,
     },
 }
@@ -2999,6 +2997,10 @@ pub struct Ready {
     engine: PdfiumEngine,
     pages: PageCatalog,
     pub signatures: Signatures,
+    /// Consulta de vínculo `/Perms` já deu negativo neste snapshot: evita
+    /// reparsear ao salvar/fechar. Só `Ok(false)` entra aqui; erro de consulta
+    /// continua incerteza e não vira ausência.
+    linked_perms_absent: bool,
     pub zoom: Zoom,
     pub visible: PageNo,
     /// Histórico voltar/avançar; `current()` acompanha `visible` (página alcançada
@@ -3339,12 +3341,13 @@ fn print_job_title(ready: &Ready) -> String {
 
 /// Puro: o documento tem assinatura digital que a cópia marcada invalidaria?
 /// (Decisão separada do modal para poder testar sem rfd.) Com assinaturas
-/// ilegíveis, o aviso depende de os bytes carregarem `/ByteRange`. Pendente
-/// `Unavailable` também avisa: falha de detecção não é ausência.
+/// ilegíveis o aviso é conservador: falha de verificação não é ausência.
+/// Pendente/verificando `Unavailable` também avisa: falha de detecção não é
+/// ausência.
 fn needs_sign_warning(signatures: &Signatures) -> bool {
     match signatures {
         Signatures::Read(analysis) => !analysis.signatures.is_empty(),
-        Signatures::Unreadable { maybe_signed, .. } => *maybe_signed,
+        Signatures::Unreadable { .. } => true,
         Signatures::Pending(presence) | Signatures::Verifying(presence) => {
             !matches!(presence, SignaturePresence::NoneDetected)
         }
@@ -3356,29 +3359,40 @@ fn needs_sign_warning(signatures: &Signatures) -> bool {
 /// object stream comprimido via `tsuro-sign`. Em `Pending(NoneDetected)` move
 /// para `Indicated`/`Unavailable`; em `Verifying(NoneDetected)` consulta sem
 /// descartar a verificação em andamento. Falha da consulta avisa, sem afirmar
-/// ausência.
+/// ausência; só o negativo (`Ok(false)`) fica em cache neste snapshot.
 fn save_copy_signature_warning(ready: &mut Ready) -> bool {
     if needs_sign_warning(&ready.signatures) {
         return true;
     }
-    match ready.signatures {
-        Signatures::Pending(SignaturePresence::NoneDetected) => {}
-        Signatures::Verifying(SignaturePresence::NoneDetected) => {
-            return match linked_perms_check_for_save(ready.bytes.as_ref()) {
-                Ok(true) | Err(_) => true,
-                Ok(false) => false,
-            };
-        }
-        _ => return false,
+    let pending_none = matches!(
+        &ready.signatures,
+        Signatures::Pending(SignaturePresence::NoneDetected)
+    );
+    let verifying_none = matches!(
+        &ready.signatures,
+        Signatures::Verifying(SignaturePresence::NoneDetected)
+    );
+    if !pending_none && !verifying_none {
+        return false;
+    }
+    if ready.linked_perms_absent {
+        return false;
     }
     match linked_perms_check_for_save(ready.bytes.as_ref()) {
+        Ok(false) => {
+            ready.linked_perms_absent = true;
+            false
+        }
         Ok(true) => {
-            ready.signatures = Signatures::Pending(SignaturePresence::Indicated);
+            if pending_none {
+                ready.signatures = Signatures::Pending(SignaturePresence::Indicated);
+            }
             true
         }
-        Ok(false) => false,
         Err(_) => {
-            ready.signatures = Signatures::Pending(SignaturePresence::Unavailable);
+            if pending_none {
+                ready.signatures = Signatures::Pending(SignaturePresence::Unavailable);
+            }
             true
         }
     }
@@ -11678,6 +11692,7 @@ impl Document {
             engine,
             pages,
             signatures,
+            linked_perms_absent: false,
             zoom: Zoom::Open,
             visible: PageNo::first(),
             history: History::new(HistoryEntry::initial()),
@@ -12446,6 +12461,7 @@ mod tests {
     fn broken_xref_without_signature_markers_opens_pending_and_verifies_unreadable() {
         let _guard = lock_signature_tests();
         reset_analyses();
+        reset_linked_checks();
         let Some(bytes) = broken_xref_bytes() else {
             return;
         };
@@ -12475,7 +12491,43 @@ mod tests {
             } => assert!(!reason.is_empty()),
             other => panic!("esperava assinaturas não lidas, veio {other:?}"),
         }
-        assert!(!needs_sign_warning(&active_ready(&session).signatures));
+        assert!(
+            needs_sign_warning(&active_ready(&session).signatures),
+            "falha de verificação sem indício prévio avisa conservadoramente"
+        );
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        tabs.active_mut().annotations.push(unsaved_mark());
+        apply(&mut session, Message::SaveCopyRequested);
+        assert!(active_ready(&session).save_warning);
+        assert_eq!(
+            linked_checks(),
+            0,
+            "verificação ilegível já avisa sem consultar /Perms"
+        );
+        for lang in [Lang::Pt, Lang::En] {
+            let (title, body) =
+                crate::view::save_warning_copy(&active_ready(&session).signatures, lang);
+            assert_eq!(
+                title,
+                lang.pick(
+                    "Possível assinatura, ainda não verificada",
+                    "Possible signature, not verified yet"
+                )
+            );
+            assert!(body.contains(lang.pick("não foi concluída", "not been completed")));
+        }
+        apply(&mut session, Message::SaveCopyCancelled);
+        assert!(!active_ready(&session).save_warning);
+        apply(&mut session, Message::Close);
+        apply(&mut session, Message::CloseSave);
+        assert!(
+            active_ready(&session).save_warning,
+            "fechar com marcações mantém a proteção condicional"
+        );
+        assert_eq!(linked_checks(), 0);
+        assert_eq!(analyses_ran(), 1);
     }
 
     #[test]
@@ -24225,7 +24277,7 @@ mod tests {
         };
         assert!(!needs_sign_warning(&analysis(Vec::new())));
         assert!(needs_sign_warning(&analysis(vec![one_signature()])));
-        assert!(!needs_sign_warning(&Signatures::unreadable(
+        assert!(needs_sign_warning(&Signatures::unreadable(
             "xref".into(),
             b"%PDF"
         )));
@@ -24408,6 +24460,10 @@ mod tests {
             Signatures::Unreadable {
                 reason: "xref".into(),
                 maybe_signed: true,
+            },
+            Signatures::Unreadable {
+                reason: "xref".into(),
+                maybe_signed: false,
             },
         ];
         for lang in [Lang::Pt, Lang::En] {
@@ -24638,6 +24694,13 @@ mod tests {
         guide.annotations.push(unsaved_mark());
         assert!(!save_copy_signature_warning(&mut guide));
         assert_eq!(linked_checks(), 1);
+        assert!(guide.linked_perms_absent);
+        assert!(!save_copy_signature_warning(&mut guide));
+        assert_eq!(
+            linked_checks(),
+            1,
+            "negativo fica em cache no mesmo snapshot"
+        );
         assert_eq!(analyses_ran(), 0);
         assert!(matches!(
             guide.signatures,
@@ -24656,6 +24719,8 @@ mod tests {
         ));
         assert_eq!(linked_checks(), 1, "abrir o controle não consulta");
         objstm.annotations.push(unsaved_mark());
+        assert!(!save_copy_signature_warning(&mut objstm));
+        assert_eq!(linked_checks(), 2);
         assert!(!save_copy_signature_warning(&mut objstm));
         assert_eq!(linked_checks(), 2);
         assert_eq!(analyses_ran(), 0);
@@ -24677,6 +24742,10 @@ mod tests {
         assert_eq!(linked_checks(), 1);
         assert_eq!(analyses_ran(), 0);
         assert!(active_ready(&session).save_warning);
+        assert!(
+            !active_ready(&session).linked_perms_absent,
+            "erro de consulta não vira negativo em cache"
+        );
         assert!(matches!(
             active_ready(&session).signatures,
             Signatures::Pending(SignaturePresence::Unavailable)
@@ -24694,6 +24763,22 @@ mod tests {
             );
             assert!(body.contains(lang.pick("não foi concluída", "not been completed")));
         }
+        let Session::Ready(tabs) = &mut session else {
+            unreachable!()
+        };
+        let ready = tabs.active_mut();
+        ready.signatures = Signatures::Pending(SignaturePresence::NoneDetected);
+        assert!(save_copy_signature_warning(ready));
+        assert_eq!(
+            linked_checks(),
+            2,
+            "estado incerto volta a consultar; erro não foi cacheado como ausência"
+        );
+        assert!(!ready.linked_perms_absent);
+        assert!(matches!(
+            ready.signatures,
+            Signatures::Pending(SignaturePresence::Unavailable)
+        ));
     }
 
     #[test]
