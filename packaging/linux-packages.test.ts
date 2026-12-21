@@ -356,6 +356,83 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
     }
   });
 
+  // O contrato é UMA raiz TsuruPDF-<versão>/: com duas entradas no topo o
+  // `head -n 1` antigo escolhia uma e o resto sumia do pacote em silêncio.
+  test("o empacotador recusa tarball com mais de uma entrada no topo", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-toptwo-"));
+    try {
+      const tarball = buildTarball(root);
+      const stage = join(root, "stage");
+      writeFileSync(join(stage, "solta.txt"), "solta\n");
+      const two = join(root, "TsuruPDF-two.tar.xz");
+      sh(["tar", "-cJf", two, "-C", stage, `TsuruPDF-${VERSION}`, "solta.txt"]);
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, two, out, "--deb-only"], { cwd: REPO });
+      expect(run.exitCode).not.toBe(0);
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("mais de uma entrada no topo");
+      expect(readdirSync(out)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // A versão sai do nome da pasta do tarball, não de um `git describe`: sem
+  // validação, um nome torto viraria o Version do .deb e o nome do arquivo.
+  test("versão estável fora do semver é recusada com mensagem", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-badversion-"));
+    try {
+      const tarball = buildTarball(root, { version: "v1.0.test" });
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--deb-only"], { cwd: REPO });
+      expect(run.exitCode).not.toBe(0);
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("versao semver esperada");
+      expect(readdirSync(out)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // Os valores entram em `s|||` via sed: `&` expande para o match inteiro e
+  // `|`/`\` fecham o comando. O helper tem de devolver o literal intacto.
+  test("o substituidor de template escapa & | e \\ do valor", () => {
+    const script = readFileSync(SCRIPT, "utf8");
+    const start = script.indexOf("sed_value() {");
+    expect(start).toBeGreaterThan(-1);
+    const helper = script.slice(start, script.indexOf("\n}", start) + 2);
+    const run = Bun.spawnSync([
+      "bash",
+      "-c",
+      `${helper}\nprintf '%s\\n' '@V@' | sed -e "s|@V@|$(sed_value '1.0.0&x|y\\z')|g"`,
+    ]);
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout.toString().trim()).toBe("1.0.0&x|y\\z");
+  });
+
+  // rpmbuild lê $HOME/.rpmmacros: o do runner (ou de quem empacota) não pode
+  // reescrever o build. HOME próprio no script é o que isola isso.
+  test.skipIf(!hasRpmbuild)("o rpmbuild não herda o ~/.rpmmacros de quem empacota", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-home-"));
+    try {
+      const tarball = buildTarball(root);
+      const home = join(root, "home");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, ".rpmmacros"), "%_buildshell /bin/false\n");
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--rpm-only"], {
+        cwd: REPO,
+        env: { ...process.env, HOME: home },
+      });
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).not.toContain("/bin/false");
+      expect(run.exitCode).toBe(0);
+      expect(existsSync(join(out, `TsuruPDF-${VERSION}-x86_64.rpm`))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("o empacotador recusa um membro faltando do tarball", () => {
     const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-missing-"));
     try {

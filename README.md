@@ -64,7 +64,6 @@ Or grab the file from the release page:
 
 - **Mac Apple Silicon** — `TsuruPDF-{version}-aarch64-apple-darwin.dmg`. Open the DMG and drag TsuruPDF to Applications.
 - **Windows x64** — `TsuruPDF-{version}-x86_64-pc-windows-msvc-setup.exe`. Installs to `%LOCALAPPDATA%\Programs\TsuruPDF`, no admin needed. `/S` is the silent install.
-
 - **Linux x86_64** — `TsuruPDF-{version}-x86_64-unknown-linux-gnu.tar.xz`. Extract it and run `TsuruPDF` from the folder (the Pdfium library ships inside), or install per-user with no sudo: `bun run install:tsuro -- --install`. Runtime libraries the binary needs: `libcups.so.2` (printing, linked directly) and, on X11, `libxkbcommon-x11-0`. It runs on glibc 2.35 or newer (Debian 12, Ubuntu 22.04 and later); musl (Alpine) and NixOS are refused by the installer rather than installed broken. On Arch / Omarchy (Wayland), use the package in [`packaging/arch/`](packaging/arch) instead — see that folder's README for the current command (it is preparatory until the first release ships the Linux tarball).
 
 **First Linux release: 1.0.** The next stable tag publishes Linux for the first time, as this tarball and as `.deb`/`.rpm` packages — the distro matrix, dependencies and what was verified in containers live in [packaging/README.md](packaging/README.md).
@@ -84,9 +83,7 @@ printf 'X-TsuruPDF-Version=%s\n' "${version#TsuruPDF-}" \
   >>~/.local/share/applications/tsurupdf.desktop
 ```
 
-
 The `X-TsuruPDF-Version` line is what `bun run install:tsuro -- --check` reads to answer "is there a newer version"; without it the entry is installed but the check reports it as unreadable.
-
 
 **Coming from TsuroPDF.** The name changed to TsuruPDF, and whoever comes from 0.8.x updates on their own in this release: the release ships both names, and the old updater downloads, verifies the checksum and installs. On macOS the app keeps the old folder (`TsuroPDF.app`) until you drag the new one from the DMG; on Windows the installer removes the old install, fixes the shortcut and reopens TsuruPDF by itself. Theme, recents, bookmarks, and reading positions are carried over automatically.
 
