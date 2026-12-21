@@ -22,8 +22,8 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 
 - `cargo test -p tsuro` — session, browse, engine (run before every PR)
 - `cargo test -p tsuro-sign` — digital signatures
-- `.github/workflows/pr.yml` — same two commands on `pull_request` (macos-14, windows-latest)
-- `.github/workflows/review.yml` — rustfmt --check and clippy on `pull_request` (macos-14, tsuro + tsuro-sign only)
+- `.github/workflows/pr.yml` — same two commands on `pull_request` (macos-15, ubuntu-24.04, windows-latest; no Linux instala `libcups2-dev libx11-dev libxkbcommon-dev libwayland-dev`)
+- `.github/workflows/review.yml` — rustfmt --check and clippy on `pull_request` (macos-15, tsuro + tsuro-sign only)
 - `.github/workflows/issues.yml` — `needs-triage` / `needs-info` on issue open and edit
 - `.github/workflows/nightly.yml` — canal instável: agenda de 30 min e merge na `main`, os dois sob o gate de 6 h, `workflow_dispatch` com `dry_run`; PR que mexe no workflow ou nos scripts do nightly roda em dry-run; `PAUSE_NIGHTLY=true` (variável do repositório) pausa o nightly automático (agenda e push)
 - `cargo run -p tsuro -- public/samples/guia-folio.pdf` — manual check
