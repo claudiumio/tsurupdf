@@ -1565,10 +1565,27 @@ fn text_layer_from_page(
     if text_objects(page) > MAX_TEXT_OBJECTS {
         return Ok((empty_layer(page_no), TextRead::Skipped));
     }
-    let text = match page.text() {
-        Ok(text) => text,
-        // Falha do Pdfium não é teto: não há página a marcar como parcial.
-        Err(_) => return Ok((empty_layer(page_no), TextRead::Whole)),
+    let (quarters, unrotated) = page_turn(page);
+    Ok(text_layer_from_text(
+        page_no,
+        page.text().ok(),
+        quarters,
+        unrotated,
+    ))
+}
+
+/// A camada de texto a partir do que o Pdfium entregou. `None` é falha de
+/// extração: a página não entra na busca, então a cobertura é **parcial** —
+/// dizer `Whole` ali esconderia um termo que só existe nela, o mesmo silêncio
+/// que o teto fecha com `Skipped`.
+fn text_layer_from_text(
+    page_no: PageNo,
+    text: Option<PdfPageText<'_>>,
+    quarters: u8,
+    unrotated: MediaBox,
+) -> (TextLayer, TextRead) {
+    let Some(text) = text else {
+        return (empty_layer(page_no), TextRead::Skipped);
     };
     let chars = text.chars();
     // `count` é a contagem do Pdfium (barata); o teto corta a página que passa
@@ -1582,7 +1599,6 @@ fn text_layer_from_page(
     let mut plain = String::with_capacity(count);
     let mut glyphs = Vec::with_capacity(count);
     let mut buf = [0u8; 4];
-    let (quarters, unrotated) = page_turn(page);
     for ch in chars.iter().take(count) {
         // ASCII não tem o que normalizar; o não-ASCII mantém o NFC do
         // comportamento antigo, mas sem alocar `String` por glifo.
@@ -1603,14 +1619,14 @@ fn text_layer_from_page(
     glyphs.shrink_to_fit();
     // Sem segunda NFC no `plain` (#79): compor aqui encolheria os bytes
     // contra os clusters e o quad do hit cairia no glifo errado em NFD.
-    Ok((
+    (
         TextLayer::new(page_no, plain, glyphs),
         if found > MAX_PAGE_TEXT_CHARS {
             TextRead::Capped
         } else {
             TextRead::Whole
         },
-    ))
+    )
 }
 
 ///
@@ -1622,6 +1638,24 @@ fn text_objects(page: &PdfPage<'_>) -> usize {
         .iter()
         .filter(|object| object.object_type() == PdfPageObjectType::Text)
         .count()
+}
+
+/// Falha de extração não é leitura completa: a página que o Pdfium não
+/// entregou não entra na busca, então a cobertura é parcial — `Whole` ali
+/// faria o contador dizer "documento inteiro" com um buraco dentro.
+#[test]
+fn a_page_whose_text_extraction_failed_is_partial_coverage() {
+    let (layer, read) = text_layer_from_text(
+        PageNo::first(),
+        None,
+        0,
+        MediaBox {
+            width: 200.0,
+            height: 200.0,
+        },
+    );
+    assert!(layer.plain.is_empty());
+    assert_eq!(read, TextRead::Skipped);
 }
 
 fn empty_layer(page_no: PageNo) -> TextLayer {
