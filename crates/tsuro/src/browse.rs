@@ -11,6 +11,11 @@ use crate::session::{PaletteState, SettingsPanel};
 
 pub const RECENTS_CAP: usize = 12;
 
+/// A primeira linha do arquivo diz se o resto está escapado. Arquivo sem ela é
+/// de versão anterior, que gravava o caminho cru: desescapar ali comeria o `\t`
+/// de um nome como `/tmp/a\tb.pdf`, que é barra invertida e `t`, não tab.
+const RECENTS_FORMAT: &str = "#tsuru-recents-v2";
+
 #[cfg(test)]
 thread_local! {
     static RECENTS_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -128,13 +133,23 @@ fn read_recents_from(file: &Path) -> Vec<PathBuf> {
     let Ok(raw) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
+    let escaped = raw.starts_with(&format!("{RECENTS_FORMAT}\n"));
+    let body = if escaped {
+        &raw[RECENTS_FORMAT.len() + 1..]
+    } else {
+        raw.as_str()
+    };
     let mut out: Vec<PathBuf> = Vec::new();
-    for line in raw.lines() {
+    for line in body.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let path = crate::positions::unescape_path(line);
+        let path = if escaped {
+            crate::positions::unescape_path(line)
+        } else {
+            PathBuf::from(line)
+        };
         if !is_pdf(&path) {
             continue;
         }
@@ -154,7 +169,8 @@ pub fn save_recents(paths: &[PathBuf]) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut body = String::new();
+    let mut body = String::from(RECENTS_FORMAT);
+    body.push('\n');
     for path in paths.iter().take(RECENTS_CAP) {
         body.push_str(&crate::positions::escape_path(path));
         body.push('\n');
@@ -546,6 +562,57 @@ mod tests {
             assert!(!tmp.exists());
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Arquivo de versão anterior (sem a marca de formato) grava o caminho
+    /// cru: um nome com barra invertida seguida de `t` ou `x41` é literal, e
+    /// desescapar ali abriria `/tmp/a<TAB>b.pdf` em vez de `/tmp/a\tb.pdf`.
+    #[test]
+    fn a_legacy_recents_line_is_read_literally() {
+        let file = std::env::temp_dir().join(format!(
+            "tsuro-recents-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&file, "/tmp/a\\tb.pdf\n/tmp/x\\x41y.pdf\n").unwrap();
+        assert_eq!(
+            read_recents_from(&file),
+            vec![
+                PathBuf::from("/tmp/a\\tb.pdf"),
+                PathBuf::from("/tmp/x\\x41y.pdf"),
+            ],
+            "barra invertida de um nome antigo não vira tab nem `A`"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Os mesmos nomes, gravados pelo formato de hoje, voltam iguais — a marca
+    /// na primeira linha é o que libera desescapar.
+    #[test]
+    fn a_backslash_recent_survives_the_round_trip() {
+        let file = std::env::temp_dir().join(format!(
+            "tsuro-recents-backslash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let recents = vec![
+            PathBuf::from("/tmp/a\\tb.pdf"),
+            PathBuf::from("/tmp/x\\x41y.pdf"),
+            PathBuf::from("/tmp/caf\u{e9}.pdf"),
+        ];
+        with_recents_path(file.clone(), || {
+            save_recents(&recents).unwrap();
+            assert_eq!(read_recents(), recents, "ida e volta sem ambiguidade");
+        });
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(raw.starts_with(RECENTS_FORMAT), "{raw:?}");
+        let _ = std::fs::remove_file(&file);
     }
 
     /// Um recente com nome não-UTF-8 (válido no Linux) volta do arquivo com o

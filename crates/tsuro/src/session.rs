@@ -30555,5 +30555,13 @@ mod tests {
             kinds.contains(&"file relat\u{FFFD}rio.pdf".to_string()),
             "o PDF da pasta aparece nomeado, não em branco: {kinds:?}"
         );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| kind.starts_with("file "))
+                .count(),
+            1,
+            "só o PDF da pasta entre os resultados: {kinds:?}"
+        );
     }
 }
