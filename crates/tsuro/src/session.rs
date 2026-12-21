@@ -315,14 +315,12 @@ impl OpenSource {
     /// pré-checagem conecta no soquete do servidor antes de abrir.
     #[cfg(target_os = "linux")]
     fn zenity_usable() -> bool {
-        let display = std::env::var_os("DISPLAY");
-        let wayland = std::env::var_os("WAYLAND_DISPLAY");
-        if !has_display(display.as_deref(), wayland.as_deref()) {
-            return false;
-        }
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-        let sockets = display_sockets(display.as_deref(), wayland.as_deref(), runtime.as_deref());
-        zenity_usable_at(Self::zenity_present(), &sockets)
+        zenity_usable_env(
+            Self::zenity_present(),
+            std::env::var_os("DISPLAY").as_deref(),
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        )
     }
 
     /// Nomes de backend `FileChooser` declarados pelos `.portal` que o
@@ -523,7 +521,9 @@ fn display_sockets(
         sockets.push(DisplaySocket::File(PathBuf::from(format!(
             "/tmp/.X11-unix/X{number}"
         ))));
-        sockets.push(DisplaySocket::Abstract(format!("tmp/.X11-unix/X{number}")));
+        // Com a barra inicial: o nome abstrato que o X publica é
+        // `\0/tmp/.X11-unix/X42` (`@/tmp/...` no `ss -xla`), não `\0tmp/...`.
+        sockets.push(DisplaySocket::Abstract(format!("/tmp/.X11-unix/X{number}")));
     }
     sockets
 }
@@ -549,16 +549,66 @@ fn socket_alive(socket: &DisplaySocket) -> bool {
     socket_alive_within(socket, std::time::Duration::from_millis(200))
 }
 
+/// Endereços com sondagem ainda em curso. Um `connect` num servidor com a fila
+/// de aceitação cheia não volta — nunca. Sem esta marca, cada `Ctrl+O` num X
+/// congelado deixaria mais uma thread presa; com ela, o mesmo endereço é
+/// provado por **uma** thread só, e a segunda pergunta responde "não" na hora.
+#[cfg(target_os = "linux")]
+static PROBING: std::sync::OnceLock<std::sync::Mutex<Vec<DisplaySocket>>> =
+    std::sync::OnceLock::new();
+
+/// A marca de um endereço em sondagem. Quem a segura é a thread do `connect`,
+/// não quem pergunta: a marca só sai quando o `connect` volta, então um
+/// servidor travado fica marcado e não atrai thread nova.
+#[cfg(target_os = "linux")]
+struct ProbeSlot(DisplaySocket);
+
+#[cfg(target_os = "linux")]
+impl ProbeSlot {
+    fn enter(socket: &DisplaySocket) -> Option<Self> {
+        let held = PROBING.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut held = held.lock().unwrap_or_else(|poison| poison.into_inner());
+        if held.contains(socket) {
+            return None;
+        }
+        held.push(socket.clone());
+        Some(Self(socket.clone()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        if let Some(held) = PROBING.get() {
+            let mut held = held.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(index) = held.iter().position(|socket| *socket == self.0) {
+                held.remove(index);
+            }
+        }
+    }
+}
+
 /// A conexão vai para uma thread porque um servidor travado com a fila de
 /// aceitação cheia segura o `connect`: o `Ctrl+O` espera no máximo o prazo e
 /// responde "não", em vez de ficar sem diálogo e sem aviso.
 #[cfg(target_os = "linux")]
 fn socket_alive_within(socket: &DisplaySocket, deadline: std::time::Duration) -> bool {
+    let Some(probe) = ProbeSlot::enter(socket) else {
+        // Já há um `connect` preso neste endereço: não provado é a resposta.
+        return false;
+    };
     let (done, wait) = std::sync::mpsc::channel();
-    let socket = socket.clone();
-    std::thread::spawn(move || {
-        let _ = done.send(connect_display_socket(&socket).is_ok());
-    });
+    let target = socket.clone();
+    let started = std::thread::Builder::new()
+        .name("tsuro-probe".into())
+        .spawn(move || {
+            let alive = connect_display_socket(&target).is_ok();
+            drop(probe);
+            let _ = done.send(alive);
+        });
+    if started.is_err() {
+        return false;
+    }
     wait.recv_timeout(deadline).unwrap_or(false)
 }
 
@@ -582,6 +632,38 @@ fn connect_display_socket(
 #[cfg(target_os = "linux")]
 fn zenity_usable_at(present: bool, sockets: &[DisplaySocket]) -> bool {
     present && (sockets.is_empty() || sockets.iter().any(socket_alive))
+}
+
+/// O display declarado é de um servidor **deste** host? `:42`/`unix:42` e
+/// qualquer `WAYLAND_DISPLAY` sim; `host:0` (TCP) não tem soquete para provar.
+#[cfg(target_os = "linux")]
+fn has_local_display(display: Option<&std::ffi::OsStr>, wayland: Option<&std::ffi::OsStr>) -> bool {
+    wayland.is_some_and(|value| !value.is_empty())
+        || display
+            .and_then(|value| value.to_str())
+            .and_then(x11_display_number)
+            .is_some()
+}
+
+/// `zenity` serve com este ambiente. A lista vazia só libera quando não havia
+/// soquete local a provar (display remoto): nome local **descartado** —
+/// `WAYLAND_DISPLAY` relativo sem `XDG_RUNTIME_DIR` — não pode virar
+/// cancelamento silencioso, que é o defeito do CLA-139.
+#[cfg(target_os = "linux")]
+fn zenity_usable_env(
+    present: bool,
+    display: Option<&std::ffi::OsStr>,
+    wayland: Option<&std::ffi::OsStr>,
+    runtime_dir: Option<&std::ffi::OsStr>,
+) -> bool {
+    if !has_display(display, wayland) {
+        return false;
+    }
+    let sockets = display_sockets(display, wayland, runtime_dir);
+    if sockets.is_empty() && has_local_display(display, wayland) {
+        return false;
+    }
+    zenity_usable_at(present, &sockets)
 }
 
 /// Prazo de cada pergunta ao bus. Um backend que trava no arranque não pode
@@ -20271,21 +20353,21 @@ mod tests {
             display_sockets(Some(OsStr::new(":42")), None, None),
             vec![
                 File(PathBuf::from("/tmp/.X11-unix/X42")),
-                Abstract("tmp/.X11-unix/X42".into()),
+                Abstract("/tmp/.X11-unix/X42".into()),
             ]
         );
         assert_eq!(
             display_sockets(Some(OsStr::new(":0.0")), None, None),
             vec![
                 File(PathBuf::from("/tmp/.X11-unix/X0")),
-                Abstract("tmp/.X11-unix/X0".into()),
+                Abstract("/tmp/.X11-unix/X0".into()),
             ]
         );
         assert_eq!(
             display_sockets(Some(OsStr::new("unix:1")), None, None),
             vec![
                 File(PathBuf::from("/tmp/.X11-unix/X1")),
-                Abstract("tmp/.X11-unix/X1".into()),
+                Abstract("/tmp/.X11-unix/X1".into()),
             ]
         );
         // Remoto (TCP) não tem soquete local: nada a provar.
@@ -20301,7 +20383,7 @@ mod tests {
             both.first(),
             Some(&File(PathBuf::from("/run/user/1000/wayland-0")))
         );
-        assert!(both.contains(&Abstract("tmp/.X11-unix/X0".into())));
+        assert!(both.contains(&Abstract("/tmp/.X11-unix/X0".into())));
         assert_eq!(
             display_sockets(
                 Some(OsStr::new(":0")),
@@ -20369,6 +20451,136 @@ mod tests {
         ));
         drop(listener);
         drop(abstract_listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O nome abstrato tem de ser **o que o X publica**: `\0/tmp/.X11-unix/Xn`.
+    /// O nome sem a barra inicial (`\0tmp/...`) não é o do servidor e faria a
+    /// pré-checagem recusar um display que está desenhando — só um listener
+    /// com o nome publicado prova isso, porque o mecanismo do abstrato já
+    /// funcionava com qualquer nome.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_abstract_x_name_is_the_one_the_server_publishes() {
+        use std::ffi::OsStr;
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let number = 60000 + std::process::id() % 4000;
+        let name = format!("/tmp/.X11-unix/X{number}");
+        let Ok(listener) =
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap())
+        else {
+            // Nome já tomado nesta máquina: nada a provar.
+            return;
+        };
+        let probes = display_sockets(Some(OsStr::new(&format!(":{number}"))), None, None);
+        let abstract_socket = DisplaySocket::Abstract(name);
+        assert!(probes.contains(&abstract_socket), "{probes:?}");
+        assert!(socket_alive(&abstract_socket));
+        // O arquivo pode não existir (`/tmp` fora do namespace): o abstrato
+        // sozinho tem de bastar.
+        assert!(zenity_usable_at(
+            true,
+            &[
+                DisplaySocket::File(PathBuf::from("/tmp/.X11-unix/X9527")),
+                abstract_socket
+            ]
+        ));
+        drop(listener);
+    }
+
+    /// Nome local descartado não é "nada a provar": Wayland relativo sem
+    /// `XDG_RUNTIME_DIR`, sem `DISPLAY`, não pode permitir o zenity — ele sairia
+    /// 1 com stdout vazio e o gesto sumiria como cancelamento.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_dropped_local_display_name_is_not_usable_zenity() {
+        use std::ffi::OsStr;
+        assert!(!zenity_usable_env(
+            true,
+            None,
+            Some(OsStr::new("wayland-0")),
+            None
+        ));
+        // Remoto (TCP) não tem soquete local: continua liberando.
+        assert!(zenity_usable_env(
+            true,
+            Some(OsStr::new("host:0")),
+            None,
+            None
+        ));
+        // Sem display nenhum o zenity sai 1 sem abrir nada.
+        assert!(!zenity_usable_env(true, None, None, None));
+        assert!(!zenity_usable_env(
+            false,
+            Some(OsStr::new(":0")),
+            None,
+            Some(OsStr::new("/run/user/1000"))
+        ));
+    }
+
+    /// Nº de threads de sondagem vivas neste processo (o nome vem truncado em
+    /// 15 bytes pelo kernel, então a comparação é pelo prefixo).
+    #[cfg(target_os = "linux")]
+    fn probe_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        std::fs::read_to_string(entry.path().join("comm"))
+                            .map(|name| name.trim().ends_with("probe"))
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Servidor travado com a fila de aceitação cheia: o `connect` não volta e
+    /// a thread fica presa. Repetir o gesto não pode deixar uma thread nova por
+    /// tentativa — a marca do endereço faz a segunda pergunta responder "não".
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn repeated_probes_against_a_stuck_server_do_not_pile_threads() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        // `UnixListener::bind` fixa a fila em 128; só com a fila minúscula o
+        // terceiro `connect` trava de verdade.
+        extern "C" {
+            fn listen(fd: i32, backlog: i32) -> i32;
+        }
+        let dir = std::env::temp_dir().join(format!("tsuro-travado-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("X7");
+        let listener = UnixListener::bind(&path).unwrap();
+        // safety: `listener` é um soquete de escuta válido e vivo nesta thread.
+        assert_eq!(unsafe { listen(listener.as_raw_fd(), 1) }, 0);
+        // Duas conexões enchem a fila de 1 sem ninguém aceitar; a terceira trava.
+        let filler = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let _held: Vec<UnixStream> = (0..8)
+                    .filter_map(|_| UnixStream::connect(&path).ok())
+                    .collect();
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let socket = DisplaySocket::File(path.clone());
+        let deadline = std::time::Duration::from_millis(100);
+        assert!(!socket_alive_within(&socket, deadline));
+        let after_first = probe_threads();
+        assert_eq!(after_first, 1, "a primeira sondagem abre uma thread");
+        for _ in 0..4 {
+            assert!(!socket_alive_within(&socket, deadline));
+        }
+        assert_eq!(
+            probe_threads(),
+            after_first,
+            "cada tentativa abria mais uma thread presa"
+        );
+        drop(listener);
+        drop(filler);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
