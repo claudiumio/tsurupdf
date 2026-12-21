@@ -11,9 +11,10 @@ use crate::session::{PaletteState, SettingsPanel};
 
 pub const RECENTS_CAP: usize = 12;
 
-/// A primeira linha do arquivo diz se o resto está escapado. Arquivo sem ela é
-/// de versão anterior, que gravava o caminho cru: desescapar ali comeria o `\t`
-/// de um nome como `/tmp/a\tb.pdf`, que é barra invertida e `t`, não tab.
+/// A primeira linha do arquivo diz se o resto está escapado. Arquivo sem ela
+/// tem **duas** procedências: versão anterior que gravava o caminho cru e build
+/// intermediária que já gravava escapado sem a marca. Quem desempata é o disco
+/// (`legacy_recent_path`), não a adivinhação.
 const RECENTS_FORMAT: &str = "#tsuru-recents-v2";
 
 #[cfg(test)]
@@ -148,7 +149,7 @@ fn read_recents_from(file: &Path) -> Vec<PathBuf> {
         let path = if escaped {
             crate::positions::unescape_path(line)
         } else {
-            PathBuf::from(line)
+            legacy_recent_path(line)
         };
         if !is_pdf(&path) {
             continue;
@@ -162,6 +163,23 @@ fn read_recents_from(file: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Linha de arquivo **sem** a marca. Duas builds antigas gravaram ali — uma o
+/// caminho cru, outra já escapado — e a mesma string quer dizer coisas
+/// diferentes em cada uma. Um recente aponta para arquivo que existe, então o
+/// disco desempata nesta ordem: o literal que existe, senão o desescapado que
+/// existe, senão o literal. Linha sem escape nenhum não paga `stat`.
+fn legacy_recent_path(line: &str) -> PathBuf {
+    let literal = PathBuf::from(line);
+    if !line.contains('\\') || literal.exists() {
+        return literal;
+    }
+    let unescaped = crate::positions::unescape_path(line);
+    if unescaped != literal && unescaped.exists() {
+        return unescaped;
+    }
+    literal
 }
 
 pub fn save_recents(paths: &[PathBuf]) -> std::io::Result<()> {
@@ -587,6 +605,58 @@ mod tests {
             "barra invertida de um nome antigo não vira tab nem `A`"
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// Arquivo sem a marca também vem de build intermediária, que já gravava
+    /// escapado. Aí o literal não existe e o desescapado sim, e o disco decide:
+    /// o literal que existe ganha; sem literal, o desescapado que existe; sem
+    /// nenhum dos dois, o literal (coberto no teste anterior).
+    #[cfg(unix)]
+    #[test]
+    fn a_markerless_line_follows_the_path_that_exists() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tsuro-recents-legacy-stat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Tab escapado por uma build intermediária: só o nome com tab existe.
+        let tabbed = dir.join("tab\tname.pdf");
+        std::fs::write(&tabbed, b"x").unwrap();
+        // Barra invertida literal (build anterior): os dois existem, e o
+        // literal é o que a pessoa abriu.
+        let literal = dir.join("a\\tb.pdf");
+        std::fs::write(&literal, b"x").unwrap();
+        std::fs::write(dir.join("a\tb.pdf"), b"x").unwrap();
+        // `\x41` de build intermediária: só `xAy.pdf` existe.
+        let a41 = dir.join("xAy.pdf");
+        std::fs::write(&a41, b"x").unwrap();
+        // Byte não-UTF-8 escapado: só o nome de bytes existe.
+        let raw = dir.join(std::ffi::OsString::from_vec(b"relat\xf3rio.pdf".to_vec()));
+        std::fs::write(&raw, b"x").unwrap();
+        let file = dir.join("recents");
+        std::fs::write(
+            &file,
+            [
+                format!("{}/tab\\tname.pdf", dir.display()),
+                format!("{}/a\\tb.pdf", dir.display()),
+                format!("{}/x\\x41y.pdf", dir.display()),
+                format!("{}/relat\\xf3rio.pdf", dir.display()),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_recents_from(&file),
+            vec![tabbed, literal, a41, raw],
+            "sem marca, o caminho que existe no disco desempata o escape"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Os mesmos nomes, gravados pelo formato de hoje, voltam iguais — a marca
