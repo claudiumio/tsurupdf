@@ -310,12 +310,19 @@ impl OpenSource {
 
     /// `zenity` serve aqui? Binário no PATH não basta: sem `DISPLAY` nem
     /// `WAYLAND_DISPLAY` ele sai 1 sem abrir nada, e pela classificação isso
-    /// seria cancelamento. A pré-checagem responde antes de abrir.
+    /// seria cancelamento. Display declarado também não basta — um `:42` morto
+    /// ou um soquete largado dão a mesma saída 1 com stdout vazio — então a
+    /// pré-checagem conecta no soquete do servidor antes de abrir.
     #[cfg(target_os = "linux")]
     fn zenity_usable() -> bool {
         let display = std::env::var_os("DISPLAY");
         let wayland = std::env::var_os("WAYLAND_DISPLAY");
-        Self::zenity_present() && has_display(display.as_deref(), wayland.as_deref())
+        if !has_display(display.as_deref(), wayland.as_deref()) {
+            return false;
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let socket = display_socket(display.as_deref(), wayland.as_deref(), runtime.as_deref());
+        zenity_usable_at(Self::zenity_present(), socket.as_deref())
     }
 
     /// Nomes de backend `FileChooser` declarados pelos `.portal` que o
@@ -477,6 +484,49 @@ fn has_display(display: Option<&std::ffi::OsStr>, wayland: Option<&std::ffi::OsS
         .any(|value| !value.is_empty())
 }
 
+/// Socket local do display, quando existe um para provar. Wayland primeiro
+/// (numa sessão Wayland o `DISPLAY` existe por XWayland, mas o zenity fala
+/// Wayland); depois o X11 local. Display remoto (`host:0`, TCP) não tem
+/// soquete aqui, e aí nada é provado.
+#[cfg(target_os = "linux")]
+fn display_socket(
+    display: Option<&std::ffi::OsStr>,
+    wayland: Option<&std::ffi::OsStr>,
+    runtime_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(name) = wayland.filter(|value| !value.is_empty()) {
+        let name = PathBuf::from(name);
+        return Some(match runtime_dir.filter(|value| !value.is_empty()) {
+            Some(dir) if name.is_relative() => PathBuf::from(dir).join(name),
+            _ => name,
+        });
+    }
+    let display = display?.to_str()?;
+    let number = display
+        .strip_prefix("unix:")
+        .or_else(|| display.strip_prefix(':'))?
+        .split('.')
+        .next()?
+        .parse::<u32>()
+        .ok()?;
+    Some(PathBuf::from(format!("/tmp/.X11-unix/X{number}")))
+}
+
+/// O servidor atende no soquete? Um soquete largado por servidor morto, ou um
+/// arquivo comum no lugar dele, recusam a conexão — é o que separa display
+/// vivo de `DISPLAY` apenas declarado.
+#[cfg(target_os = "linux")]
+fn socket_alive(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// `zenity` presente e display provado vivo. Sem soquete para provar (display
+/// remoto) a resposta é sim: vetar um seletor que funciona é pior.
+#[cfg(target_os = "linux")]
+fn zenity_usable_at(present: bool, socket: Option<&std::path::Path>) -> bool {
+    present && socket.map(socket_alive).unwrap_or(true)
+}
+
 /// Prazo de cada pergunta ao bus. Um backend que trava no arranque não pode
 /// segurar o `Ctrl+O`: estourado o prazo, a ativação falha e o zenity abre.
 #[cfg(target_os = "linux")]
@@ -521,12 +571,22 @@ pub enum ZenityOutcome {
 /// é `None` quando o processo não subiu ou foi morto.
 #[cfg(target_os = "linux")]
 fn zenity_outcome(code: Option<i32>, stdout: &[u8]) -> ZenityOutcome {
-    let path = PathBuf::from(String::from_utf8_lossy(stdout).trim());
+    let path = zenity_path(stdout);
     match code {
         Some(0) if !path.as_os_str().is_empty() => ZenityOutcome::Picked(path),
         Some(1) if path.as_os_str().is_empty() => ZenityOutcome::Cancelled,
         _ => ZenityOutcome::Failed,
     }
+}
+
+/// O caminho que o `zenity` escreveu, byte a byte. `from_utf8_lossy` trocaria
+/// nome não-UTF-8 por U+FFFD e `trim()` comeria espaço legítimo nas pontas do
+/// caminho; só o newline que ele põe no fim sai (um só).
+#[cfg(target_os = "linux")]
+fn zenity_path(stdout: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
 }
 
 /// O `zenity` no lugar do portal: falha dele é "nenhum seletor", nunca um
@@ -20112,6 +20172,132 @@ mod tests {
             FilePicker::from_probe(true, true, false, false),
             FilePicker::Missing
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn zenity_path_keeps_the_bytes_the_dialog_wrote() {
+        use std::os::unix::ffi::OsStrExt;
+        // Nome não-UTF-8 (0xE9 cru) chega inteiro: `from_utf8_lossy` o trocaria
+        // por U+FFFD e o arquivo escolhido não abriria.
+        assert_eq!(
+            zenity_path(b"/tmp/caf\xe9.pdf\n").as_os_str().as_bytes(),
+            b"/tmp/caf\xe9.pdf"
+        );
+        assert_eq!(
+            zenity_outcome(Some(0), b"/tmp/caf\xe9.pdf\n"),
+            ZenityOutcome::Picked(PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/tmp/caf\xe9.pdf"
+            )))
+        );
+        // Espaço nas pontas do caminho é parte do nome: `trim()` o comia.
+        assert_eq!(
+            zenity_path(b"/tmp/ nota .pdf\n"),
+            PathBuf::from("/tmp/ nota .pdf")
+        );
+        // Só o newline que ele põe no fim sai, um só.
+        assert_eq!(
+            zenity_path(b"/tmp/ata.pdf\n\n"),
+            PathBuf::from("/tmp/ata.pdf\n")
+        );
+        assert_eq!(zenity_path(b""), PathBuf::from(""));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn display_socket_names_the_local_server() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            display_socket(Some(OsStr::new(":42")), None, None),
+            Some(PathBuf::from("/tmp/.X11-unix/X42"))
+        );
+        assert_eq!(
+            display_socket(Some(OsStr::new(":0.0")), None, None),
+            Some(PathBuf::from("/tmp/.X11-unix/X0"))
+        );
+        assert_eq!(
+            display_socket(Some(OsStr::new("unix:1")), None, None),
+            Some(PathBuf::from("/tmp/.X11-unix/X1"))
+        );
+        // Remoto (TCP) não tem soquete local: nada a provar.
+        assert_eq!(display_socket(Some(OsStr::new("host:0")), None, None), None);
+        // Wayland manda: o soquete mora no runtime dir (ou é caminho absoluto).
+        assert_eq!(
+            display_socket(
+                Some(OsStr::new(":0")),
+                Some(OsStr::new("wayland-0")),
+                Some(OsStr::new("/run/user/1000"))
+            ),
+            Some(PathBuf::from("/run/user/1000/wayland-0"))
+        );
+        assert_eq!(
+            display_socket(
+                Some(OsStr::new(":0")),
+                Some(OsStr::new("/tmp/wl")),
+                Some(OsStr::new("/run/user/1000"))
+            ),
+            Some(PathBuf::from("/tmp/wl"))
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_dead_display_is_not_usable_zenity() {
+        use std::ffi::OsStr;
+        let dir = std::env::temp_dir().join(format!("tsuro-display-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("wayland-0");
+        let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+        assert!(socket_alive(&live));
+        let dead = dir.join("X42");
+        assert!(!socket_alive(&dead));
+        // Arquivo comum no lugar do soquete é servidor morto, não vivo.
+        std::fs::write(&dead, b"").unwrap();
+        assert!(!socket_alive(&dead));
+        // A decisão do CLA-139: com o `DISPLAY=:42` sem servidor o zenity nem é
+        // escolhido — antes, a saída 1 com stdout vazio virava cancelamento e o
+        // gesto do usuário sumia.
+        assert!(!zenity_usable_at(true, Some(&dead)));
+        assert!(!zenity_usable_at(false, Some(&live)));
+        assert!(zenity_usable_at(true, Some(&live)));
+        // Sem soquete para provar (display remoto) não se veta o seletor.
+        assert!(zenity_usable_at(true, None));
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O zenity de verdade sai 1 com stdout vazio em display morto — o mesmo
+    /// código e a mesma saída de um cancelamento. O teste roda o binário quando
+    /// ele existe e prova que só a pré-checagem separa os dois casos.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn real_zenity_on_a_dead_display_is_caught_before_it_opens() {
+        use std::ffi::OsStr;
+        if !OpenSource::zenity_present() {
+            return;
+        }
+        let probe = display_socket(Some(OsStr::new(":42")), None, None);
+        if probe.as_deref().map(socket_alive).unwrap_or(false) {
+            // Alguém tem um X de verdade no :42 nesta máquina: nada a provar.
+            return;
+        }
+        let out = std::process::Command::new("zenity")
+            .args([
+                "--no-markup",
+                "--file-selection",
+                "--file-filter",
+                "PDF | *.pdf",
+            ])
+            .env("DISPLAY", ":42")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("zenity no PATH");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        // A saída crua é indistinguível de cancelamento; a pré-checagem é o que
+        // impede o silêncio.
+        assert_eq!(zenity_outcome(Some(1), b""), ZenityOutcome::Cancelled);
+        assert!(!zenity_usable_at(true, probe.as_deref()));
     }
 
     #[test]
