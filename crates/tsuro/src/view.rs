@@ -25,9 +25,9 @@ use crate::session::{
     display_pt, display_rect, is_step_back, marker_side, page_pt_at, AnnotColor, AnnotKind,
     AnnotScope, AnnotationRow, BookmarkNoteDraft, MenuCommand, MenuEntry, Message, NavCmd,
     NoteDraft, OpenSource, PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode,
-    Ready, RecoveryState, Session, SettingsPanel, SettingsSection, Signatures, StepBackAsk, Tabs,
-    Tool, UpdateState, ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP,
-    DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
+    Ready, RecoveryState, Session, SettingsPanel, SettingsSection, SignaturePresence, Signatures,
+    StepBackAsk, Tabs, Tool, UpdateState, ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM,
+    DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
@@ -219,6 +219,7 @@ pub(crate) fn focus_status(ready: &Ready) -> bool {
             .iter()
             .flat_map(|sig| sig_rows(sig, ready.lang))
             .any(|row| row.severity != CheckSeverity::Passed),
+        Signatures::Pending(_) | Signatures::Verifying(_) => false,
     }
 }
 
@@ -1480,7 +1481,7 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 .iter()
                 .flat_map(|s| sig_rows(s, t.lang).map(|r| r.severity)),
         ),
-        Signatures::Unreadable { .. } => None,
+        Signatures::Pending(_) | Signatures::Verifying(_) | Signatures::Unreadable { .. } => None,
     };
     let Some(dot) = dot else {
         return tip(
@@ -1812,6 +1813,16 @@ pub(crate) fn status_page_text(ready: &Ready, t: Tokens) -> String {
 /// falha (issue #153).
 pub(crate) fn signature_badge(ready: &Ready, t: Tokens) -> (&'static str, Color) {
     match &ready.signatures {
+        Signatures::Pending(presence) => match presence {
+            SignaturePresence::Indicated => (t.lang.pick("ASSINATURA", "SIGNATURE"), t.muted),
+            SignaturePresence::NoneDetected => {
+                (t.lang.pick("NENHUMA DETECTADA", "NONE DETECTED"), t.muted)
+            }
+            SignaturePresence::Unavailable => {
+                (t.lang.pick("DETECÇÃO FALHOU", "DETECTION FAILED"), t.warn)
+            }
+        },
+        Signatures::Verifying(_) => (t.lang.pick("VERIFICANDO", "CHECKING"), t.muted),
         Signatures::Unreadable { .. } => (t.lang.pick("ILEGÍVEL", "UNREADABLE"), t.warn),
         Signatures::Read(analysis) if analysis.signatures.is_empty() => {
             (t.lang.pick("SEM ASSINATURA", "UNSIGNED"), t.muted)
@@ -6818,8 +6829,46 @@ fn stroke_selected(frame: &mut Frame, rect: &Path) {
 }
 
 fn signatures_panel(ready: &Ready, t: Tokens) -> Element<'_, Message> {
-    let mut col = column![section_title(t.lang.pick("Assinaturas", "Signatures"), t)].spacing(8);
+    let lang = t.lang;
+    let mut col = column![section_title(lang.pick("Assinaturas", "Signatures"), t)].spacing(8);
     match &ready.signatures {
+        Signatures::Pending(presence) => {
+            let message = match presence {
+                SignaturePresence::Indicated => lang.pick(
+                    "Assinatura detectada. Ainda não verificada.",
+                    "Signature detected. Not verified yet.",
+                ),
+                SignaturePresence::NoneDetected => {
+                    lang.pick("Nenhuma assinatura detectada.", "No signatures detected.")
+                }
+                SignaturePresence::Unavailable => lang.pick(
+                    "Não foi possível detectar assinaturas neste arquivo.",
+                    "Could not detect signatures in this file.",
+                ),
+            };
+            col = col.push(text(message).size(12).color(t.ink)).push(
+                crate::ui::action::primary(
+                    t,
+                    text(lang.pick("Verificar assinaturas", "Verify signatures")).size(12),
+                )
+                .size(crate::ui::Size::Regular)
+                .width(Length::Fill)
+                .on_press(Message::VerifySignatures)
+                .view(),
+            );
+        }
+        Signatures::Verifying(_) => {
+            col = col.push(
+                crate::ui::action::primary(
+                    t,
+                    text(lang.pick("Verificando assinaturas…", "Verifying signatures…")).size(12),
+                )
+                .size(crate::ui::Size::Regular)
+                .width(Length::Fill)
+                .busy(true)
+                .view(),
+            );
+        }
         Signatures::Unreadable { reason, .. } => {
             col = col
                 .push(
