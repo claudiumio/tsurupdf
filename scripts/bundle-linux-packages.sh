@@ -200,10 +200,13 @@ case "$VERSION" in
         exit 1
         ;;
     esac
-    # A versão vem do nome da pasta do tarball: qualquer coisa fora de
-    # X.Y.Z[-sufixo] viraria Version do .deb e nome do arquivo sem aviso.
-    [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
-      || { echo "versao semver esperada no tarball: $VERSION" >&2; exit 1; }
+    # A versão vem do nome da pasta do tarball. Só X.Y.Z tem canal nos dois
+    # formatos: um `1.2.3-rc1` viraria `Version: 1.2.3-rc1`, que o dpkg ordena
+    # ACIMA da 1.2.3 final, e o mesmo NEVRA `1.2.3-1` do rpm — quem instala o
+    # rc nunca sobe para a final. Sem canal, recusa explícita (o nightly tem o
+    # dele: `~nightly` no Debian e `Release 0.1` no rpm).
+    [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+      || { echo "versao semver esperada no tarball (X.Y.Z sem sufixo): $VERSION" >&2; exit 1; }
     DEB_VERSION="$VERSION"; RPM_RELEASE="1"
     ;;
 esac

@@ -24,7 +24,9 @@ import { dirname, join, resolve } from "node:path";
 const REPO = resolve(import.meta.dir, "..");
 const FIXTURES = join(import.meta.dir, "arch", "fixtures", "release");
 const SCRIPT = join(REPO, "scripts", "bundle-linux-packages.sh");
-const VERSION = "9.9.9-test";
+// X.Y.Z sem sufixo: é o único formato com canal nos dois pacotes (um
+// `-rc1` ordenaria acima da final no dpkg e dividiria a NEVRA final no rpm).
+const VERSION = "9.9.9";
 
 // Membros que bundle-linux.sh põe no tarball dentro de TsuruPDF-<versão>/.
 const ARCHIVE_FILES = ["TsuruPDF", "libpdfium.so", "tsurupdf.desktop", "tsurupdf.png", "LICENSE"];
@@ -69,6 +71,7 @@ const RPM_SONAME_BY_SONAME: Record<string, string> = {
 const linux = process.platform === "linux";
 const hasBash = Bun.which("bash") !== null;
 const hasDpkgDeb = Bun.which("dpkg-deb") !== null;
+const hasDpkg = Bun.which("dpkg") !== null;
 const hasRpmbuild = Bun.which("rpmbuild") !== null;
 const hasRpm = Bun.which("rpm") !== null;
 const hasReadelf = Bun.which("readelf") !== null;
@@ -379,13 +382,35 @@ describe.skipIf(!linux || !hasBash)("pacotes Linux .deb/.rpm", () => {
 
   // A versão sai do nome da pasta do tarball, não de um `git describe`: sem
   // validação, um nome torto viraria o Version do .deb e o nome do arquivo.
+  // `1.2` é versão Debian válida (`dpkg --compare-versions 1.2 lt 1.2.0`), então
+  // o teste morde pela guarda e não pelo erro do `dpkg-deb`.
   test("versão estável fora do semver é recusada com mensagem", () => {
     const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-badversion-"));
     try {
-      const tarball = buildTarball(root, { version: "v1.0.test" });
+      const tarball = buildTarball(root, { version: "1.2" });
       const out = join(root, "out");
       mkdirSync(out, { recursive: true });
       const run = Bun.spawnSync(["bash", SCRIPT, tarball, out, "--deb-only"], { cwd: REPO });
+      expect(run.exitCode).not.toBe(0);
+      expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("versao semver esperada");
+      expect(readdirSync(out)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // Um sufixo de pré-release é semver, mas os dois formatos não têm canal para
+  // ele: `1.2.3-rc1` fica ACIMA de `1.2.3` no dpkg e divide a NEVRA final do
+  // rpm, então quem instala o rc nunca sobe para a final por `apt upgrade`.
+  test.skipIf(!hasDpkg)("versão de pré-release é recusada: não há canal nos dois formatos", () => {
+    const root = mkdtempSync(join(tmpdir(), "tsuro-pkg-prerelease-"));
+    try {
+      const above = Bun.spawnSync(["dpkg", "--compare-versions", "1.2.3-rc1", "gt", "1.2.3"]);
+      expect(above.exitCode).toBe(0);
+      const tarball = buildTarball(root, { version: "1.2.3-rc1" });
+      const out = join(root, "out");
+      mkdirSync(out, { recursive: true });
+      const run = Bun.spawnSync(["bash", SCRIPT, tarball, out], { cwd: REPO });
       expect(run.exitCode).not.toBe(0);
       expect(`${run.stdout.toString()}${run.stderr.toString()}`).toContain("versao semver esperada");
       expect(readdirSync(out)).toEqual([]);
