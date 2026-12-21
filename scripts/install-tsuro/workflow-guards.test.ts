@@ -9,7 +9,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
-const read = (name: string) => readFileSync(join(repo, ".github/workflows", name), "utf8");
+// CRLF no Windows: o checkout do runner converte e os cortes por linha abaixo
+// têm de achar `\n  publish:\n` também lá.
+const read = (name: string) =>
+  readFileSync(join(repo, ".github/workflows", name), "utf8").replace(/\r\n/g, "\n");
 
 /** A expressão do `env.SIGNPATH` que decide se o passo de assinatura roda. */
 function signPathExpr(workflow: string): string {
