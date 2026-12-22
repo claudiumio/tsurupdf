@@ -4,11 +4,15 @@
   "version": "0.9.1",
   "type": "module",
   "license": "MIT",
+  "packageManager": "bun@1.5.0",
+  "engines": {
+    "bun": ">=1.5.0"
+  },
   "scripts": {
     "test:sign": "cargo test -p tsuro-sign",
     "install:tsuro": "bun scripts/install-tsuro.ts",
-    "test:install": "bun test scripts/install-tsuro packaging",
-    "test:bench": "bun test scripts/verify-toolbar.test.ts",
+    "test:install": "bun test --aot scripts/install-tsuro packaging",
+    "test:bench": "bun test --aot scripts/verify-toolbar.test.ts",
     "icons": "bun scripts/icons/gen.ts",
     "icons:sheet": "bun scripts/icons/sheet.ts",
     "icons:surfaces": "bun scripts/icons/surfaces.ts"
