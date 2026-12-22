@@ -611,7 +611,7 @@ export async function main(
     return 1;
   }
   const planned = planFromRelease(release, host);
-  if (parsed.check && local) {
+  if (parsed.check && local && host.ok) {
     const report = checkReport(local, planned, host.triple);
     for (const line of report.lines) console.log(line);
     return report.exitCode;

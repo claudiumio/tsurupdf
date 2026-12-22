@@ -67,6 +67,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Resolvedor nightly (AOT)
+        shell: bash
+        run: bun compile scripts/nightly-release.ts --outfile=dist/nightly-release.exe
       - name: Versão, tag e gate
         id: plan
         env:
@@ -78,7 +83,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN: ${{ github.event_name == 'pull_request' && 'true' || inputs.dry_run }}
           PAUSE_NIGHTLY: ${{ vars.PAUSE_NIGHTLY }}
-        run: bun scripts/nightly-release.ts plan
+        run: ./dist/nightly-release.exe plan
       - name: Resumo
         shell: bash
         run: |
@@ -101,6 +106,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Resolvedor nightly (AOT)
+        shell: bash
+        run: bun compile scripts/nightly-release.ts --outfile=dist/nightly-release.exe
       # Mesmo caminho do release.yml: o gate pdfium_binds_when_ci_requires_it
       # exige a lib sob CI (baixa o asset e planta ao lado do binário de teste).
       - name: Pdfium
@@ -125,16 +135,17 @@ jobs:
           cargo test -p tsuro --lib -- --test-threads=1
           cargo test -p tsuro-sign --lib
       - name: Testes do instalador Bun
-        run: bun test scripts/install-tsuro
+        run: bun test --aot scripts/install-tsuro
       - name: Teste da bancada visual
-        run: bun test scripts/verify-toolbar.test.ts
+        run: bun test --aot scripts/verify-toolbar.test.ts
       # A versão entra só no empacotamento, depois dos testes: a suíte atual
       # assume versão estável X.Y.Z nos testes de update (`update_checked_*`),
       # e o binário nightly difere do testado apenas na string de versão.
       - name: Versão nightly
+        shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
-        run: bun scripts/nightly-release.ts apply --version "$VERSION"
+        run: ./dist/nightly-release.exe apply --version "$VERSION"
       - name: DMG
         run: ./scripts/bundle-macos.sh
       # Prova que a versão nightly chegou ao bundle e ao binário: o plist é o
@@ -175,6 +186,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Resolvedor nightly (AOT)
+        shell: bash
+        run: bun compile scripts/nightly-release.ts --outfile=dist/nightly-release.exe
       - name: Pdfium
         shell: bash
         env:
@@ -203,7 +219,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
-        run: bun scripts/nightly-release.ts apply --version "$VERSION"
+        run: ./dist/nightly-release.exe apply --version "$VERSION"
       - name: Instalador
         run: powershell -ExecutionPolicy Bypass -File scripts/bundle-windows.ps1
       - name: Conferir a versão
@@ -269,6 +285,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Resolvedor nightly (AOT)
+        shell: bash
+        run: bun compile scripts/nightly-release.ts --outfile=dist/nightly-release.exe
       - name: Dependências do sistema
         run: |
           sudo apt-get update
@@ -280,9 +301,10 @@ jobs:
           dests: target/debug/deps target/debug
       # Depois dos testes, como nos outros jobs: a versão nightly é metadado.
       - name: Versão nightly
+        shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
-        run: bun scripts/nightly-release.ts apply --version "$VERSION"
+        run: ./dist/nightly-release.exe apply --version "$VERSION"
       - name: Tarball
         run: ./scripts/bundle-linux.sh
       - name: Pacotes .deb/.rpm
@@ -331,12 +353,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Resolvedor nightly (AOT)
+        shell: bash
+        run: bun compile scripts/nightly-release.ts --outfile=dist/nightly-release.exe
       - name: Ordem dos nightlies
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.plan.outputs.tag }}
-        run: bun scripts/nightly-release.ts assert-order --tag "$TAG"
+        run: ./dist/nightly-release.exe assert-order --tag "$TAG"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
@@ -366,14 +394,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Resolvedor nightly (AOT)
+        shell: bash
+        run: bun compile scripts/nightly-release.ts --outfile=dist/nightly-release.exe
       # Um rerun pode publicar depois de um nightly mais novo: recusa antes de
       # criar tag.
       - name: Ordem dos nightlies
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.plan.outputs.tag }}
-        run: bun scripts/nightly-release.ts assert-order --tag "$TAG"
+        run: ./dist/nightly-release.exe assert-order --tag "$TAG"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
