@@ -23,6 +23,7 @@ mod perf_bench;
 pub(crate) mod print;
 pub(crate) mod recovery;
 pub(crate) mod spool;
+pub(crate) mod tab_model;
 #[cfg(test)]
 pub(crate) mod test_store;
 pub(crate) mod update;
