@@ -1,0 +1,19 @@
+name: Nightly resolver (AOT)
+description: >-
+  Compila scripts/nightly-release.ts com bun compile e reutiliza o executável
+  AOT por conteúdo do script, ref, versão do Bun e plataforma do runner.
+runs:
+  using: composite
+  steps:
+    # A chave inclui github.ref: cache de PR não é restaurado no job publish da
+    # main; conteúdo do script, versão do Bun e plataforma fecham o resto.
+    - name: Cache do resolvedor AOT
+      id: cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: dist/nightly-release.exe
+        key: nightly-resolver-${{ github.ref }}-${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-${{ hashFiles('scripts/nightly-release.ts') }}
+    - name: Compilar resolvedor nightly (AOT)
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bun compile scripts/nightly-release.ts --outfile=dist/nightly-release.exe
