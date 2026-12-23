@@ -4190,10 +4190,17 @@ fn settings_layer<'a>(
     ]
     .width(Length::Fill)
     .height(Length::Fill);
-    let surface = container(mouse_area(view).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(kiri::settings_view_style(t));
+    // `Idle` mantém a superfície opaca para o `Stack`: sem uma interação
+    // própria, o cursor atravessa e hover/roda/tooltips chegam ao painel sob
+    // a vista — no Início, os cartões de recentes abrem dica por cima dela.
+    let surface = container(
+        mouse_area(view)
+            .interaction(mouse::Interaction::Idle)
+            .on_press(Message::PrintNop),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(kiri::settings_view_style(t));
     column![Space::new().height(Length::Fixed(top)), surface]
         .width(Length::Fill)
         .height(Length::Fill)
