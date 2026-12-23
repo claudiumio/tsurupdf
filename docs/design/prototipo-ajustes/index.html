@@ -334,6 +334,7 @@
   .abas-inner .group:last-child { margin-bottom: 0; }
   .abas-inner .row { padding: 16px 18px; }
   .abas-inner .card { background: var(--window-bg); border: 1px solid var(--hairline); border-radius: 12px; overflow: hidden; }
+  .abas-inner .card-menu { overflow: visible; }
 
   /* ---------- Variant 3: Mosaico ---------- */
   .mosaico { height: 100%; overflow-y: auto; background: var(--under-page); }
@@ -1173,6 +1174,10 @@ document.addEventListener('click', (e) => {
   if (!state.langMenuOpen) return;
   if (e.target.closest && e.target.closest('.lang-select')) return;
   state.langMenuOpen = false;
+  // Clique num controle da vista: o handler do stage navega e faz o refresh;
+  // substituir o DOM aqui perderia o clique.
+  const actionEl = e.target.closest && e.target.closest('[data-action]');
+  if (actionEl && stage.contains(actionEl)) return;
   refresh();
 }, true);
 

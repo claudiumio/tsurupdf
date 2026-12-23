@@ -783,8 +783,8 @@ fn channel_hint(t: Tokens, blocked: bool) -> &'static str {
         )
     } else {
         t.lang.pick(
-            "Estável: releases; Nightly: builds. Trocar instala.",
-            "Stable: releases; Nightly: main. Switching installs.",
+            "Estável: releases; Nightly: builds.",
+            "Stable: releases; Nightly: main.",
         )
     }
 }
@@ -4297,6 +4297,17 @@ fn settings_sidebar<'a>(settings: &'a SettingsPanel, t: Tokens) -> Element<'a, M
         );
     }
 
+    // O índice rola sozinho: em janela baixa os últimos itens ficariam fora
+    // da sidebar, e o painel só mostra a seção ativa.
+    let items = scrollable(items)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(SETTINGS_SCROLL_W)
+                .scroller_width(SETTINGS_SCROLL_THUMB)
+                .margin(2.0),
+        ))
+        .style(kiri::scroll_style(t))
+        .height(Length::Fill);
     container(column![title, search, items])
         .width(Length::Fixed(SETTINGS_NAV_W))
         .height(Length::Fill)
@@ -8257,14 +8268,14 @@ mod tests {
             (
                 Lang::Pt,
                 "Canal",
-                "Estável: releases; Nightly: builds. Trocar instala.",
+                "Estável: releases; Nightly: builds.",
                 "Aguarde a instalação terminar.",
                 "Estável",
             ),
             (
                 Lang::En,
                 "Channel",
-                "Stable: releases; Nightly: main. Switching installs.",
+                "Stable: releases; Nightly: main.",
                 "Wait for the install to finish.",
                 "Stable",
             ),
