@@ -965,6 +965,16 @@ fn styled<'a>(
         .into()
 }
 
+/// Contador de caracteres da seleção: singular em 1, plural nos demais.
+fn selection_count_text(count: usize, lang: Lang) -> String {
+    let noun = if count == 1 {
+        lang.pick("caractere", "character")
+    } else {
+        lang.pick("caracteres", "characters")
+    };
+    format!("{}: {} {}", lang.pick("Seleção", "Selection"), count, noun)
+}
+
 /// Nome do arquivo com elipse no meio (`Contrato_Locacao_..._2024.pdf`).
 fn middle_truncate(name: &str, max: usize) -> String {
     let count = name.chars().count();
@@ -2012,12 +2022,7 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     // marcando em um gesto não pode olhar para "nenhuma" e achar que não
     // está marcando.
     let selection = match ready.selection_plain_text() {
-        Some(text) => format!(
-            "{}: {} {}",
-            t.lang.pick("Seleção", "Selection"),
-            text.chars().count(),
-            t.lang.pick("caracteres", "characters")
-        ),
+        Some(text) => selection_count_text(text.chars().count(), t.lang),
         None => match ready.tool {
             Tool::Mark { kind } => format!(
                 "{}: {} ({})",
@@ -8012,16 +8017,16 @@ mod tests {
     use super::{
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
         offer_is_step_back, outline_title, page_filter, page_filter_for, print_layout,
-        settings_column_width, settings_groups, settings_row_anchor, swatch_spec, sweep_x,
-        sweep_x_eased, tool_group_width, update_badge, update_badge_parts, update_badge_width,
-        SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD,
-        ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W,
-        LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_BANNER_H, PRINT_CARD_MIN_W, PRINT_CARD_PAD,
-        PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP,
-        PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W,
-        PRINT_TEMP_ROW_H, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W,
-        SETTINGS_MAIN_TOP, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP, SETTINGS_ROW_H,
-        SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEC_H,
+        selection_count_text, settings_column_width, settings_groups, settings_row_anchor,
+        swatch_spec, sweep_x, sweep_x_eased, tool_group_width, update_badge, update_badge_parts,
+        update_badge_width, SettingsControl, SettingsRowSpec, SwatchInherit, ANNOT_CHIP,
+        ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W,
+        LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_BANNER_H, PRINT_CARD_MIN_W,
+        PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W,
+        PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET,
+        PRINT_PREVIEW_MIN_W, PRINT_TEMP_ROW_H, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
+        SETTINGS_CONTENT_W, SETTINGS_MAIN_TOP, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP,
+        SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEC_H,
         SETTINGS_SEG_TRACK_PAD, SETTINGS_TOPBAR_GAP, SETTINGS_TOPBAR_H,
     };
     use crate::i18n::Lang;
@@ -8034,6 +8039,16 @@ mod tests {
 
     fn settings_tokens() -> Tokens {
         Tokens::for_theme(Theme::Dark, Lang::Pt)
+    }
+
+    #[test]
+    fn selection_count_is_singular_only_for_one() {
+        assert_eq!(selection_count_text(0, Lang::Pt), "Seleção: 0 caracteres");
+        assert_eq!(selection_count_text(1, Lang::Pt), "Seleção: 1 caractere");
+        assert_eq!(selection_count_text(2, Lang::Pt), "Seleção: 2 caracteres");
+        assert_eq!(selection_count_text(0, Lang::En), "Selection: 0 characters");
+        assert_eq!(selection_count_text(1, Lang::En), "Selection: 1 character");
+        assert_eq!(selection_count_text(2, Lang::En), "Selection: 2 characters");
     }
 
     /// O contrato de altura das faixas novas, por plataforma: a faixa de
