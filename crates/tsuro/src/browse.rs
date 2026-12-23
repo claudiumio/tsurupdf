@@ -54,6 +54,9 @@ pub struct EmptyState {
     pub lang: Lang,
     /// DPR da janela; 0.0 (`Default`) = desconhecido, `page_scale` trata como 1.0.
     pub render_scale: f32,
+    /// Largura da janela em px lógicos, para a faixa de abas do Início medir a
+    /// centralização; 0.0 (`Default`) = ainda sem evento de resize.
+    pub(crate) window_width: f32,
     /// Prévias dos cartões de arquivo (recentes e PDFs da pasta), geradas uma
     /// por vez. Ausente = ainda não pedida.
     pub thumbs: HashMap<PathBuf, Thumb>,
