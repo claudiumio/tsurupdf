@@ -1141,6 +1141,7 @@ fn save_copy_from_doc(
     let mut ap_failed_pages = Vec::new();
 
     for index in 0..page_count {
+        let mut note_rects = Vec::new();
         let page_no = PageNo::from_index(index as u32);
         let marks: Vec<&Annotation> = annotations.iter().filter(|a| a.page == page_no).collect();
         if marks.is_empty() {
@@ -1215,6 +1216,36 @@ fn save_copy_from_doc(
                     AnnotKind::Note => {}
                 }
             }
+            // A nota precisa existir antes da renderização que gera o `/AP`;
+            // é ela que dá ao leitor o ícone do marcador. O Pdfium reescreve o
+            // `/Rect` para 20 pt nessa hora, então o rect compacto é guardado
+            // para ser reposto logo depois do render.
+            for mark in marks.iter().filter(|m| m.kind == AnnotKind::Note) {
+                if mark.text.trim().is_empty() {
+                    continue;
+                }
+                // O `/Text` acompanha a tela: se o marcador foi arrastado, ele
+                // manda; senão, a origem do 1º quad. Sem marcador e sem trecho
+                // não há onde ancorar.
+                if mark.marker.is_none() && mark.quads.is_empty() {
+                    continue;
+                }
+                let [left, top] = unturned_point(mark.marker_pt(), quarters, unrotated);
+                let rect = pdf_rect(left, top - ANNOT_NOTE_SIDE, left + ANNOT_NOTE_SIDE, top);
+                let note_index = target.len();
+                let mut annotation = target
+                    .create_text_annotation(&mark.text)
+                    .map_err(mark_error)?;
+                annotation.set_bounds(rect).map_err(mark_error)?;
+                // Ícone do `/Text` na cor nomeada da nota (#132). O ISO 32000
+                // define `/C` como a cor do ícone e não define `/IC` para este
+                // subtipo; os dois vão iguais porque leitores divergem sobre
+                // qual pintam.
+                let color = pdf_annot_color(crate::kiri::annot_pdf_fill(mark.color));
+                annotation.set_stroke_color(color).map_err(mark_error)?;
+                annotation.set_fill_color(color).map_err(mark_error)?;
+                note_rects.push((note_index, rect));
+            }
         }
         // A regeneração commita o conteúdo da página com as marcações já
         // posicionadas.
@@ -1234,41 +1265,12 @@ fn save_copy_from_doc(
         if !rendered {
             ap_failed_pages.push(page_no);
         }
-        {
-            // A nota entra depois da renderização de propósito: o `/Text` do
-            // Pdfium reescreve o `/Rect` para um quadrado de 20 pt ao gerar o
-            // `/AP`, e o marcador salvo tem de manter `ANNOT_NOTE_SIDE`.
-            let target = pdf_page.annotations_mut();
-            for mark in marks.iter().filter(|m| m.kind == AnnotKind::Note) {
-                if mark.text.trim().is_empty() {
-                    continue;
-                }
-                // O `/Text` acompanha a tela: se o marcador foi arrastado, ele
-                // manda; senão, a origem do 1º quad. Sem marcador e sem trecho
-                // não há onde ancorar.
-                if mark.marker.is_none() && mark.quads.is_empty() {
-                    continue;
-                }
-                let [left, top] = unturned_point(mark.marker_pt(), quarters, unrotated);
-                let mut annotation = target
-                    .create_text_annotation(&mark.text)
-                    .map_err(mark_error)?;
-                annotation
-                    .set_bounds(pdf_rect(
-                        left,
-                        top - ANNOT_NOTE_SIDE,
-                        left + ANNOT_NOTE_SIDE,
-                        top,
-                    ))
-                    .map_err(mark_error)?;
-                // Ícone do `/Text` na cor nomeada da nota (#132). O ISO 32000
-                // define `/C` como a cor do ícone e não define `/IC` para este
-                // subtipo; os dois vão iguais porque leitores divergem sobre
-                // qual pintam.
-                let color = pdf_annot_color(crate::kiri::annot_pdf_fill(mark.color));
-                annotation.set_stroke_color(color).map_err(mark_error)?;
-                annotation.set_fill_color(color).map_err(mark_error)?;
-            }
+        // O Pdfium reescreveu o `/Rect` da nota para 20 pt ao montar o
+        // `/AP`. Repor o quadrado compacto faz o leitor reduzir o ícone ao
+        // mesmo marcador de `ANNOT_NOTE_SIDE` da sessão.
+        for (note_index, rect) in note_rects {
+            let mut annotation = pdf_page.annotations().get(note_index).map_err(mark_error)?;
+            annotation.set_bounds(rect).map_err(mark_error)?;
         }
     }
 
@@ -2937,6 +2939,98 @@ mod tests {
         let (left, _, _, top) = quad_bounds(&first);
         assert!((note.bounds.0 - left).abs() < 0.05);
         assert!((note.bounds.3 - top).abs() < 0.05);
+    }
+
+    /// O ícone da nota no arquivo salvo tem de caber no marcador de
+    /// `ANNOT_NOTE_SIDE`: sem `/AP`, o Pdfium reabre e desenha o ícone padrão
+    /// (~20 pt) por cima do texto; com `/AP` e `/Rect` de 12 pt, o leitor
+    /// reduz o desenho ao mesmo quadrado da sessão.
+    #[test]
+    fn save_copy_keeps_note_marker_compact_when_reopened() {
+        let Some(bytes) = sample_pdf_bytes() else {
+            return;
+        };
+        let Ok(engine) = PdfiumEngine::open(bytes) else {
+            return;
+        };
+        let page = PageNo::first();
+        let text = engine.page_data(page).expect("page data").text;
+        let Some(first) = text.glyphs.first().map(|g| g.quad()) else {
+            return;
+        };
+        let factor = 1.0;
+        let scale = Scale::from_factor(factor);
+        let before = engine.render(page, scale, 0).expect("render original");
+        let annotations = vec![Annotation {
+            id: 1,
+            page,
+            range: TextRange { start: 0, end: 1 },
+            quads: vec![first],
+            kind: AnnotKind::Note,
+            color: crate::session::AnnotColor::Orange,
+            text: "nota compacta".into(),
+            marker: None,
+        }];
+        let saved = engine.save_copy(&annotations).expect("cópia marcada");
+        let saved_bytes = saved.bytes;
+        let raw = String::from_utf8_lossy(&saved_bytes);
+        assert!(
+            raw.contains("/AP<</N"),
+            "a nota salva precisa do /AP para o leitor desenhar o ícone compacto"
+        );
+        engine.close();
+        drop(engine);
+
+        let reopened = PdfiumEngine::open(Arc::from(saved_bytes)).expect("reabrir a cópia");
+        let stored = reopened.annotations(page).expect("anotações da cópia");
+        assert_eq!(stored.len(), 1);
+        let (left, _, right, top) = stored[0].bounds;
+        assert!(
+            (right - left - ANNOT_NOTE_SIDE).abs() < 0.05,
+            "largura do /Rect da nota: {}",
+            right - left
+        );
+        assert!(
+            (top - stored[0].bounds.1 - ANNOT_NOTE_SIDE).abs() < 0.05,
+            "altura do /Rect da nota: {}",
+            top - stored[0].bounds.1
+        );
+        let after = reopened.render(page, scale, 0).expect("render da cópia");
+        let (width, height) = (before.bitmap.width, before.bitmap.height);
+        assert_eq!((after.bitmap.width, after.bitmap.height), (width, height));
+        let page_h = height as f32 / factor;
+        let window = (
+            ((left - 20.0) * factor).floor().max(0.0) as u32,
+            ((page_h - top - 20.0) * factor).floor().max(0.0) as u32,
+            ((left + 48.0) * factor).ceil().min(width as f32) as u32,
+            ((page_h - top + 48.0) * factor).ceil().min(height as f32) as u32,
+        );
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        let mut changed = 0u32;
+        for y in window.1..window.3 {
+            for x in window.0..window.2 {
+                let i = ((y * width + x) * 4) as usize;
+                let diff = (0..3)
+                    .map(|c| {
+                        (before.bitmap.rgba[i + c] as i16 - after.bitmap.rgba[i + c] as i16).abs()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if diff > 16 {
+                    changed += 1;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(changed > 0, "o marcador precisa aparecer na cópia reaberta");
+        let (w, h) = (max_x - min_x + 1, max_y - min_y + 1);
+        assert!(
+            w <= 15 && h <= 15,
+            "ícone reaberto grande demais: {w}x{h} (esperado até 15 px para {ANNOT_NOTE_SIDE} pt)"
+        );
     }
 
     type MarkColor = (AnnotKind, (u8, u8, u8), Option<(u8, u8, u8)>);
