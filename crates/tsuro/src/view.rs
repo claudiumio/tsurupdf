@@ -3587,13 +3587,20 @@ fn note_card(draft: &NoteDraft, t: Tokens) -> Element<'_, Message> {
                     background: Some(Background::Color(STICKY_LINE)),
                     ..container::Style::default()
                 }),
-            text_editor(&draft.content)
-                .placeholder(t.lang.pick("Escreva a nota…", "Write the note…"))
-                .on_action(Message::NoteEdit)
-                .padding(6)
-                .size(13)
-                .height(Length::Fixed(POSTIT_EDITOR_H))
-                .style(sticky_editor_style),
+            scrollable(
+                text_editor(&draft.content)
+                    .placeholder(t.lang.pick("Escreva a nota…", "Write the note…"))
+                    .on_action(Message::NoteEdit)
+                    .padding(6)
+                    .size(13)
+                    .min_height(POSTIT_EDITOR_H)
+                    .style(sticky_editor_style),
+            )
+            .height(Length::Fixed(POSTIT_EDITOR_H))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(6).scroller_width(4),
+            ))
+            .style(sticky_scroll_style),
             footer
                 .push(Space::new().width(Length::Fill))
                 .push(
@@ -3667,6 +3674,49 @@ fn sticky_editor_style(_theme: &iced::Theme, _status: text_editor::Status) -> te
         placeholder: Color::from_rgba(STICKY_INK.r, STICKY_INK.g, STICKY_INK.b, 0.55),
         value: STICKY_INK,
         selection: Color::from_rgba(0.42, 0.30, 0.02, 0.25),
+    }
+}
+
+/// Barra de rolagem do post-it: polegar em tinta do papel, visível sobre o
+/// amarelo; o trilho não ganha fundo para o papel continuar contínuo.
+fn sticky_scroll_style(_theme: &iced::Theme, status: scrollable::Status) -> scrollable::Style {
+    let active = match status {
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered,
+            ..
+        } => is_vertical_scrollbar_hovered,
+        scrollable::Status::Dragged {
+            is_vertical_scrollbar_dragged,
+            ..
+        } => is_vertical_scrollbar_dragged,
+        scrollable::Status::Active { .. } => false,
+    };
+    let ink = Color {
+        a: if active { 0.7 } else { 0.4 },
+        ..STICKY_INK
+    };
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: Background::Color(ink),
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+        },
+    };
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: Background::Color(STICKY),
+            border: Border::default(),
+            shadow: iced::Shadow::default(),
+            icon: STICKY_INK,
+        },
     }
 }
 

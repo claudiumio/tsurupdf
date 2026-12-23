@@ -20707,6 +20707,27 @@ mod tests {
     }
 
     #[test]
+    fn long_note_saves_and_reopens_without_truncation() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let long = format!(
+            "Nota longa {}\nSegunda linha com https://intranet.example.com/secure/records/2026/12/very-long-document-identifier-{}?{}",
+            "texto ".repeat(55),
+            "x".repeat(170),
+            "y".repeat(80)
+        );
+        assert!(long.chars().count() > 430);
+        ready.note_draft = Some(dummy_draft_with(&long));
+        assert!(ready.save_note_draft());
+        let id = ready.annotations[0].id;
+        assert_eq!(ready.annotations[0].text, long);
+        assert!(ready.open_note_draft_for_id(id));
+        let draft = ready.note_draft.as_ref().unwrap();
+        assert_eq!(note_text(draft), long);
+    }
+
+    #[test]
     fn note_draft_requires_selection() {
         let Some(mut ready) = sample_ready() else {
             return;
