@@ -1,0 +1,1319 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>TsuruPDF — Ajustes (prototype)</title>
+<style>
+  :root {
+    --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  }
+  :root[data-theme="dark"] {
+    --label: #ffffff;
+    --label-2: #9d9d9d;
+    --label-3: #565656;
+    --fill-1: #353535;
+    --fill-3: #292929;
+    --separator: #353535;
+    --separator-elevated: #454545;
+    --window-bg: #1e1e1e;
+    --under-page: #181818;
+    --accent: #4db8b0;
+    --accent-bg: #1e3331;
+    --accent-contrast: #0b1514;
+    --red: #ff4747;
+    --red-ink: #ff8f8f;
+    --green: #3bdb63;
+    --orange: #ff9e33;
+    --elevated: #303030;
+    --hover: #2a2a2a;
+    --panel: #1c1f1f;
+    --pop: #232828;
+    --hairline: rgba(1, 1, 1, 0.08);
+    --hairline-soft: rgba(1, 1, 1, 0.05);
+    --sheet-border: rgba(255, 255, 255, 0.10);
+  }
+  :root[data-theme="light"] {
+    --label: #262626;
+    --label-2: #666666;
+    --label-3: #bfbfbf;
+    --fill-1: #e6e6e6;
+    --fill-3: #f2f2f2;
+    --separator: #c6c6c8;
+    --separator-elevated: #d6d6d8;
+    --window-bg: #ffffff;
+    --under-page: #efefed;
+    --accent: #1f7d76;
+    --accent-bg: #dff1ef;
+    --accent-contrast: #ffffff;
+    --red: #ff383c;
+    --red-ink: #c81e1e;
+    --green: #34c759;
+    --orange: #ff8d28;
+    --elevated: #ffffff;
+    --hover: #eeeeee;
+    --panel: #f8f7f3;
+    --pop: #ffffff;
+    --hairline: rgba(0, 0, 0, 0.10);
+    --hairline-soft: rgba(0, 0, 0, 0.06);
+    --sheet-border: #e3dccb;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    overflow: hidden;
+    background: var(--under-page);
+    color: var(--label);
+    font: 400 13px/16px var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .scroll { scrollbar-width: thin; scrollbar-color: var(--separator) transparent; }
+  .scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+  .scroll::-webkit-scrollbar-thumb { background: var(--separator); border-radius: 999px; border: 3px solid transparent; background-clip: padding-box; }
+  .scroll::-webkit-scrollbar-track { background: transparent; }
+
+  /* ---------- App shell ---------- */
+  .app { height: 100vh; display: flex; flex-direction: column; background: var(--under-page); }
+  .topbar {
+    height: 44px; flex: none; display: flex; align-items: center; gap: 10px;
+    padding: 0 12px; background: var(--window-bg); border-bottom: 1px solid var(--hairline);
+  }
+  .traffic { display: flex; gap: 8px; padding: 0 4px 0 2px; }
+  .tl { width: 12px; height: 12px; border-radius: 50%; }
+  .tl-r { background: #ff5f57; } .tl-y { background: #febc2e; } .tl-g { background: #28c840; }
+  .doc-pill {
+    display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+    border-radius: 8px; background: var(--fill-3); color: var(--label-2);
+    box-shadow: inset 0 0 0 1px var(--hairline-soft);
+    font: 500 12px/15px var(--font);
+  }
+  .doc-pill .doc-name { color: var(--label); }
+  .tb-space { flex: 1; }
+  .tb-btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
+    border: 0; border-radius: 8px; background: transparent; color: var(--label-2);
+    font: 600 12px/15px var(--font);
+    transition: background 150ms ease, color 150ms ease, transform 160ms var(--ease-out);
+  }
+  .tb-btn:active { transform: scale(0.97); }
+  .tb-btn.tb-active { background: var(--fill-3); color: var(--label); box-shadow: inset 0 0 0 1px var(--hairline); }
+  .stage { flex: 1; min-height: 0; position: relative; }
+
+  /* ---------- Doc view (settings closed) ---------- */
+  .doc-scroll { height: 100%; overflow-y: auto; background: var(--under-page); padding: 28px 24px 140px; display: flex; justify-content: center; align-items: flex-start; }
+  .paper { width: min(560px, 100%); background: #fff; color: #262626; border-radius: 4px; padding: 52px 48px; box-shadow: 0 10px 30px rgba(0,0,0,.22), 0 1px 2px rgba(0,0,0,.12); }
+  .paper-kicker { font: 700 10px/13px var(--font); letter-spacing: .08em; color: #9d9d9d; }
+  .paper-title { margin: 8px 0 20px; font: 700 24px/30px var(--font); letter-spacing: -0.02em; }
+  .paper-line { height: 8px; border-radius: 3px; background: #ececec; margin-bottom: 10px; }
+  .w-90 { width: 90%; } .w-85 { width: 85%; } .w-80 { width: 80%; } .w-70 { width: 70%; } .w-60 { width: 60%; } .w-40 { width: 40%; }
+  .paper-block { height: 110px; border-radius: 6px; background: #f4f4f4; margin: 22px 0; }
+
+  /* ---------- Shared settings chrome ---------- */
+  .pane { height: 100%; background: var(--under-page); }
+  .pane-head { display: flex; align-items: center; gap: 10px; }
+  .pane-title { margin: 0; font: 600 17px/22px var(--font); letter-spacing: -0.01em; }
+  .head-space { flex: 1; }
+  .search {
+    position: relative; display: flex; align-items: center; gap: 5px; height: 28px; width: 208px; flex: none;
+    padding: 0 4px 0 9px; border-radius: 999px; background: var(--fill-3); color: var(--label-3);
+    border: 1px solid var(--hairline);
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+  .search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+  .search input {
+    flex: 1; min-width: 0; height: 100%; border: 0; outline: none; background: transparent;
+    color: var(--label); font: 400 12px/15px var(--font); padding: 0;
+  }
+  .search input:focus-visible { outline: none; }
+  .search input::placeholder { color: var(--label-3); }
+  .search-clear {
+    width: 18px; height: 18px; flex: none; padding: 0; border: 0; border-radius: 50%;
+    background: transparent; color: var(--label-2); display: grid; place-items: center;
+    margin-right: 2px;
+    transition: background 150ms ease, color 150ms ease;
+  }
+  .search-clear:active { transform: scale(0.92); }
+  .icon-btn {
+    width: 28px; height: 28px; flex: none; padding: 0; border: 0; border-radius: 8px;
+    background: transparent; color: var(--label-2); display: grid; place-items: center;
+    transition: background 150ms ease, color 150ms ease, transform 160ms var(--ease-out);
+  }
+  .icon-btn:active { transform: scale(0.92); }
+
+  .group { margin-bottom: 28px; scroll-margin-top: 12px; }
+  .group-head { margin-bottom: 10px; }
+  .group-head h2 { margin: 0; font: 600 15px/20px var(--font); }
+  .group-desc { margin: 3px 0 0; font: 400 12px/15px var(--font); color: var(--label-2); }
+
+  .card { background: var(--window-bg); border: 1px solid var(--hairline); border-radius: 12px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 13px 16px; }
+  .card > .row + .row { border-top: 1px solid var(--hairline-soft); }
+  .row-block { display: block; }
+  .row-main { flex: 1; min-width: 0; }
+  .row-label { font: 600 13px/16px var(--font); }
+  .row-hint { margin-top: 2px; font: 400 12px/15px var(--font); color: var(--label-2); }
+  .row-action {
+    width: 100%; border: 0; background: transparent; color: var(--label); text-align: left;
+    transition: background 150ms ease;
+  }
+  .row-action .row-main, .row-action .row-label { display: block; }
+  .row-action:active { background: var(--fill-3); }
+  .row-action .chev { display: inline-flex; flex: none; color: var(--label-3); transition: transform 160ms var(--ease-out); }
+  .value { font: 400 13px/16px var(--font); color: var(--label-2); flex: none; }
+  .status-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--green); }
+
+  /* Language dropdown */
+  .card-menu { overflow: visible; }
+  .lang-select { position: relative; flex: none; }
+  .select {
+    display: inline-flex; align-items: center; justify-content: space-between; gap: 12px;
+    min-width: 184px; height: 32px; padding: 0 9px 0 11px; border: 0; border-radius: 8px;
+    background: var(--fill-3); color: var(--label); font: 500 13px/16px var(--font);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+    transition: background 150ms ease, box-shadow 150ms ease, transform 160ms var(--ease-out);
+  }
+  .select svg { flex: none; color: var(--label-2); transition: transform 160ms var(--ease-out); }
+  .select[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3px var(--accent-bg); }
+  .select[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .select:active { transform: scale(0.98); }
+  .select:focus-visible, .menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .menu {
+    position: absolute; top: calc(100% + 5px); right: 0; z-index: 30;
+    min-width: 100%; max-height: 236px; overflow-y: auto; padding: 4px;
+    display: flex; flex-direction: column; gap: 1px;
+    background: var(--elevated); border: 1px solid var(--hairline); border-radius: 10px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.14);
+    transform-origin: top right;
+  }
+  .menu-item {
+    display: flex; align-items: center; gap: 6px; width: 100%; height: 30px; padding: 0 9px 0 6px;
+    border: 0; border-radius: 7px; background: transparent; color: var(--label-2);
+    font: 500 13px/16px var(--font); text-align: left; white-space: nowrap;
+    transition: background 140ms ease, color 140ms ease, transform 160ms var(--ease-out);
+  }
+  .menu.menu-up { top: auto; bottom: calc(100% + 5px); transform-origin: bottom right; }
+  .menu-item[aria-selected="true"] { color: var(--label); }
+  .menu-check { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; color: var(--accent); }
+  .menu-item:active { transform: scale(0.98); }
+
+  /* Theme cards */
+  .theme-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+  .theme-card {
+    display: flex; flex-direction: column; gap: 6px; padding: 0; border: 0; border-radius: 10px;
+    background: transparent; color: var(--label); text-align: center;
+  }
+  .theme-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .theme-frame {
+    position: relative; display: block; padding: 5px; border-radius: 10px;
+    background: var(--fill-3);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+    transition: box-shadow 160ms ease, transform 160ms var(--ease-out);
+  }
+  .theme-card:active .theme-frame { transform: scale(0.98); }
+  .theme-card[aria-checked="true"] .theme-frame { box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 0 3px var(--accent-bg); }
+  .theme-name { font: 600 12px/15px var(--font); color: var(--label-2); transition: color 150ms ease; }
+  .theme-card[aria-checked="true"] .theme-name { color: var(--label); }
+  .badge {
+    position: absolute; top: 9px; right: 9px; width: 18px; height: 18px; border-radius: 50%;
+    background: var(--accent); color: var(--accent-contrast); display: grid; place-items: center;
+    opacity: 0; transform: scale(0.9); pointer-events: none;
+    transition: opacity 160ms ease, transform 180ms var(--ease-out);
+  }
+  .theme-card[aria-checked="true"] .badge { opacity: 1; transform: scale(1); }
+
+  .prev { display: flex; height: 84px; border-radius: 6px; overflow: hidden; }
+  .pv-tone { display: flex; flex-direction: column; flex: 1; min-width: 0; height: 100%; }
+  .pv-bar { display: flex; align-items: center; gap: 3px; height: 14px; flex: none; padding: 0 6px; }
+  .pv-dot { width: 4px; height: 4px; border-radius: 50%; display: block; }
+  .pv-body { display: flex; flex-direction: column; gap: 5px; flex: 1; padding: 8px; }
+  .pv-line { display: block; height: 4px; width: 100%; border-radius: 2px; }
+  .pv-line.accent { width: 46%; }
+  .pv-light .pv-bar { background: #f2f2f2; } .pv-light .pv-dot { background: #d9d9d9; }
+  .pv-light .pv-body { background: #ffffff; } .pv-light .pv-line { background: #e6e6e6; }
+  .pv-light .pv-line.accent { background: #1f7d76; }
+  .pv-dark .pv-bar { background: #292929; } .pv-dark .pv-dot { background: #3d3d3d; }
+  .pv-dark .pv-body { background: #1e1e1e; } .pv-dark .pv-line { background: #353535; }
+  .pv-dark .pv-line.accent { background: #4db8b0; }
+
+  /* Segmented */
+  .seg {
+    display: inline-flex; flex: none; gap: 2px; padding: 2px;
+    background: var(--fill-3); border: 1px solid var(--hairline); border-radius: 8px;
+  }
+  .seg button {
+    height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent;
+    color: var(--label-2); font: 600 12px/15px var(--font);
+    transition: background 150ms ease, color 150ms ease, transform 160ms var(--ease-out);
+  }
+  .seg button[aria-pressed="true"] {
+    background: var(--elevated); color: var(--label);
+    box-shadow: inset 0 0 0 1px var(--hairline), 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+  .seg button:active { transform: scale(0.97); }
+
+  /* Switch */
+  .switch {
+    position: relative; width: 32px; height: 18px; flex: none; padding: 0; border: 0; border-radius: 999px;
+    background: var(--fill-1);
+    transition: background 160ms ease, transform 160ms var(--ease-out);
+  }
+  .switch[aria-checked="true"] { background: var(--accent); }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
+    background: #ffffff; transition: transform 180ms var(--ease-out);
+  }
+  .switch[aria-checked="true"]::after { transform: translateX(14px); }
+  .switch:active { transform: scale(0.95); }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; height: 28px; padding: 0 11px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--label); font: 600 12px/15px var(--font); white-space: nowrap;
+    transition: background 150ms ease, transform 160ms var(--ease-out);
+  }
+  .btn:active { transform: scale(0.97); }
+  .btn-ghost { color: var(--label-2); }
+  .btn-danger {
+    background: color-mix(in srgb, var(--red) 14%, transparent);
+    color: var(--red-ink);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 25%, transparent);
+  }
+  .confirm { display: flex; align-items: center; gap: 12px; }
+  .confirm-text { font: 400 12px/16px var(--font); color: var(--label-2); }
+  .confirm-btns { display: flex; gap: 8px; flex: none; }
+
+  /* Empty */
+  .empty {
+    display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 16px;
+    background: var(--window-bg); border: 1px solid var(--hairline); border-radius: 12px;
+    color: var(--label-2); text-align: center;
+  }
+  .empty svg { color: var(--label-3); }
+  .empty .btn { margin-top: 2px; }
+
+  /* ---------- Variant 1: Folio ---------- */
+  .folio { height: 100%; display: flex; flex-direction: column; min-height: 0; background: var(--under-page); }
+  .folio .pane-head { padding: 12px 20px 10px; flex: none; }
+  .folio-body { flex: 1; min-height: 0; display: flex; }
+  .rail { width: 220px; flex: none; display: flex; flex-direction: column; gap: 2px; padding: 8px 12px 20px; overflow-y: auto; }
+  .rail-item {
+    display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 10px; border: 0; border-radius: 8px;
+    background: transparent; color: var(--label-2); font: 500 13px/16px var(--font); text-align: left;
+    transition: background 150ms ease, color 150ms ease, transform 160ms var(--ease-out);
+  }
+  .rail-item svg { flex: none; }
+  .rail-item[aria-current="true"] { background: var(--window-bg); color: var(--label); box-shadow: inset 0 0 0 1px var(--hairline); }
+  .rail-item:active { transform: scale(0.98); }
+  .col-scroll { flex: 1; min-width: 0; overflow-y: auto; padding: 12px 28px 160px; }
+  .col { max-width: 660px; margin: 0 auto; }
+  .col .group:last-child { margin-bottom: 0; }
+
+  /* ---------- Variant 2: Abas ---------- */
+  .abas { height: 100%; display: flex; flex-direction: column; min-height: 0; background: var(--under-page); padding: 16px 24px 0; }
+  .abas-shell { flex: 1; min-height: 0; width: 100%; max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; }
+  .abas .pane-head { padding: 0 0 10px; flex: none; }
+  .tabbar { display: flex; align-items: center; gap: 2px; padding-bottom: 10px; border-bottom: 1px solid var(--hairline-soft); flex: none; }
+  .tab {
+    height: 30px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent;
+    color: var(--label-2); font: 600 13px/16px var(--font);
+    transition: background 150ms ease, color 150ms ease, transform 160ms var(--ease-out);
+  }
+  .tab[aria-selected="true"] { background: var(--fill-3); color: var(--label); box-shadow: inset 0 0 0 1px var(--hairline); }
+  .tab:active { transform: scale(0.97); }
+  .abas-body { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 0 160px; }
+  .abas-inner { width: 100%; }
+  .abas-inner .group { margin-bottom: 22px; }
+  .abas-inner .group:last-child { margin-bottom: 0; }
+  .abas-inner .row { padding: 16px 18px; }
+  .abas-inner .card { background: var(--window-bg); border: 1px solid var(--hairline); border-radius: 12px; overflow: hidden; }
+  .abas-inner .card-menu { overflow: visible; }
+
+  /* ---------- Variant 3: Mosaico ---------- */
+  .mosaico { height: 100%; overflow-y: auto; background: var(--under-page); }
+  .mosaico-wrap { max-width: 980px; margin: 0 auto; padding: 14px 24px 160px; }
+  .mosaico-wrap .pane-head { margin-bottom: 16px; }
+  .m-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
+  .m-card { background: var(--window-bg); border: 1px solid var(--hairline); border-radius: 12px; padding: 14px 16px 4px; }
+  .m-wide { grid-column: 1 / -1; }
+  .m-head { padding-bottom: 10px; }
+  .m-head h2 { margin: 0; font: 700 13px/16px var(--font); }
+  .m-head .group-desc { margin: 3px 0 0; }
+  .m-card > .row { padding: 11px 0; border-top: 1px solid var(--hairline-soft); }
+  .m-card .confirm { flex-wrap: wrap; }
+  .m-empty { grid-column: 1 / -1; }
+
+  /* ---------- Variant 4: Foco (master-detail) ---------- */
+  .foco { height: 100%; display: flex; min-height: 0; background: var(--under-page); }
+  .foco-side {
+    width: 244px; flex: none; display: flex; flex-direction: column;
+    padding: 14px 12px 20px; background: var(--window-bg); border-right: 1px solid var(--hairline);
+    overflow-y: auto;
+  }
+  .foco-side .pane-title { margin: 2px 8px 12px; font: 600 15px/20px var(--font); }
+  .foco-side .search { width: 100%; margin-bottom: 12px; }
+  .foco-list { display: flex; flex-direction: column; gap: 2px; }
+  .foco-item {
+    display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 10px; border: 0; border-radius: 8px;
+    background: transparent; color: var(--label-2); font: 500 13px/16px var(--font); text-align: left;
+    transition: background 150ms ease, color 150ms ease, transform 160ms var(--ease-out);
+  }
+  .foco-item svg { flex: none; }
+  .foco-item[aria-current="true"] { background: var(--fill-3); color: var(--label); box-shadow: inset 0 0 0 1px var(--hairline); }
+  .foco-item:active { transform: scale(0.98); }
+  .foco-main { flex: 1; min-width: 0; overflow-y: auto; padding: 14px 28px 160px; }
+  .foco-top { max-width: 620px; margin: 0 auto 4px; display: flex; justify-content: flex-end; }
+  .foco-inner { max-width: 620px; margin: 0 auto; }
+  .foco-section .group-head { margin-bottom: 14px; }
+  .foco-section .group-head h2 { margin: 0; font: 600 19px/26px var(--font); letter-spacing: -0.01em; }
+  .foco-section .group-desc { margin: 4px 0 0; font: 400 13px/18px var(--font); color: var(--label-2); }
+  .foco-section .row { padding: 16px 18px; transition: background 400ms ease; }
+  .foco-section .row-flash { background: var(--accent-bg); }
+  .foco-results-h { margin: 0 0 14px; font: 600 19px/26px var(--font); letter-spacing: -0.01em; }
+  .foco-result-group { margin-bottom: 22px; }
+  .foco-result-group:last-child { margin-bottom: 0; }
+  .foco-result-head { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--label-2); }
+  .foco-result-head h2 { margin: 0; font: 600 12px/16px var(--font); color: var(--label-2); }
+  .foco-result-head svg { flex: none; color: var(--label-3); }
+  .foco-result-group .row { padding: 14px 18px; }
+  .foco-result-group .row-label, .foco-result-group .row-hint { display: block; }
+
+  /* ---------- Motion ---------- */
+  @media (prefers-reduced-motion: no-preference) {
+    .enter { animation: rise 230ms var(--ease-out) both; animation-delay: calc(var(--i, 0) * 36ms); }
+    @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+    .enter-menu { animation: menu-in 160ms var(--ease-out) both; }
+    @keyframes menu-in { from { opacity: 0; transform: translateY(-4px) scale(0.96); } to { opacity: 1; transform: none; } }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; }
+    .enter { animation: fade 160ms ease both !important; animation-delay: 0ms !important; }
+    .enter-menu { animation: fade 140ms ease both !important; }
+    @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .tb-btn:hover { background: var(--hover); color: var(--label); }
+    .tb-btn.tb-active:hover { background: var(--fill-3); }
+    .icon-btn:hover { background: var(--hover); color: var(--label); }
+    .search-clear:hover { background: var(--hover); color: var(--label); }
+    .rail-item:hover { background: var(--hover); color: var(--label); }
+    .foco-item:hover { background: var(--hover); color: var(--label); }
+    .foco-item[aria-current="true"]:hover { background: var(--fill-3); }
+    .rail-item[aria-current="true"]:hover { background: var(--window-bg); }
+    .row-action:hover { background: var(--hover); }
+    .row-action:hover .chev { transform: translateX(2px); }
+    .select:hover { background: var(--hover); }
+    .menu-item:hover { background: var(--hover); color: var(--label); }
+    .seg button:hover { color: var(--label); }
+    .seg button[aria-pressed="true"]:hover { color: var(--label); }
+    .tab:hover { color: var(--label); }
+    .tab[aria-selected="true"]:hover { background: var(--fill-3); }
+    .btn-ghost:hover { background: var(--hover); color: var(--label); }
+    .btn-danger:hover { background: color-mix(in srgb, var(--red) 20%, transparent); }
+  }
+
+  @media (max-width: 760px) {
+    .m-grid { grid-template-columns: 1fr; }
+    .m-wide { grid-column: auto; }
+    .rail { display: none; }
+    .foco-side { width: 184px; }
+    .foco-main { padding: 14px 16px 160px; }
+    .search { width: 168px; }
+    .theme-grid { gap: 8px; }
+  }
+
+  /* ---------- Picker (verbatim from PICKER.md) ---------- */
+  .proto-picker {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 2147483647;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 999px;
+    background: rgba(10, 10, 10, 0.82);
+    -webkit-backdrop-filter: blur(12px) saturate(1.4);
+    backdrop-filter: blur(12px) saturate(1.4);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.08) inset,
+      0 8px 24px rgba(0, 0, 0, 0.24),
+      0 2px 6px rgba(0, 0, 0, 0.12);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px;
+    line-height: 1;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .proto-picker-highlight {
+    position: absolute;
+    top: 4px;
+    left: 0;
+    height: 28px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+  }
+
+  /* The slide is enabled only after first paint (data-ready), so load doesn't animate. */
+  .proto-picker[data-ready] .proto-picker-highlight {
+    transition:
+      transform 250ms cubic-bezier(0.23, 1, 0.32, 1),
+      width 250ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .proto-picker[data-ready] .proto-picker-highlight { transition: none; }
+  }
+
+  .proto-picker-item {
+    position: relative; /* sits above the highlight */
+    display: flex;
+    align-items: center;
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.55);
+    font: inherit;
+    cursor: pointer;
+    transition:
+      color 150ms ease-out,
+      transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .proto-picker-item:hover {
+      color: rgba(255, 255, 255, 0.85);
+    }
+  }
+
+  .proto-picker-item:active {
+    transform: scale(0.97);
+  }
+
+  .proto-picker-item:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.4);
+    outline-offset: 2px;
+  }
+
+  .proto-picker-item[data-active] {
+    color: #fff;
+  }
+
+  .proto-picker-divider {
+    width: 1px;
+    height: 16px;
+    margin: 0 4px;
+    background: rgba(255, 255, 255, 0.12);
+  }
+
+  .proto-picker-replay {
+    padding: 0 10px;
+    font-size: 14px;
+  }
+
+  .proto-picker[data-position="top"] {
+    bottom: auto;
+    top: 24px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="traffic" aria-hidden="true"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+    <div class="doc-pill">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5l3 3v9H4z"/><path d="M9 2v3h3"/></svg>
+      <span class="doc-name">guia-folio.pdf</span>
+    </div>
+    <div class="tb-space"></div>
+    <button type="button" class="tb-btn" id="tbSearch" aria-label="Buscar ajustes">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2 13.5 13.5"/></svg>
+    </button>
+    <button type="button" class="tb-btn tb-active" id="tbSettings" aria-pressed="true" aria-label="Fechar ajustes">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 5h6M11 5h2M3 11h2M7 11h6"/><circle cx="10" cy="5" r="1.4"/><circle cx="6" cy="11" r="1.4"/></svg>
+      <span id="tbSettingsLabel">Ajustes</span>
+    </button>
+  </header>
+  <main class="stage" id="stage"></main>
+</div>
+
+<nav class="proto-picker" aria-label="Prototype variants">
+  <span class="proto-picker-highlight" aria-hidden="true"></span>
+  <button class="proto-picker-item" data-active aria-current="true">Folio</button>
+  <button class="proto-picker-item">Abas</button>
+  <button class="proto-picker-item">Mosaico</button>
+  <button class="proto-picker-item">Foco</button>
+  <span class="proto-picker-divider" aria-hidden="true"></span>
+  <button class="proto-picker-item proto-picker-replay" aria-label="Replay animation (R)">↻</button>
+</nav>
+
+<script>
+/* Adding a language = one entry in LANGS + one entry in STR. Missing keys
+   fall back to English, so a partial translation never breaks the UI. */
+const LANGS = [
+  { code: 'pt', label: 'Português', htmlLang: 'pt-BR' },
+  { code: 'en', label: 'English', htmlLang: 'en' },
+  { code: 'es', label: 'Español', htmlLang: 'es' }
+];
+const FALLBACK_LANG = 'en';
+
+const STR = {
+  pt: {
+    settings: 'Ajustes', openSettings: 'Abrir ajustes', closeSettings: 'Fechar ajustes',
+    searchSettings: 'Buscar ajustes', noResults: 'Nenhum ajuste encontrado.', clearSearch: 'Limpar busca',
+    sections: 'Seções dos ajustes',
+    appearance: 'Aparência', appearanceDesc: 'Como o app se veste ao abrir.',
+    reading: 'Leitura', readingDesc: 'Como o documento rola e como o TsuruPDF abre PDFs.',
+    permissions: 'Permissões', permissionsDesc: 'O que o macOS deixa o TsuruPDF acessar.',
+    language: 'Idioma', languageDesc: 'Idioma dos menus e mensagens.',
+    recovery: 'Recuperação', recoveryDesc: 'Diários de anotações que sobrevivem a um fechamento inesperado.',
+    updates: 'Atualizações', updatesDesc: 'Versão instalada e canal de atualização.',
+    theme: 'Tema', light: 'Claro', dark: 'Escuro', system: 'Sistema',
+    continuous: 'Rolagem contínua', continuousHint: 'Páginas emendadas, uma após a outra.',
+    defaultReader: 'Definir como leitor padrão…', defaultReaderDone: 'Leitor padrão definido.',
+    downloadsOk: 'Downloads: acesso liberado.',
+    interface: 'Interface',
+    forget: 'Esquecer diários de recuperação…',
+    forgetConfirm: 'Apaga os diários sem sessão aberta. As marcações não salvas neles somem.',
+    cancel: 'Cancelar', forgetBtn: 'Esquecer', forgotten: 'Diários de recuperação apagados.',
+    version: 'Versão', channel: 'Canal', stable: 'Estável', nightly: 'Nightly',
+    stableHint: 'Atualizações estáveis, uma por versão.', nightlyHint: 'Builds instáveis, quase diários.',
+    upToDate: 'Você está atualizado.',
+    tabs: { general: 'Geral', system: 'Sistema', updates: 'Atualizações' }, results: 'Resultados',
+    kw: {
+      appearance: 'tema claro escuro sistema aparencia',
+      reading: 'rolagem continua paginas leitor padrao pdf default',
+      permissions: 'permissoes downloads acesso',
+      language: 'idioma portugues english espanol linguas',
+      recovery: 'recuperacao diarios esquecer recovery journals forget',
+      updates: 'canal estavel nightly atualizacao versao',
+      interface: 'interface'
+    }
+  },
+  en: {
+    settings: 'Settings', openSettings: 'Open settings', closeSettings: 'Close settings',
+    searchSettings: 'Search settings', noResults: 'No settings found.', clearSearch: 'Clear search',
+    sections: 'Settings sections',
+    appearance: 'Appearance', appearanceDesc: 'How the app looks when it opens.',
+    reading: 'Reading', readingDesc: 'How the document scrolls and how TsuruPDF opens PDFs.',
+    permissions: 'Permissions', permissionsDesc: 'What macOS lets TsuruPDF access.',
+    language: 'Language', languageDesc: 'Language of menus and messages.',
+    recovery: 'Recovery', recoveryDesc: 'Annotation journals that survive an unexpected quit.',
+    updates: 'Updates', updatesDesc: 'Installed version and update channel.',
+    theme: 'Theme', light: 'Light', dark: 'Dark', system: 'System',
+    continuous: 'Continuous scroll', continuousHint: 'Pages stitched one after another.',
+    defaultReader: 'Set as default reader…', defaultReaderDone: 'Default reader set.',
+    downloadsOk: 'Downloads: access granted.',
+    interface: 'Interface',
+    forget: 'Forget recovery journals…',
+    forgetConfirm: 'Deletes journals with no open session. Their unsaved marks are lost.',
+    cancel: 'Cancel', forgetBtn: 'Forget', forgotten: 'Recovery journals deleted.',
+    version: 'Version', channel: 'Channel', stable: 'Stable', nightly: 'Nightly',
+    stableHint: 'Stable updates, one per version.', nightlyHint: 'Unstable builds, almost daily.',
+    upToDate: "You're up to date.",
+    tabs: { general: 'General', system: 'System', updates: 'Updates' }, results: 'Results',
+    kw: {
+      appearance: 'light dark system theme appearance',
+      reading: 'scroll continuous pages default reader pdf',
+      permissions: 'permissions downloads access',
+      language: 'language portuguese english spanish languages',
+      recovery: 'recovery journals forget',
+      updates: 'channel stable nightly updates version',
+      interface: 'interface'
+    }
+  },
+  es: {
+    settings: 'Ajustes', openSettings: 'Abrir ajustes', closeSettings: 'Cerrar ajustes',
+    searchSettings: 'Buscar ajustes', noResults: 'No se encontraron ajustes.', clearSearch: 'Limpiar búsqueda',
+    sections: 'Secciones de ajustes',
+    appearance: 'Apariencia', appearanceDesc: 'Cómo se ve la app al abrirse.',
+    reading: 'Lectura', readingDesc: 'Cómo se desplaza el documento y cómo TsuruPDF abre los PDF.',
+    permissions: 'Permisos', permissionsDesc: 'Lo que macOS permite acceder a TsuruPDF.',
+    language: 'Idioma', languageDesc: 'Idioma de los menús y mensajes.',
+    recovery: 'Recuperación', recoveryDesc: 'Diarios de anotaciones que sobreviven a un cierre inesperado.',
+    updates: 'Actualizaciones', updatesDesc: 'Versión instalada y canal de actualización.',
+    theme: 'Tema', light: 'Claro', dark: 'Oscuro', system: 'Sistema',
+    continuous: 'Desplazamiento continuo', continuousHint: 'Páginas unidas, una tras otra.',
+    defaultReader: 'Establecer como lector predeterminado…', defaultReaderDone: 'Lector predeterminado establecido.',
+    downloadsOk: 'Descargas: acceso concedido.',
+    interface: 'Interfaz',
+    forget: 'Olvidar diarios de recuperación…',
+    forgetConfirm: 'Borra los diarios sin sesión abierta. Sus marcas sin guardar se pierden.',
+    cancel: 'Cancelar', forgetBtn: 'Olvidar', forgotten: 'Diarios de recuperación borrados.',
+    version: 'Versión', channel: 'Canal', stable: 'Estable', nightly: 'Nightly',
+    stableHint: 'Actualizaciones estables, una por versión.', nightlyHint: 'Compilaciones inestables, casi diarias.',
+    upToDate: 'Estás al día.',
+    tabs: { general: 'General', system: 'Sistema', updates: 'Actualizaciones' }, results: 'Resultados',
+    kw: {
+      appearance: 'tema claro oscuro sistema apariencia',
+      reading: 'desplazamiento continuo paginas lector predeterminado pdf',
+      permissions: 'permisos descargas acceso',
+      language: 'idioma portugues ingles espanol idiomas',
+      recovery: 'recuperacion diarios olvidar',
+      updates: 'canal estable nightly actualizacion version',
+      interface: 'interfaz'
+    }
+  }
+};
+
+function langEntry(code) {
+  return LANGS.find((l) => l.code === code) || LANGS.find((l) => l.code === FALLBACK_LANG);
+}
+function dict(code) {
+  const base = STR[FALLBACK_LANG];
+  const own = STR[code] || {};
+  return {
+    ...base, ...own,
+    tabs: { ...base.tabs, ...(own.tabs || {}) },
+    kw: { ...base.kw, ...(own.kw || {}) }
+  };
+}
+
+const ICONS = {
+  search: '<circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2 13.5 13.5"/>',
+  x: '<path d="M4 4l8 8M12 4l-8 8"/>',
+  chevron: '<path d="M6 4l4 4-4 4"/>',
+  chevronDown: '<path d="M4 6l4 4 4-4"/>',
+  check: '<path d="M3.5 8.5l3 3 6-7"/>',
+  swatch: '<circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11"/>',
+  book: '<path d="M3 3.5h4A1.5 1.5 0 0 1 8.5 5v8a1.2 1.2 0 0 0-1.2-1.2H3z"/><path d="M13 3.5H9A1.5 1.5 0 0 0 7.5 5v8a1.2 1.2 0 0 1 1.2-1.2H13z"/>',
+  shield: '<path d="M8 2l4.5 2v3.6c0 2.8-1.9 4.9-4.5 6-2.6-1.1-4.5-3.2-4.5-6V4z"/>',
+  globe: '<circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.7 1.6 2.5 3.4 2.5 5.5S9.7 12 8 13.5C6.3 12 5.5 10.1 5.5 8S6.3 4.1 8 2.5z"/>',
+  archive: '<rect x="2.5" y="3" width="11" height="3" rx="1"/><path d="M3.5 6v6a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6M6.5 8.8h3"/>',
+  download: '<path d="M8 2.5V10M5 7.2l3 3 3-3M3 13h10"/>',
+  sliders: '<path d="M3 5h6M11 5h2M3 11h2M7 11h6"/><circle cx="10" cy="5" r="1.4"/><circle cx="6" cy="11" r="1.4"/>'
+};
+function icon(name, size = 16) {
+  return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[name] + '</svg>';
+}
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const norm = (s) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+const state = {
+  variant: 0, theme: 'dark', lang: 'pt', continuous: true, channel: 'stable',
+  defaultReader: false, forgetAsk: false, forgotten: false, langMenuOpen: false,
+  query: '', closed: false, section: 'appearance', tab: 'general'
+};
+
+/* ---------- Controls ---------- */
+function miniPreview() {
+  return '<span class="pv-bar"><i class="pv-dot"></i><i class="pv-dot"></i><i class="pv-dot"></i></span>' +
+    '<span class="pv-body"><i class="pv-line accent"></i><i class="pv-line" style="width:82%"></i><i class="pv-line" style="width:64%"></i></span>';
+}
+function themeCard(value, s) {
+  const names = { light: s.light, dark: s.dark, system: s.system };
+  const checked = state.theme === value;
+  const prev = value === 'system'
+    ? '<span class="prev"><span class="pv-tone pv-light">' + miniPreview() + '</span><span class="pv-tone pv-dark">' + miniPreview() + '</span></span>'
+    : '<span class="prev"><span class="pv-tone pv-' + value + '">' + miniPreview() + '</span></span>';
+  return '<button type="button" class="theme-card" role="radio" aria-checked="' + checked + '" tabindex="' + (checked ? 0 : -1) +
+    '" data-action="theme" data-value="' + value + '" data-fk="theme-' + value + '" aria-label="' + names[value] + '">' +
+    '<span class="theme-frame">' + prev + '<span class="badge">' + icon('check', 11) + '</span></span>' +
+    '<span class="theme-name">' + names[value] + '</span></button>';
+}
+function langSelect(s) {
+  const current = langEntry(state.lang);
+  const open = state.langMenuOpen;
+  const options = LANGS.map((l) => {
+    const selected = l.code === state.lang;
+    return '<button type="button" class="menu-item" role="option" aria-selected="' + selected +
+      '" tabindex="-1" data-action="lang-pick" data-value="' + l.code + '" data-label="' + esc(l.label) +
+      '" data-fk="lang-opt-' + l.code + '">' +
+      '<span class="menu-check">' + (selected ? icon('check', 12) : '') + '</span>' +
+      '<span class="menu-label">' + esc(l.label) + '</span></button>';
+  }).join('');
+  return '<div class="lang-select">' +
+    '<button type="button" class="select" aria-haspopup="listbox" aria-expanded="' + open +
+    '" aria-controls="lang-menu" aria-label="' + esc(s.language) + '" data-action="lang-menu" data-fk="lang-select">' +
+    '<span>' + esc(current.label) + '</span>' + icon('chevronDown', 14) + '</button>' +
+    (open ? '<div class="menu enter-menu" role="listbox" id="lang-menu" aria-label="' + esc(s.language) + '">' + options + '</div>' : '') +
+    '</div>';
+}
+function seg(action, fk, options, current) {
+  return '<div class="seg" role="group">' + options.map((o) =>
+    '<button type="button" aria-pressed="' + (current === o.value) + '" data-action="' + action + '" data-value="' + o.value +
+    '" data-fk="' + fk + '-' + o.value + '">' + o.label + '</button>').join('') + '</div>';
+}
+function switchBtn(action, fk, checked, label) {
+  return '<button type="button" class="switch" role="switch" aria-checked="' + checked + '" aria-label="' + label +
+    '" data-action="' + action + '" data-fk="' + fk + '"></button>';
+}
+function rowPlain(label, hint, control) {
+  return '<div class="row"><div class="row-main"><div class="row-label">' + label + '</div>' +
+    (hint ? '<div class="row-hint">' + hint + '</div>' : '') + '</div>' + (control || '') + '</div>';
+}
+function rowAction(label, action, fk) {
+  return '<button type="button" class="row row-action" data-action="' + action + '" data-fk="' + fk + '">' +
+    '<span class="row-main"><span class="row-label">' + label + '</span></span>' +
+    '<span class="chev">' + icon('chevron', 14) + '</span></button>';
+}
+
+/* ---------- Sections ---------- */
+function getSections(lang) {
+  const s = dict(lang);
+  const secs = [];
+
+  const themeRow = '<div class="row row-block"><div class="row-main"><div class="row-label">' + s.theme + '</div></div>' +
+    '<div class="theme-grid" role="radiogroup" aria-label="' + s.theme + '">' +
+    ['light', 'dark', 'system'].map((v) => themeCard(v, s)).join('') + '</div></div>';
+  secs.push({ id: 'appearance', icon: 'swatch', title: s.appearance, desc: s.appearanceDesc, rows: [
+    { html: themeRow, label: s.theme, hint: '', text: [s.theme, s.light, s.dark, s.system, s.kw.appearance].join(' ') }
+  ]});
+
+  const readingRows = [
+    { html: rowPlain(s.continuous, s.continuousHint, switchBtn('toggle', 'sw-continuous', state.continuous, s.continuous)),
+      label: s.continuous, hint: s.continuousHint,
+      text: [s.continuous, s.continuousHint, s.kw.reading].join(' ') },
+    { html: rowAction(s.defaultReader, 'default-reader', 'reader'),
+      label: s.defaultReader, hint: '',
+      text: [s.defaultReader, s.kw.reading].join(' ') }
+  ];
+  if (state.defaultReader) readingRows.push({ html: rowPlain(s.defaultReaderDone, '', ''), label: s.defaultReaderDone, hint: '', text: s.defaultReaderDone });
+  secs.push({ id: 'reading', icon: 'book', title: s.reading, desc: s.readingDesc, rows: readingRows });
+
+  secs.push({ id: 'permissions', icon: 'shield', title: s.permissions, desc: s.permissionsDesc, rows: [
+    { html: rowPlain(s.downloadsOk, '', '<span class="status-dot" role="img" aria-label="' + s.downloadsOk + '"></span>'),
+      label: s.downloadsOk, hint: '',
+      text: [s.downloadsOk, s.kw.permissions].join(' ') }
+  ]});
+
+  secs.push({ id: 'language', icon: 'globe', title: s.language, desc: s.languageDesc, rows: [
+    { html: rowPlain(s.interface, '', langSelect(s)),
+      label: s.interface, hint: '',
+      text: [s.language, s.interface, s.kw.language].join(' ') }
+  ]});
+
+  const recRows = [];
+  if (!state.forgetAsk) {
+    recRows.push({ html: rowAction(s.forget, 'forget-ask', 'forget'),
+      label: s.forget, hint: '',
+      text: [s.forget, s.kw.recovery].join(' ') });
+  } else {
+    recRows.push({ html: '<div class="row row-block"><div class="confirm">' +
+      '<div class="row-main"><div class="confirm-text">' + s.forgetConfirm + '</div></div>' +
+      '<div class="confirm-btns"><button type="button" class="btn btn-ghost" data-action="forget-cancel" data-fk="forget-cancel">' + s.cancel + '</button>' +
+      '<button type="button" class="btn btn-danger" data-action="forget-confirm" data-fk="forget-confirm">' + s.forgetBtn + '</button></div></div></div>',
+      label: s.forget, hint: s.forgetConfirm,
+      text: s.forgetConfirm + ' ' + s.forgetBtn + ' ' + s.cancel });
+  }
+  if (state.forgotten) recRows.push({ html: rowPlain(s.forgotten, '', ''), label: s.forgotten, hint: '', text: s.forgotten });
+  secs.push({ id: 'recovery', icon: 'archive', title: s.recovery, desc: s.recoveryDesc, rows: recRows });
+
+  const chHint = state.channel === 'stable' ? s.stableHint : s.nightlyHint;
+  secs.push({ id: 'updates', icon: 'download', title: s.updates, desc: s.updatesDesc, rows: [
+    { html: rowPlain(s.version, '', '<span class="value">0.9.1</span>'), label: s.version, hint: '', text: [s.version, '0.9.1', s.kw.updates].join(' ') },
+    { html: rowPlain(s.channel, chHint, seg('channel', 'channel', [{ value: 'stable', label: s.stable }, { value: 'nightly', label: s.nightly }], state.channel)),
+      label: s.channel, hint: chHint,
+      text: [s.channel, s.stable, s.nightly, s.stableHint, s.nightlyHint, s.kw.updates].join(' ') },
+    { html: rowPlain(s.upToDate, '', '<span class="status-dot" role="img" aria-label="' + s.upToDate + '"></span>'),
+      label: s.upToDate, hint: '',
+      text: [s.upToDate, s.kw.updates].join(' ') }
+  ]});
+
+  secs.forEach((sec) => sec.rows.forEach((r, i) => { r.idx = i; }));
+  return secs;
+}
+
+function filtered(secs) {
+  const qn = norm(state.query.trim());
+  return secs.map((sec) => ({ ...sec, rows: sec.rows.filter((r) => norm(r.text).includes(qn)) })).filter((sec) => sec.rows.length);
+}
+
+function paneHead(s) {
+  return '<div class="pane-head"><h1 class="pane-title">' + s.settings + '</h1><div class="head-space"></div>' +
+    '<div class="search">' + icon('search', 14) +
+    '<input type="text" role="searchbox" data-action="search" data-fk="search" value="' + esc(state.query) +
+    '" placeholder="' + s.searchSettings + '" aria-label="' + s.searchSettings + '" autocomplete="off" spellcheck="false">' +
+    (state.query ? '<button type="button" class="search-clear" data-action="clear-search" data-fk="clear-search" aria-label="' + s.clearSearch + '">' + icon('x', 11) + '</button>' : '') +
+    '</div>' +
+    '<button type="button" class="icon-btn" data-action="close" data-fk="close" aria-label="' + s.closeSettings + '">' + icon('x', 16) + '</button></div>';
+}
+function groupCard(sec, enter, i) {
+  return '<section class="group' + (enter ? ' enter' : '') + '" style="--i:' + i + '" data-section="' + sec.id + '">' +
+    '<div class="group-head"><h2>' + sec.title + '</h2><p class="group-desc">' + sec.desc + '</p></div>' +
+    '<div class="card' + (sec.rows.some((r) => r.html.includes('lang-select')) ? ' card-menu' : '') + '">' + sec.rows.map((r) => r.html).join('') + '</div></section>';
+}
+function emptyState(s) {
+  return '<div class="empty">' + icon('search', 22) + '<div>' + s.noResults + '</div>' +
+    '<button type="button" class="btn btn-ghost" data-action="clear-search" data-fk="clear-search">' + s.clearSearch + '</button></div>';
+}
+function docView() {
+  return '<div class="doc-scroll scroll" id="scroller"><article class="paper" aria-label="guia-folio.pdf">' +
+    '<div class="paper-kicker">TSUROPDF · PDF</div><h2 class="paper-title">Guia folio</h2>' +
+    '<div class="paper-line w-90"></div><div class="paper-line w-70"></div><div class="paper-line w-80"></div><div class="paper-line w-40"></div>' +
+    '<div class="paper-block"></div><div class="paper-line w-85"></div><div class="paper-line w-60"></div></article></div>';
+}
+
+/* ---------- Variants ---------- */
+function folio(enter) {
+  const s = dict(state.lang);
+  const all = getSections(state.lang);
+  const q = state.query.trim();
+  const secs = q ? filtered(all) : all;
+  let i = 0;
+  const body = secs.length
+    ? secs.map((sec) => groupCard(sec, enter, i++)).join('')
+    : emptyState(s);
+  return '<div class="pane folio">' + paneHead(s) +
+    '<div class="folio-body">' +
+    '<nav class="rail" aria-label="' + s.sections + '">' +
+    all.map((sec) => '<button type="button" class="rail-item" data-action="section" data-section="' + sec.id + '" data-fk="rail-' + sec.id +
+      '" aria-current="' + (!q && state.section === sec.id) + '">' + icon(sec.icon, 16) + '<span>' + sec.title + '</span></button>').join('') +
+    '</nav>' +
+    '<div class="col-scroll scroll" id="scroller"><div class="col">' + body + '</div></div></div></div>';
+}
+function abas(enter) {
+  const s = dict(state.lang);
+  const tabDefs = [
+    { id: 'general', label: s.tabs.general, sections: ['appearance', 'reading', 'language'] },
+    { id: 'system', label: s.tabs.system, sections: ['permissions', 'recovery'] },
+    { id: 'updates', label: s.tabs.updates, sections: ['updates'] }
+  ];
+  const all = getSections(state.lang);
+  const q = state.query.trim();
+  const activeTabId = q ? null : state.tab;
+  const cur = tabDefs.find((t) => t.id === state.tab) || tabDefs[0];
+  const secs = q ? filtered(all) : all.filter((sec) => cur.sections.includes(sec.id));
+  let i = 0;
+  const body = secs.length ? secs.map((sec) => groupCard(sec, enter, i++)).join('') : emptyState(s);
+  return '<div class="pane abas"><div class="abas-shell">' + paneHead(s) +
+    '<div class="tabbar" role="tablist" aria-label="' + s.sections + '">' +
+    tabDefs.map((t) => '<button type="button" role="tab" class="tab" aria-selected="' + (activeTabId === t.id) +
+      '" tabindex="' + (state.tab === t.id ? 0 : -1) + '" data-action="tab" data-value="' + t.id + '" data-fk="tab-' + t.id + '">' + t.label + '</button>').join('') +
+    '</div>' +
+    '<div class="abas-body scroll" id="scroller"><div class="abas-inner">' + body + '</div></div></div></div>';
+}
+function mosaico(enter) {
+  const s = dict(state.lang);
+  const q = state.query.trim();
+  const all = getSections(state.lang);
+  const secs = q ? filtered(all) : all;
+  let i = 0;
+  const cards = secs.map((sec) => {
+    const wide = sec.id === 'appearance' || sec.id === 'updates';
+    return '<section class="m-card' + (wide ? ' m-wide' : '') + (enter ? ' enter' : '') + '" style="--i:' + i + '" data-section="' + sec.id + '">' +
+      '<div class="m-head"><h2>' + sec.title + '</h2><p class="group-desc">' + sec.desc + '</p></div>' +
+      sec.rows.map((r) => r.html).join('') + '</section>';
+  }).join('');
+  return '<div class="pane mosaico scroll" id="scroller"><div class="mosaico-wrap">' + paneHead(s) +
+    '<div class="m-grid">' + (secs.length ? cards : '<div class="m-empty">' + emptyState(s) + '</div>') + '</div></div></div>';
+}
+
+function foco(enter) {
+  const s = dict(state.lang);
+  const all = getSections(state.lang);
+  const q = state.query.trim();
+  const full = enter === 'all';
+  const active = q ? null : (all.find((sec) => sec.id === state.section) || all[0]);
+  const list = all.map((sec, i) =>
+    '<button type="button" class="foco-item' + (full ? ' enter' : '') + '" style="--i:' + (i + 2) + '" data-action="section" data-section="' + sec.id + '" data-fk="foco-' + sec.id +
+    '" aria-current="' + (active && active.id === sec.id) + '">' + icon(sec.icon, 16) + '<span>' + sec.title + '</span></button>').join('');
+  let content;
+  if (q) {
+    const hits = filtered(all);
+    content = hits.length
+      ? '<h2 class="foco-results-h">' + s.results + '</h2>' + hits.map((sec) =>
+        '<section class="foco-result-group" data-section="' + sec.id + '">' +
+        '<div class="foco-result-head">' + icon(sec.icon, 14) + '<h2>' + sec.title + '</h2></div>' +
+        '<div class="card">' + sec.rows.map((r) =>
+          '<button type="button" class="row row-action" data-action="open-row" data-section="' + sec.id +
+          '" data-row="' + sec.id + ':' + r.idx + '" data-fk="result-' + sec.id + '-' + r.idx + '">' +
+          '<span class="row-main"><span class="row-label">' + r.label + '</span>' +
+          (r.hint ? '<span class="row-hint">' + r.hint + '</span>' : '') + '</span>' +
+          '<span class="chev">' + icon('chevron', 14) + '</span></button>').join('') +
+        '</div></section>').join('')
+      : emptyState(s);
+  } else if (active) {
+    content = '<section class="foco-section' + (enter ? ' enter' : '') + '" style="--i:' + (full ? 8 : 0) + '" data-section="' + active.id + '">' +
+      '<div class="group-head"><h2>' + active.title + '</h2><p class="group-desc">' + active.desc + '</p></div>' +
+      '<div class="card' + (active.rows.some((r) => r.html.includes('lang-select')) ? ' card-menu' : '') + '">' + active.rows.map((r) => r.html.replace(/^<(div|button)/, '<$1 data-row="' + active.id + ':' + r.idx + '"')).join('') + '</div></section>';
+  } else {
+    content = emptyState(s);
+  }
+  return '<div class="pane foco">' +
+    '<aside class="foco-side scroll">' +
+      '<h1 class="pane-title' + (full ? ' enter' : '') + '" style="--i:0">' + s.settings + '</h1>' +
+      '<div class="search' + (full ? ' enter' : '') + '" style="--i:1">' + icon('search', 14) +
+      '<input type="text" role="searchbox" data-action="search" data-fk="search" value="' + esc(state.query) +
+      '" placeholder="' + s.searchSettings + '" aria-label="' + s.searchSettings + '" autocomplete="off" spellcheck="false">' +
+      (state.query ? '<button type="button" class="search-clear" data-action="clear-search" data-fk="clear-search" aria-label="' + s.clearSearch + '">' + icon('x', 11) + '</button>' : '') +
+      '</div>' +
+      '<nav class="foco-list" aria-label="' + s.sections + '">' + list + '</nav>' +
+    '</aside>' +
+    '<div class="foco-main scroll" id="scroller">' +
+      '<div class="foco-top"><button type="button" class="icon-btn" data-action="close" data-fk="close" aria-label="' + s.closeSettings + '">' + icon('x', 16) + '</button></div>' +
+      '<div class="foco-inner">' + content + '</div>' +
+    '</div></div>';
+}
+
+function renderVariantHTML(enter) {
+  applyRootTheme();
+  if (state.closed) return docView();
+  if (state.variant === 0) return folio(enter);
+  if (state.variant === 1) return abas(enter);
+  if (state.variant === 2) return mosaico(enter);
+  return foco(enter);
+}
+
+/* ---------- Theme + chrome ---------- */
+function resolvedTheme() {
+  return state.theme === 'system'
+    ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+    : state.theme;
+}
+function applyRootTheme() { document.documentElement.dataset.theme = resolvedTheme(); }
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  if (state.theme === 'system') applyRootTheme();
+});
+function applyChrome() {
+  const s = dict(state.lang);
+  document.documentElement.lang = langEntry(state.lang).htmlLang;
+  const label = document.getElementById('tbSettingsLabel');
+  if (label) label.textContent = s.settings;
+  const btn = document.getElementById('tbSettings');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(!state.closed));
+    btn.classList.toggle('tb-active', !state.closed);
+    btn.setAttribute('aria-label', state.closed ? s.openSettings : s.closeSettings);
+  }
+  const sb = document.getElementById('tbSearch');
+  if (sb) sb.setAttribute('aria-label', s.searchSettings);
+}
+
+/* ---------- Stage render + focus/scroll restore ---------- */
+const stage = document.getElementById('stage');
+
+function attachSpy() {
+  const sc = document.getElementById('scroller');
+  const rail = document.querySelector('.rail');
+  if (!sc || !rail) return;
+  const items = [...rail.querySelectorAll('.rail-item')];
+  const update = () => {
+    if (state.query.trim()) return;
+    const line = sc.getBoundingClientRect().top + 80;
+    let active = items[0] ? items[0].dataset.section : null;
+    sc.querySelectorAll('.group[data-section]').forEach((g) => {
+      if (g.getBoundingClientRect().top <= line) active = g.dataset.section;
+    });
+    if (!active) return;
+    state.section = active;
+    items.forEach((el) => el.setAttribute('aria-current', String(el.dataset.section === active)));
+  };
+  sc.addEventListener('scroll', update, { passive: true });
+  update();
+}
+function positionMenu() {
+  const menu = stage.querySelector('.menu');
+  if (!menu) return;
+  const sc = document.getElementById('scroller');
+  const bound = sc ? sc.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  const r = menu.getBoundingClientRect();
+  const h = Math.min(menu.scrollHeight + 8, 236);
+  if (r.bottom > bound.bottom - 8 && r.top - h - 8 >= bound.top) menu.classList.add('menu-up');
+}
+function afterPaint() {
+  applyRootTheme();
+  applyChrome();
+  positionMenu();
+  if (!state.closed && state.variant === 0) attachSpy();
+}
+
+function refresh({ enter = false, focusFk = null, resetScroll = false } = {}) {
+  const ae = document.activeElement;
+  let fk = focusFk;
+  let selStart = null, selEnd = null;
+  if (!fk && ae && ae.tagName === 'INPUT') {
+    selStart = ae.selectionStart; selEnd = ae.selectionEnd;
+    fk = (ae.dataset && ae.dataset.fk) || 'search';
+  } else if (!fk && ae && ae.dataset && ae.dataset.fk) {
+    fk = ae.dataset.fk;
+  }
+  const oldSc = document.getElementById('scroller');
+  const st = oldSc ? oldSc.scrollTop : 0;
+  stage.innerHTML = renderVariantHTML(enter);
+  const sc = document.getElementById('scroller');
+  if (sc) sc.scrollTop = resetScroll ? 0 : st;
+  if (fk) {
+    const el = stage.querySelector('[data-fk="' + fk + '"]');
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (el.tagName === 'INPUT' && selStart != null) {
+        try { el.setSelectionRange(selStart, selEnd); } catch (err) {}
+      }
+    }
+  }
+  afterPaint();
+}
+
+/* ---------- Picker wiring (from PICKER.md, adapted to state) ---------- */
+const picker = document.querySelector('.proto-picker');
+const highlight = picker.querySelector('.proto-picker-highlight');
+const items = [...picker.querySelectorAll('.proto-picker-item:not(.proto-picker-replay)')];
+const replay = picker.querySelector('.proto-picker-replay');
+let current = 0;
+
+const variants = [
+  () => renderVariantHTML('all'),
+  () => renderVariantHTML('all'),
+  () => renderVariantHTML('all'),
+  () => renderVariantHTML('all')
+];
+
+function moveHighlight() {
+  const el = items[current];
+  highlight.style.width = el.offsetWidth + 'px';
+  highlight.style.transform = 'translateX(' + el.offsetLeft + 'px)';
+}
+function mount(i) {
+  state.variant = i; state.closed = false; state.query = ''; state.langMenuOpen = false;
+  stage.innerHTML = '';
+  // Clear first, render next frame, so entrance animations re-run.
+  requestAnimationFrame(() => {
+    stage.innerHTML = variants[i]();
+    const sc = document.getElementById('scroller');
+    if (sc) sc.scrollTop = 0;
+    afterPaint();
+  });
+}
+function setActive(i) {
+  if (i < 0 || i >= variants.length) return;
+  current = i;
+  items.forEach((el, j) => {
+    el.toggleAttribute('data-active', j === i);
+    if (j === i) el.setAttribute('aria-current', 'true');
+    else el.removeAttribute('aria-current');
+  });
+  moveHighlight();
+  const url = new URL(location);
+  url.searchParams.set('v', i + 1);
+  history.replaceState(null, '', url);
+  mount(i);
+}
+items.forEach((el, i) => el.addEventListener('click', () => setActive(i)));
+replay?.addEventListener('click', () => mount(current));
+window.addEventListener('resize', moveHighlight);
+
+document.addEventListener('keydown', (e) => {
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable) return;
+  if (e.target.closest && e.target.closest('.lang-select')) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const num = parseInt(e.key, 10);
+  if (num >= 1 && num <= variants.length) setActive(num - 1);
+  else if (e.key === 'ArrowRight') setActive((current + 1) % variants.length);
+  else if (e.key === 'ArrowLeft') setActive((current - 1 + variants.length) % variants.length);
+  else if (e.key === 'r' || e.key === 'R') mount(current);
+});
+
+/* ---------- App interaction ---------- */
+stage.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el || !stage.contains(el)) return;
+  const action = el.dataset.action;
+  if (action === 'theme') {
+    state.theme = el.dataset.value; refresh({ focusFk: 'theme-' + state.theme });
+  } else if (action === 'lang-menu') {
+    state.langMenuOpen = !state.langMenuOpen;
+    refresh({ focusFk: state.langMenuOpen ? 'lang-opt-' + state.lang : 'lang-select' });
+  } else if (action === 'lang-pick') {
+    state.lang = el.dataset.value;
+    state.langMenuOpen = false;
+    refresh({ focusFk: 'lang-select' });
+  } else if (action === 'channel') {
+    state.channel = el.dataset.value; refresh({ focusFk: 'channel-' + state.channel });
+  } else if (action === 'toggle') {
+    state.continuous = !state.continuous; refresh({ focusFk: 'sw-continuous' });
+  } else if (action === 'default-reader') {
+    state.defaultReader = true; refresh({ focusFk: 'reader' });
+  } else if (action === 'forget-ask') {
+    state.forgetAsk = true; refresh({ focusFk: 'forget-cancel' });
+  } else if (action === 'forget-cancel') {
+    state.forgetAsk = false; refresh({ focusFk: 'forget' });
+  } else if (action === 'forget-confirm') {
+    state.forgetAsk = false; state.forgotten = true; refresh({ focusFk: 'forget' });
+  } else if (action === 'open-row') {
+    const rowKey = el.dataset.row;
+    state.section = el.dataset.section;
+    state.query = '';
+    refresh({ focusFk: 'foco-' + state.section, resetScroll: true, enter: 'section' });
+    requestAnimationFrame(() => {
+      const target = document.querySelector('.foco-section [data-row="' + rowKey + '"]');
+      if (!target) return;
+      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' });
+      target.classList.add('row-flash');
+      setTimeout(() => target.classList.remove('row-flash'), 900);
+    });
+  } else if (action === 'section') {
+    goSection(el.dataset.section, el.dataset.fk);
+  } else if (action === 'tab') {
+    state.tab = el.dataset.value; state.query = '';
+    refresh({ focusFk: 'tab-' + state.tab, resetScroll: true });
+  } else if (action === 'clear-search') {
+    state.query = ''; refresh({ focusFk: 'search' });
+  } else if (action === 'search') {
+    if (state.langMenuOpen) { state.langMenuOpen = false; refresh({ focusFk: 'search' }); }
+  } else if (action === 'close') {
+    state.closed = true; state.langMenuOpen = false; refresh();
+    document.getElementById('tbSettings')?.focus();
+  }
+});
+
+document.addEventListener('click', (e) => {
+  if (!state.langMenuOpen) return;
+  if (e.target.closest && e.target.closest('.lang-select')) return;
+  // O campo de busca fecha o menu no próprio handler, que também devolve o
+  // foco; limpar o estado aqui faria o handler pular o refresh.
+  const actionEl = e.target.closest && e.target.closest('[data-action]');
+  if (actionEl && actionEl.dataset.action === 'search') return;
+  state.langMenuOpen = false;
+  // Clique noutro controle da vista: o handler do stage navega e faz o refresh;
+  // substituir o DOM aqui perderia o clique.
+  if (actionEl && stage.contains(actionEl)) return;
+  refresh();
+}, true);
+
+stage.addEventListener('input', (e) => {
+  const t = e.target;
+  if (t && t.matches && t.matches('[data-action="search"]')) {
+    state.query = t.value;
+    refresh();
+  }
+});
+
+function goSection(id, fk) {
+  state.section = id;
+  if (state.query.trim()) state.query = '';
+  if (state.variant === 3) {
+    refresh({ focusFk: fk, enter: 'section', resetScroll: true });
+    return;
+  }
+  refresh({ focusFk: fk });
+  requestAnimationFrame(() => {
+    const target = document.querySelector('.group[data-section="' + id + '"]');
+    if (!target) return;
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  });
+}
+
+function closeSettings() {
+  if (state.closed) return;
+  state.closed = true; state.langMenuOpen = false;
+  refresh();
+  document.getElementById('tbSettings')?.focus();
+}
+
+document.getElementById('tbSearch').addEventListener('click', () => {
+  state.closed = false; state.query = ''; state.langMenuOpen = false;
+  refresh({ focusFk: 'search', enter: 'all' });
+});
+document.getElementById('tbSettings').addEventListener('click', () => {
+  state.langMenuOpen = false;
+  if (state.closed) {
+    state.closed = false; state.query = '';
+    refresh({ enter: 'all' });
+  } else {
+    closeSettings();
+  }
+});
+
+// Capture phase: arrow keys inside radios/tabs must not switch prototype variants.
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  const langSel = t && t.closest && t.closest('.lang-select');
+  if (langSel) {
+    const opts = [...langSel.querySelectorAll('.menu-item')];
+    if (e.key === 'Escape') {
+      if (state.langMenuOpen) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        state.langMenuOpen = false;
+        refresh({ focusFk: 'lang-select' });
+        return;
+      }
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!state.langMenuOpen) {
+        state.langMenuOpen = true;
+        refresh({ focusFk: 'lang-opt-' + state.lang });
+        return;
+      }
+      let idx = opts.indexOf(t);
+      if (idx < 0) idx = Math.max(0, opts.findIndex((o) => o.dataset.value === state.lang));
+      idx = (idx + (e.key === 'ArrowDown' ? 1 : -1) + opts.length) % opts.length;
+      opts[idx].focus();
+      return;
+    } else if (state.langMenuOpen && (e.key === 'Home' || e.key === 'End')) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      opts[e.key === 'Home' ? 0 : opts.length - 1].focus();
+      return;
+    } else if (state.langMenuOpen && e.key === 'Tab') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      state.langMenuOpen = false;
+      refresh({ focusFk: 'lang-select' });
+      return;
+    } else if (state.langMenuOpen && e.key.length === 1 && /[a-zA-Z\u00C0-\u024F]/.test(e.key)) {
+      e.stopImmediatePropagation();
+      const ch = norm(e.key);
+      const start = Math.max(0, opts.indexOf(t));
+      for (let k = 1; k <= opts.length; k++) {
+        const o = opts[(start + k) % opts.length];
+        if (norm(o.dataset.label || '').startsWith(ch)) { o.focus(); break; }
+      }
+      return;
+    } else if (!(e.key === 'Tab' && !state.langMenuOpen)) {
+      return;
+    }
+  }
+  if (e.key === 'Escape') {
+    if (t && t.matches && t.matches('[data-action="search"]') && state.query) {
+      e.preventDefault();
+      state.query = '';
+      refresh({ focusFk: 'search' });
+    } else if (!state.closed) {
+      e.preventDefault();
+      closeSettings();
+    }
+    return;
+  }
+  if (!t || !t.closest) return;
+  if (t.closest('.theme-card') && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+    e.preventDefault(); e.stopImmediatePropagation();
+    const vals = ['light', 'dark', 'system'];
+    let idx = vals.indexOf(state.theme);
+    idx = (idx + ((e.key === 'ArrowRight' || e.key === 'ArrowDown') ? 1 : -1) + vals.length) % vals.length;
+    state.theme = vals[idx];
+    refresh({ focusFk: 'theme-' + state.theme });
+    return;
+  }
+  if (t.closest('.tab') && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    e.preventDefault(); e.stopImmediatePropagation();
+    const tabs = ['general', 'system', 'updates'];
+    let idx = tabs.indexOf(state.tab);
+    idx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    state.tab = tabs[idx]; state.query = '';
+    refresh({ focusFk: 'tab-' + state.tab, resetScroll: true });
+  }
+}, true);
+
+/* ---------- Boot ---------- */
+const requested = parseInt(new URLSearchParams(location.search).get('v'), 10);
+setActive(requested >= 1 && requested <= variants.length ? requested - 1 : 0);
+// Enable the slide only after first paint, so load doesn't animate.
+requestAnimationFrame(() => requestAnimationFrame(() => picker.setAttribute('data-ready', '')));
+</script>
+</body>
+</html>

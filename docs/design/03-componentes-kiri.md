@@ -77,13 +77,13 @@ Situação: **lote 1** = reconstruído neste PR (geometria, estados, testes); **
 | Linha desabilitada | `view.rs:1437 menu_disabled` | §5 Menu | **lote 1** |
 | Popover / paleta (cmd+k) | `view.rs palette_layer`, `palette_card`, `ui::card::Surface::Popover` | §2.3 | **lote 2** |
 | Folha de Configurações | `view.rs settings_layer`, `kiri::settings_view_style` (superfície própria, fora do `ui::card`) | §5 Diálogos | fila (lote 3) |
-| Grupo de Configurações | `view.rs:3070 settings_group`, `kiri.rs:1952 settings_group_style` | §5 Sidebar | fila (lote 3) |
-| Linha de Configurações | `view.rs:3144 settings_row`, `kiri.rs:2019 settings_row_style` | §5 Sidebar | fila (lote 3) |
-| Trilho de navegação de Configurações | `view.rs:2977 settings_rail`, `kiri.rs:1977 settings_rail_style`, `kiri.rs:1992 settings_nav_style` | §5 Sidebar | fila (lote 3) |
-| Segmentado da folha | `view.rs:3250 settings_segments`, `kiri.rs:2117 settings_seg_track_style`, `kiri.rs:2135 settings_seg_style` | §5 Segmentado | **lote 1** (variante `Sheet`) |
-| Interruptor da folha | `view.rs:3275 settings_switch`, `kiri.rs:2167 switch_style` | §5 Botões | fila (lote 3) |
-| Campo de busca da folha | `kiri.rs:2045 settings_search_style` | §5 Busca | **lote 1** (campo) + fila (folha) |
-| Botão de ação da folha | `view.rs:3214 settings_pill`, `kiri.rs:2197 sheet_action_style` | §5 Botões | fila (lote 2) |
+| Cartão de Configurações | `view.rs:4793 settings_groups`, `kiri.rs:2210 settings_group_style` | §5 Sidebar | fila (lote 3) |
+| Linha de Configurações | `view.rs:4582 settings_row`, `kiri.rs:2278 settings_row_style` | §5 Sidebar | fila (lote 3) |
+| Trilho de navegação de Configurações | `view.rs:4309 settings_layer` (sidebar), `kiri.rs:2235 settings_rail_style`, `kiri.rs:2245 settings_nav_style` | §5 Sidebar | fila (lote 3) |
+| Segmentado da folha | `view.rs:4696 settings_segments`, `kiri.rs:2461 settings_seg_style` | §5 Segmentado | **lote 1** (variante `Sheet`) |
+| Interruptor da folha | `view.rs:4734 settings_switch`, `kiri.rs:2167 switch_style` | §5 Botões | fila (lote 3) |
+| Campo de busca da folha | `kiri.rs:2312 settings_search_style` | §5 Busca | **lote 1** (campo) + fila (folha) |
+| Botão de ação da folha | `view.rs:4660 settings_pill`, `kiri.rs:2197 sheet_action_style` | §5 Botões | fila (lote 2) |
 | Folha de impressão | `view.rs:1559 print_card`, `view.rs:1782 print_seg`, `view.rs:1813 print_controls` | §5 Diálogos | fila (lote 4) |
 | Recuperação de sessão | `view.rs:2433 recovery_card`, `view.rs:2548 recovery_failed_row` | §5 Diálogos | fila (lote 3) |
 | Aviso de salvar cópia | `view.rs:2561 save_warning_layer`, `view.rs:3775 save_warning_card` | §5 Diálogos | fila (lote 3) |

@@ -77,6 +77,46 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// Tokens com todas as cores em `alpha` (0..=1): a entrada dos Ajustes
+    /// acende a vista por fade em vez de trocar a tela de uma vez.
+    pub fn faded(mut self, alpha: f32) -> Self {
+        let fade = |color: Color| Color {
+            a: color.a * alpha,
+            ..color
+        };
+        self.bg = fade(self.bg);
+        self.surface = fade(self.surface);
+        self.track = fade(self.track);
+        self.chrome = fade(self.chrome);
+        self.elevated = fade(self.elevated);
+        self.ink = fade(self.ink);
+        self.muted = fade(self.muted);
+        self.faint = fade(self.faint);
+        self.line = fade(self.line);
+        self.line_elevated = fade(self.line_elevated);
+        self.accent = fade(self.accent);
+        self.accent_bg = fade(self.accent_bg);
+        self.hover = fade(self.hover);
+        self.ok = fade(self.ok);
+        self.warn = fade(self.warn);
+        self.danger = fade(self.danger);
+        self.danger_ink = fade(self.danger_ink);
+        self.page = fade(self.page);
+        self.mark = fade(self.mark);
+        self.mark_current = fade(self.mark_current);
+        self.sumi_2 = fade(self.sumi_2);
+        self.rail = fade(self.rail);
+        self.panel = fade(self.panel);
+        self.pop = fade(self.pop);
+        self.hairline = fade(self.hairline);
+        self.hairline_soft = fade(self.hairline_soft);
+        self.sheet_border = fade(self.sheet_border);
+        self.on_ink = fade(self.on_ink);
+        self.washi_2 = fade(self.washi_2);
+        self.accent_contrast = fade(self.accent_contrast);
+        self
+    }
+
     /// Chrome tokens, now sourced from the approved semantic roles
     /// (`Roles`, spec §3) so there is one table of truth. Legacy field names
     /// stay: `ink`/`muted`/`line` are `label`/`label_2`/`separator` and the
@@ -2169,11 +2209,11 @@ mod tests {
 /// desenho antigo — a linha de raio 6 fica concêntrica dentro dela.
 pub fn settings_group_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(tokens.track)),
+        background: Some(Background::Color(tokens.chrome)),
         border: Border {
-            color: tokens.hairline_soft,
+            color: tokens.hairline,
             width: 1.0,
-            radius: radius(Radius::Item).into(),
+            radius: radius(Radius::Menu).into(),
         },
         ..container::Style::default()
     }
@@ -2184,7 +2224,7 @@ pub fn settings_group_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> containe
 /// a separa do resto é o trilho e os dois fios de cabeçalho e rodapé.
 pub fn settings_view_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(tokens.chrome)),
+        background: Some(Background::Color(tokens.bg)),
         text_color: Some(tokens.ink),
         ..container::Style::default()
     }
@@ -2194,12 +2234,7 @@ pub fn settings_view_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container
 /// com fio à direita, como o trilho de páginas do documento.
 pub fn settings_rail_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(tokens.rail)),
-        border: Border {
-            color: tokens.hairline_soft,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
+        background: Some(Background::Color(tokens.chrome)),
         ..container::Style::default()
     }
 }
@@ -2216,7 +2251,7 @@ pub fn settings_nav_style(
         button::Style {
             snap: true,
             background: Some(Background::Color(if active {
-                tokens.surface
+                tokens.track
             } else if hovered {
                 tokens.hover
             } else {
@@ -2224,8 +2259,13 @@ pub fn settings_nav_style(
             })),
             text_color: tokens.ink,
             border: Border {
+                color: if active {
+                    tokens.hairline
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: 1.0,
                 radius: radius(Radius::Item).into(),
-                ..Border::default()
             },
             shadow: Shadow::default(),
         }
@@ -2237,19 +2277,26 @@ pub fn settings_nav_style(
 /// alvo; em `fill_3` o degrau para `fill_1` lê nos dois temas.
 pub fn settings_row_style(
     tokens: Tokens,
+    flash: f32,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let interactive = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let background = if flash > 0.01 {
+            Background::Color(Color {
+                a: tokens.accent_bg.a * flash,
+                ..tokens.accent_bg
+            })
+        } else if interactive {
+            Background::Color(tokens.surface)
+        } else {
+            Background::Color(Color::TRANSPARENT)
+        };
         button::Style {
             snap: true,
-            background: Some(Background::Color(if interactive {
-                tokens.surface
-            } else {
-                Color::TRANSPARENT
-            })),
+            background: Some(background),
             text_color: tokens.ink,
             border: Border {
-                radius: radius(Radius::Button).into(),
+                radius: 0.0.into(),
                 ..Border::default()
             },
             shadow: Shadow::default(),
