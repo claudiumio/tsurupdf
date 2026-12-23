@@ -2488,7 +2488,7 @@ pub fn settings_seg_style(
     }
 }
 
-/// Interruptor da folha: pista de 30×18, `fill_1` desligado e `label_2`
+/// Interruptor da folha: pista de 30×18, `label_3` desligado e `label_2`
 /// ligado. O estado não usa acento — a coluna de controle fala por peso e
 /// degrau de superfície, e o acento fica para a ação primária da vista.
 pub fn switch_style(tokens: Tokens, on: bool) -> impl Fn(&iced::Theme) -> container::Style {
@@ -2496,7 +2496,7 @@ pub fn switch_style(tokens: Tokens, on: bool) -> impl Fn(&iced::Theme) -> contai
         background: Some(Background::Color(if on {
             tokens.muted
         } else {
-            tokens.surface
+            tokens.faint
         })),
         border: Border {
             radius: 99.0.into(),

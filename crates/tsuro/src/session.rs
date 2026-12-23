@@ -8119,12 +8119,15 @@ impl Session {
             _ => None,
         };
         let tasks = self.settings_mut().toggle();
-        if self.settings().open {
+        let focus = if self.settings().open {
             if let Some(about) = self.about_open_mut() {
                 *about = false;
             }
             self.close_overflow();
-        }
+            operation::focus(crate::view::settings_search_id())
+        } else {
+            Task::none()
+        };
         if let Some(before) = before {
             if let Session::Ready(tabs) = self {
                 tabs.sync_chrome(before);
@@ -8134,7 +8137,7 @@ impl Session {
             Session::Ready(tabs) => tabs.strip_follow(),
             _ => Task::none(),
         };
-        Task::batch([tasks, self.schedule_work(), follow])
+        Task::batch([tasks, self.schedule_work(), follow, focus])
     }
 
     /// Fecha Ajustes sem alternar (Esc, Sobre, leitor padrão): mantém a
