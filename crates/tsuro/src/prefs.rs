@@ -159,10 +159,7 @@ pub fn read_lang() -> Lang {
     pairs()
         .into_iter()
         .find(|(k, _)| k == "lang")
-        .map(|(_, v)| match v.as_str() {
-            "en" => Lang::En,
-            _ => Lang::Pt,
-        })
+        .map(|(_, v)| Lang::from_code(&v).unwrap_or(Lang::Pt))
         .unwrap_or_else(|| {
             lang_from_locale(
                 std::env::var("LC_ALL").ok(),
@@ -263,11 +260,7 @@ fn write_prefs(
         ThemePref::Dark => "dark",
         ThemePref::Light => "light",
     };
-    let lang = match lang {
-        Lang::Pt => "pt",
-        Lang::En => "en",
-    };
-    let mut body = format!("theme={theme}\nlang={lang}\n");
+    let mut body = format!("theme={theme}\nlang={}\n", lang.code());
     // Sem escolha salva a chave não é gravada: gravar o canal derivado do
     // build transformaria a derivação em escolha explícita para sempre.
     if let Some(channel) = channel {

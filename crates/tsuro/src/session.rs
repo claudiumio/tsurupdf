@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use iced::clipboard;
 use iced::event::{self, Event};
@@ -3315,6 +3316,20 @@ impl SettingsSection {
     }
 }
 
+/// Quantos tiques (~16 ms) a entrada dos Ajustes leva: ~240 ms.
+pub(crate) const SETTINGS_ENTER_FRAMES: u8 = 15;
+/// Quantos tiques o realce da linha escolhida na busca leva: ~400 ms.
+pub(crate) const SETTINGS_FLASH_FRAMES: u8 = 25;
+const SETTINGS_TICK: Duration = Duration::from_millis(16);
+
+/// Linha destacada depois de escolher um resultado da busca global.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettingsFlash {
+    pub section: SettingsSection,
+    pub row: usize,
+    pub frame: u8,
+}
+
 /// Configurações: estado da janela, não da aba. Viaja entre
 /// `Empty`, `Loading`, `Failed` e `Ready` para a checagem de atualização
 /// já feita não se repetir.
@@ -3353,6 +3368,12 @@ pub struct SettingsPanel {
     pub(crate) forget_ask: bool,
     /// Resultado do último "Esquecer diários de recuperação".
     pub(crate) forget_status: Option<String>,
+    /// Tiques restantes da animação de entrada; 0 = parada.
+    pub(crate) enter_frame: u8,
+    /// A entrada anima a sidebar inteira (abertura) ou só o conteúdo (troca).
+    pub(crate) enter_all: bool,
+    /// Realce da linha escolhida nos resultados da busca.
+    pub(crate) flash: Option<SettingsFlash>,
 }
 
 /// Pergunta antes de trocar a versão instalada por uma anterior: a oferta de
@@ -3395,6 +3416,9 @@ impl SettingsPanel {
         // sobrevivem ao fechamento.
         self.section = SettingsSection::default();
         self.query.clear();
+        self.flash = None;
+        self.enter_frame = if self.open { SETTINGS_ENTER_FRAMES } else { 0 };
+        self.enter_all = self.open;
         if !self.open {
             return Task::none();
         }
@@ -3427,6 +3451,19 @@ impl SettingsPanel {
         } else {
             None
         }
+    }
+
+    /// Progresso da entrada (0..1) com ease-out cúbico e piso de 15% para a
+    /// vista nunca piscar em branco no primeiro quadro.
+    pub(crate) fn enter_progress(&self) -> f32 {
+        let p = 1.0 - self.enter_frame as f32 / SETTINGS_ENTER_FRAMES as f32;
+        let eased = 1.0 - (1.0 - p).powi(3);
+        0.15 + 0.85 * eased
+    }
+
+    /// Há animação rodando: a assinatura só emite tiques enquanto isso.
+    pub(crate) fn is_animating(&self) -> bool {
+        self.enter_frame > 0 || self.flash.as_ref().is_some_and(|flash| flash.frame > 0)
     }
 
     /// Cópia fechada para a próxima variante da sessão.
@@ -4574,6 +4611,14 @@ pub enum Message {
     SettingsSection(SettingsSection),
     /// Configurações → busca do cabeçalho: filtra as linhas de todas as seções.
     SettingsQuery(String),
+    /// Configurações → resultado da busca: abre a seção, limpa a busca e
+    /// destaca a linha escolhida.
+    SettingsOpenRow {
+        section: SettingsSection,
+        row: usize,
+    },
+    /// Configurações → tique da animação de entrada e do realce da linha.
+    SettingsTick,
     /// Configurações → Permissões: abre os Ajustes do SO na tela certa
     /// (macOS; nas demais é no-op).
     OpenPrivacySettings,
@@ -6166,6 +6211,25 @@ impl Session {
                 tasks
             }
             Message::SettingsSection(section) => {
+                let settings = self.settings_mut();
+                settings.section = section;
+                settings.query.clear();
+                settings.flash = None;
+                settings.enter_frame = SETTINGS_ENTER_FRAMES;
+                settings.enter_all = false;
+                operation::scroll_to(
+                    crate::view::settings_scroll_id(),
+                    operation::AbsoluteOffset { x: 0.0, y: 0.0 },
+                )
+            }
+            Message::SettingsQuery(query) => {
+                let settings = self.settings_mut();
+                settings.query = query;
+                settings.flash = None;
+                settings.enter_frame = 0;
+                Task::none()
+            }
+            Message::SettingsOpenRow { section, row } => {
                 let t = Tokens::for_theme(self.theme(), self.lang());
                 let mode = match self {
                     Session::Ready(tabs) => Some(tabs.active().view_mode),
@@ -6173,17 +6237,30 @@ impl Session {
                 };
                 let settings = self.settings_mut();
                 settings.section = section;
-                // O trilho mostra a coluna inteira: a busca da vez anterior sai
-                // da frente antes de rolar, senão o destino não estaria na tela.
                 settings.query.clear();
-                let y = crate::view::settings_anchor(settings, mode, t, section);
+                settings.flash = Some(SettingsFlash {
+                    section,
+                    row,
+                    frame: SETTINGS_FLASH_FRAMES,
+                });
+                settings.enter_frame = SETTINGS_ENTER_FRAMES;
+                settings.enter_all = false;
+                let y = (crate::view::settings_row_anchor(settings, mode, t, section, row) - 80.0)
+                    .max(0.0);
                 operation::scroll_to(
                     crate::view::settings_scroll_id(),
                     operation::AbsoluteOffset { x: 0.0, y },
                 )
             }
-            Message::SettingsQuery(query) => {
-                self.settings_mut().query = query;
+            Message::SettingsTick => {
+                let settings = self.settings_mut();
+                settings.enter_frame = settings.enter_frame.saturating_sub(1);
+                if let Some(flash) = &mut settings.flash {
+                    flash.frame = flash.frame.saturating_sub(1);
+                    if flash.frame == 0 {
+                        settings.flash = None;
+                    }
+                }
                 Task::none()
             }
             #[cfg(target_os = "macos")]
@@ -7268,13 +7345,21 @@ impl Session {
         } else {
             event::listen_with(window_event)
         };
+        // Tique da animação dos Ajustes: só existe enquanto a entrada ou o
+        // realce estão rodando, então parado o app não redesenha à toa.
+        let settings_tick = (self.settings().open && self.settings().is_animating())
+            .then(|| iced::time::every(SETTINGS_TICK).map(|_| Message::SettingsTick));
         // Tique só enquanto a primeira aba carrega: a barra indeterminada
         // (view.rs) precisa de repintura; parado o app não redesenha à toa.
         if matches!(self, Session::Loading { .. }) {
-            iced::Subscription::batch([
+            let mut subs = vec![
                 events,
                 iced::time::every(LOADING_TICK).map(|_| Message::LoadingTick),
-            ])
+            ];
+            if let Some(tick) = settings_tick {
+                subs.push(tick);
+            }
+            iced::Subscription::batch(subs)
         } else if let Session::Ready(tabs) = self {
             // Auto-reload (issue #46): `Ready` sempre tem aba aberta. A
             // assinatura só emite `FileTick` quando a identidade de um arquivo
@@ -7282,6 +7367,9 @@ impl Session {
             // inteira parada (L41).
             let watch = self.disk_watch();
             let mut subs = vec![events];
+            if let Some(tick) = settings_tick {
+                subs.push(tick);
+            }
             if !watch.0.is_empty() {
                 subs.push(iced::Subscription::run_with(watch, disk_changes));
             }
@@ -7304,7 +7392,10 @@ impl Session {
             }
             iced::Subscription::batch(subs)
         } else {
-            events
+            match settings_tick {
+                Some(tick) => iced::Subscription::batch([events, tick]),
+                None => events,
+            }
         }
     }
 
@@ -8955,6 +9046,7 @@ fn the_app_sent_it(message: &Message) -> bool {
             | Message::FileTick
             | Message::HudTick
             | Message::BackHintTick
+            | Message::SettingsTick
             | Message::PrintSendingTick
             | Message::CheckpointDue { .. }
             | Message::Opened { .. }

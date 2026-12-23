@@ -1,6 +1,8 @@
 # Ajustes do TsuruPDF — estudo
 
-Data: 2026-12-22. Referência: *Appearance settings — Untitled UI* (Dribbble, Jordan Hughes). Protótipo em `docs/design/prototipo-ajustes/index.html`. Nenhum código de produção foi alterado neste PR.
+Data: 2026-12-22. Referência: *Appearance settings — Untitled UI* (Dribbble, Jordan Hughes). Protótipo em `docs/design/prototipo-ajustes/index.html`.
+
+**Implementação:** a variante Foco está em produção em `crates/tsuro/src/view.rs`, `session.rs`, `kiri.rs`, `i18n.rs` e `prefs.rs`. Ver "O que foi para produção" no fim.
 
 ## Objetivo
 
@@ -57,7 +59,7 @@ Segue as regras de `emil-design-eng`:
 - Teclado: setas, Home/End, letra inicial, Enter seleciona, Esc fecha só o menu e devolve o foco ao trigger, Tab fecha; clique fora fecha. As teclas 1–4 do seletor de variantes não disparam com o foco no dropdown.
 - `document.documentElement.lang` vem do registro; palavras-chave de busca vivem em `kw` por idioma.
 - `pt`, `en` e `es` estão completos no protótipo (o espanhol é tradução de exemplo, para provar o dropdown e o fallback).
-- **Em produção:** `i18n::Lang::pick(pt, en)` é binário e checado em compilação. O dropdown exige trocar essa API por lookup em tabela antes de promover; não é uma troca de widget.
+- **Em produção:** `i18n::Lang::ALL` + `label()/code()/from_code()` tornaram o idioma data-driven; o seletor é um `pick_list` com os dois idiomas atuais. O espanhol do protótipo não entrou.
 
 ## Tokens
 
@@ -94,3 +96,11 @@ Mapeados de `Roles::for_theme`:
 ## Como abrir
 
 `index.html` é autocontido (sem rede, sem servidor). Abra direto no navegador; `1`–`4` troca a variante, `←`/`→` percorre, `R` repete a entrada, e `?v=4` fixa a Foco na URL.
+
+## O que foi para produção
+
+- Layout Foco: sidebar 244 px com título, busca, seções com ícone e divisor; coluna ativa de até 620 px; X no topo direito; rodapé "Concluído" removido.
+- Busca global agrupada por seção; clique limpa a query, abre a seção, rola até a linha e destaca em `accent_bg` por 25 ticks de 16 ms.
+- Entrada animada por ticks de 16 ms (15 frames, ease-out cúbico, piso 0.15); sem ticks quando o painel está fechado.
+- Idioma como dropdown `pick_list` (`pt`, `en`); canal de atualização como segmentado.
+- Não portado: cartões de preview de Tema (segue segmentado Claro/Escuro/Sistema), espanhol, reduced-motion por SO.
