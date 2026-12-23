@@ -6207,6 +6207,7 @@ impl Session {
                         *about = false;
                     }
                     self.close_overflow();
+                    return tasks.chain(operation::focus(crate::view::settings_search_id()));
                 }
                 tasks
             }

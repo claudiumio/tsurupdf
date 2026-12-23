@@ -3983,18 +3983,6 @@ const SETTINGS_ROW_CONFIRM_H: f32 = 2.0 * SETTINGS_ROW_V_PAD
 /// Segmentado da linha: o conteúdo de 24 da spec §5 (`ControlHeight::Regular`),
 /// o mesmo nas três plataformas — a altura de barra pesaria dentro da linha.
 const SETTINGS_SEG_H: f32 = kiri::control_height(kiri::ControlHeight::Regular);
-/// Campo de busca do cabeçalho: 24 da spec §5, o mesmo do campo da barra da
-/// janela. O `text_input` do iced não aceita altura fixa, então a altura sai
-/// do respiro vertical (4) mais a linha do texto (16) mais os dois fios.
-const SETTINGS_SEARCH_V_PAD: f32 = kiri::spacing(kiri::Spacing::S4);
-/// Respiro horizontal do campo: 10 de cada lado, para o primeiro glifo nunca
-/// nascer sobre a curva do fio.
-const SETTINGS_SEARCH_H_PAD: f32 = 10.0;
-/// Lupa do campo: 15, o mesmo ícone da pílula de busca da barra da janela.
-const SETTINGS_SEARCH_ICON: f32 = 15.0;
-/// Vão entre a lupa e o primeiro glifo: 8, o respiro da grade para um ícone
-/// que não deve encostar no texto.
-const SETTINGS_SEARCH_ICON_GAP: f32 = kiri::spacing(kiri::Spacing::S8);
 /// Barra de rolagem da coluna (spec §5): trilho de 12, polegar de 6.
 const SETTINGS_SCROLL_W: f32 = 12.0;
 const SETTINGS_SCROLL_THUMB: f32 = 6.0;
@@ -4003,6 +3991,12 @@ const SETTINGS_SCROLL_THUMB: f32 = 6.0;
 /// volta precisa de um id estável.
 pub(crate) fn settings_scroll_id() -> iced::widget::Id {
     iced::widget::Id::new("settings-column")
+}
+
+/// Id do campo de busca da sidebar: a abertura de Ajustes devolve o foco
+/// para ele, como o campo da busca do documento faz no Cmd/Ctrl+F.
+pub(crate) fn settings_search_id() -> iced::widget::Id {
+    iced::widget::Id::new("settings-search")
 }
 
 /// Nome da seção no trilho e no cabeçalho do grupo.
@@ -4235,31 +4229,24 @@ fn settings_sidebar<'a>(settings: &'a SettingsPanel, t: Tokens) -> Element<'a, M
         left: 8.0,
     });
 
-    let field = text_input(
-        t.lang.pick("Buscar ajustes", "Search settings"),
+    let mut field = crate::ui::field::search_field(
+        t,
         &settings.query,
+        t.lang.pick("Buscar ajustes", "Search settings"),
     )
+    .id(settings_search_id())
     .on_input(Message::SettingsQuery)
-    .style(kiri::settings_search_style(t))
-    .padding(Padding {
-        top: SETTINGS_SEARCH_V_PAD,
-        right: SETTINGS_SEARCH_H_PAD,
-        bottom: SETTINGS_SEARCH_V_PAD,
-        left: SETTINGS_SEARCH_H_PAD + SETTINGS_SEARCH_ICON + SETTINGS_SEARCH_ICON_GAP,
-    })
-    .size(13)
+    .tone(crate::ui::button::Tone::Neutral)
     .width(Length::Fill);
-    let magnifier = container(kiri::ori_icon("search", SETTINGS_SEARCH_ICON, t.muted))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_y(Alignment::Center)
-        .padding(Padding {
-            top: 0.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: SETTINGS_SEARCH_H_PAD,
-        });
-    let search = container(stack![field, magnifier])
+    if !settings.query.is_empty() {
+        field = field.trailing(
+            crate::ui::button::icon(t, "x")
+                .size(crate::ui::Size::Mini)
+                .on_press(Message::SettingsQuery(String::new()))
+                .view(),
+        );
+    }
+    let search = container(field.view())
         .width(Length::Fill)
         .padding(Padding {
             top: 0.0,
