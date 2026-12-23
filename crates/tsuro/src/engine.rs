@@ -1231,12 +1231,7 @@ fn save_copy_from_doc(
                     continue;
                 }
                 let [left, top] = unturned_point(mark.marker_pt(), quarters, unrotated);
-                let rect = pdf_rect(
-                    left,
-                    top - ANNOT_NOTE_SIDE,
-                    left + ANNOT_NOTE_SIDE,
-                    top,
-                );
+                let rect = pdf_rect(left, top - ANNOT_NOTE_SIDE, left + ANNOT_NOTE_SIDE, top);
                 let note_index = target.len();
                 let mut annotation = target
                     .create_text_annotation(&mark.text)
@@ -1274,10 +1269,7 @@ fn save_copy_from_doc(
         // `/AP`. Repor o quadrado compacto faz o leitor reduzir o ícone ao
         // mesmo marcador de `ANNOT_NOTE_SIDE` da sessão.
         for (note_index, rect) in note_rects {
-            let mut annotation = pdf_page
-                .annotations()
-                .get(note_index)
-                .map_err(mark_error)?;
+            let mut annotation = pdf_page.annotations().get(note_index).map_err(mark_error)?;
             annotation.set_bounds(rect).map_err(mark_error)?;
         }
     }
