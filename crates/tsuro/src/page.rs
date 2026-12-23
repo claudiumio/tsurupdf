@@ -286,9 +286,13 @@ impl TextLayer {
         self.glyphs.iter().position(|g| g.quad().contains(x, y))
     }
 
-    /// Glifo mais próximo do ponto (distância ao retângulo; 0 se dentro).
+    /// Linha mais próxima em y e, nela, o glifo mais próximo em x (0 se dentro).
     /// Para o arrasto acompanhar o cursor mesmo no vão entre linhas —
     /// equivale ao `FPDFText_GetCharIndexAtPos` com tolerância.
+    /// A linha (vertical) manda antes do deslocamento horizontal: logo além do
+    /// fim de uma linha curta o ponteiro continua nela, sem pular para a linha
+    /// vizinha. Dentro da linha quem decide é o x, porque as caixas são tight e
+    /// letras da mesma linha têm alturas diferentes.
     pub fn hit_nearest(&self, page_pt: [f32; 2]) -> Option<usize> {
         self.nearest(page_pt, f32::INFINITY)
     }
@@ -304,36 +308,37 @@ impl TextLayer {
 
     fn nearest(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
         let [x, y] = page_pt;
-        let mut best: Option<(f32, usize)> = None;
+        // A faixa vertical da linha mais próxima manda: é ela que segura o
+        // arrasto além do fim de uma linha curta.
+        let mut line: Option<(f32, f32, f32, usize)> = None;
         for (i, glyph) in self.glyphs.iter().enumerate() {
-            let q = glyph.quad();
-            let min_x = q.x0.min(q.x1).min(q.x2).min(q.x3);
-            let max_x = q.x0.max(q.x1).max(q.x2).max(q.x3);
-            let min_y = q.y0.min(q.y1).min(q.y2).min(q.y3);
-            let max_y = q.y0.max(q.y1).max(q.y2).max(q.y3);
-            let dy = if y < min_y {
-                min_y - y
-            } else if y > max_y {
-                y - max_y
-            } else {
-                0.0
-            };
+            let (min_y, max_y) = v_span(glyph.quad());
+            let dy = gap(y, min_y, max_y);
             if dy > reach {
                 continue;
             }
-            let dx = if x < min_x {
-                min_x - x
-            } else if x > max_x {
-                x - max_x
-            } else {
-                0.0
-            };
-            let dist = dx * dx + dy * dy;
-            if best.is_none_or(|(bd, _)| dist < bd) {
-                best = Some((dist, i));
+            if line.is_none_or(|(bd, _, _, _)| dy < bd) {
+                line = Some((dy, min_y, max_y, i));
             }
         }
-        best.map(|(_, i)| i)
+        let (_, min_y, max_y, anchor) = line?;
+        // Nessa linha, o glifo mais próximo em x. `min_y..max_y` é a faixa de um
+        // glifo real, não do texto: letras sem ascendente nem descendente não a
+        // encostam, mas continuam na mesma linha.
+        let mut best: Option<(f32, usize)> = None;
+        for (i, glyph) in self.glyphs.iter().enumerate() {
+            let q = glyph.quad();
+            let (glyph_min_y, glyph_max_y) = v_span(q);
+            if max_y < glyph_min_y || min_y > glyph_max_y {
+                continue;
+            }
+            let (min_x, max_x) = h_span(q);
+            let dx = gap(x, min_x, max_x);
+            if best.is_none_or(|(bd, _)| dx < bd) {
+                best = Some((dx, i));
+            }
+        }
+        Some(best.map_or(anchor, |(_, i)| i))
     }
 
     pub fn slice(&self, range: crate::session::TextRange) -> String {
@@ -502,6 +507,33 @@ impl Folded {
     }
 }
 
+/// Faixa vertical ocupada por um quad.
+fn v_span(q: Quad) -> (f32, f32) {
+    (
+        q.y0.min(q.y1).min(q.y2).min(q.y3),
+        q.y0.max(q.y1).max(q.y2).max(q.y3),
+    )
+}
+
+/// Faixa horizontal ocupada por um quad.
+fn h_span(q: Quad) -> (f32, f32) {
+    (
+        q.x0.min(q.x1).min(q.x2).min(q.x3),
+        q.x0.max(q.x1).max(q.x2).max(q.x3),
+    )
+}
+
+/// Distância de `v` ao intervalo `lo..hi` (0 se dentro).
+fn gap(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo - v
+    } else if v > hi {
+        v - hi
+    } else {
+        0.0
+    }
+}
+
 fn next_char_boundary(s: &str, i: usize) -> usize {
     if i >= s.len() {
         return s.len();
@@ -662,6 +694,45 @@ mod tests {
         // Vazio: nada.
         let empty = TextLayer::new(PageNo::first(), String::new(), Vec::new());
         assert_eq!(empty.hit_nearest([0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn hit_nearest_past_a_short_line_stays_on_that_line() {
+        // Linha de cima larga (x 20..100, y 0..10) e linha de baixo curta
+        // (x 0..10, y -20..-10). O cursor em (40, -15) está na faixa vertical
+        // da linha curta, mas à direita do fim dela.
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "AB".to_string(),
+            vec![
+                Glyph::new("A", Quad::from_rect(20.0, 0.0, 100.0, 10.0)),
+                Glyph::new("B", Quad::from_rect(0.0, -20.0, 10.0, -10.0)),
+            ],
+        );
+        // Distância euclidiana escolheria A (5 de dy), mas o arrasto deve
+        // continuar na linha de B e grampear no fim dela.
+        assert_eq!(layer.hit_nearest([40.0, -15.0]), Some(1));
+        // Fora da faixa das duas linhas, o vão ainda decide pela mais próxima.
+        assert_eq!(layer.hit_nearest([40.0, -5.0]), Some(0));
+    }
+
+    #[test]
+    fn hit_nearest_on_a_line_with_uneven_letter_heights_goes_by_x() {
+        // Capital alta (x 0..10, y 0..10) e letra baixa (x 20..30, y 0..5) na
+        // mesma linha. O ponteiro em (31, 8) está dentro da caixa da capital,
+        // mas colado no fim da letra baixa: a linha é a mesma, então o x decide
+        // e o arrasto não volta para a capital.
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "Ax".to_string(),
+            vec![
+                Glyph::new("A", Quad::from_rect(0.0, 0.0, 10.0, 10.0)),
+                Glyph::new("x", Quad::from_rect(20.0, 0.0, 30.0, 5.0)),
+            ],
+        );
+        assert_eq!(layer.hit_nearest([31.0, 8.0]), Some(1));
+        // Acima da faixa, o vão manda e a letra baixa continua sendo a mais perto.
+        assert_eq!(layer.hit_nearest([31.0, 14.0]), Some(1));
     }
 
     fn folded(plain: &str) -> Folded {
