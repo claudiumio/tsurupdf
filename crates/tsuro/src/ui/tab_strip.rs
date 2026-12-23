@@ -1,7 +1,7 @@
 //! Faixa de abas (spec §5 Abas): a tira que hospeda as pílulas de `ui::tab`
-//! quando há dois ou mais documentos abertos. Altura de `Metrics::
-//! tab_strip_height` (a pílula de 26 mais `TAB_STRIP_AIR` em cima e embaixo),
-//! fundo `chrome`, gap de 4 entre pílulas e 8 de respiro nas pontas.
+//! dentro da barra. A altura é a da pílula (26), sem respiro vertical próprio
+//! — a barra já põe a faixa entre suas margens —, fundo `chrome`, gap de 4
+//! entre pílulas e 8 de respiro nas pontas.
 //!
 //! O grupo centra na janela, como a pílula da barra e a faixa de comandos,
 //! enquanto as abas cabem. Quando não cabem — acima de 13 numa janela de 1440
@@ -17,22 +17,20 @@ use iced::{Alignment, Background, Color, Element, Length, Padding, Theme};
 
 use crate::ui::tab::{self, Placement};
 
-use crate::kiri::{self, Metrics, Tokens};
+use crate::kiri::{Metrics, Tokens};
 
-/// Medidas da faixa. `air` é o respiro em cima e embaixo da pílula, `gap` o vão
-/// entre duas pílulas e `side_pad` o respiro nas duas pontas da tira.
+/// Medidas da faixa. `height` é a altura da pílula, `gap` o vão entre duas
+/// pílulas e `side_pad` o respiro nas duas pontas da tira.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spec {
     pub height: f32,
-    pub air: f32,
     pub gap: f32,
     pub side_pad: f32,
 }
 
-pub fn spec(metrics: Metrics) -> Spec {
+pub fn spec(_metrics: Metrics) -> Spec {
     Spec {
-        height: metrics.tab_strip_height(),
-        air: kiri::TAB_STRIP_AIR,
+        height: tab::spec(Placement::Strip).height,
         gap: 4.0,
         side_pad: 8.0,
     }
@@ -175,7 +173,7 @@ impl<'a, M: 'a> Strip<'a, M> {
         .id(scroll_id())
         .direction(Direction::Horizontal(Scrollbar::hidden()))
         .width(Length::Fill)
-        .height(Length::Fixed(tab::spec(Placement::Strip).height));
+        .height(Length::Fixed(spec.height));
         if let Some(on_scroll) = self.on_scroll {
             scroller = scroller
                 .on_scroll(move |viewport: Viewport| on_scroll(viewport.absolute_offset().x));
@@ -190,7 +188,7 @@ impl<'a, M: 'a> Strip<'a, M> {
         container(band)
             .width(Length::Fill)
             .height(Length::Fixed(spec.height))
-            .padding(Padding::from([spec.air, spec.side_pad]))
+            .padding(Padding::from([0.0, spec.side_pad]))
             .align_y(Alignment::Center)
             .style(style(self.tokens))
             .into()
@@ -238,21 +236,29 @@ mod tests {
     use crate::i18n::Lang;
     use crate::kiri::{Platform, Theme as KiriTheme};
 
-    /// A faixa tem a altura da pílula mais o respiro dos dois lados em todas as
-    /// plataformas, e o respiro não é literal do chamador.
+    /// A faixa agora mora na barra: no macOS a área útil da toolbar é 28 px
+    /// (46 - 8 - 10), então o respiro vertical de uma fileira própria (34 px)
+    /// não cabe. A altura é a da pílula (26) e cabe nas três plataformas.
     #[test]
-    fn the_strip_is_the_pill_plus_its_air() {
+    fn the_strip_is_the_pill_height_and_fits_the_toolbar() {
         for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
             let metrics = Metrics::for_platform(platform);
             let spec = spec(metrics);
-            assert_eq!(spec.height, metrics.tab_strip_height(), "{platform:?}");
-            assert_eq!(spec.air, kiri::TAB_STRIP_AIR, "{platform:?}");
-            // O piso do kit é a pílula mais o respiro; onde o controle da
-            // plataforma é mais alto, a tira cresce com ele (Linux, 34 + 2).
+            let inner = metrics.bar_height()
+                - if metrics.unified_title() {
+                    metrics.bar_air_top() + metrics.bar_air_bottom()
+                } else {
+                    0.0
+                };
             assert_eq!(
                 spec.height,
-                (metrics.control + 2.0).max(kiri::TAB_PILL_HEIGHT + 2.0 * kiri::TAB_STRIP_AIR),
+                tab::spec(Placement::Strip).height,
                 "{platform:?}"
+            );
+            assert!(
+                spec.height <= inner,
+                "{platform:?}: pílula de {} não cabe em {inner}",
+                spec.height
             );
             assert_eq!(spec.side_pad, 8.0, "{platform:?}");
         }

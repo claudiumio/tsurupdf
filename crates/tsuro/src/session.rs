@@ -2873,9 +2873,10 @@ impl Tabs {
     }
 
     /// A faixa de abas aparece: com 2+ documentos (a janela de hoje fica
-    /// idêntica com um só) ou com o Início por cima, que é o caminho de volta.
+    /// idêntica com um só), com o Início por cima, que é o caminho de volta,
+    /// ou com Ajustes aberto, que ganha as abas Início e Ajustes.
     pub fn strip_visible(&self) -> bool {
-        self.len() > 1 || self.home().is_some()
+        self.len() > 1 || self.home().is_some() || self.settings.open
     }
 
     pub fn active_index(&self) -> usize {
@@ -3175,9 +3176,14 @@ impl Tabs {
     /// (primeiro quadro), `reveal` devolve zero e não há o que rolar; o resize
     /// traz o número e chama de novo.
     fn strip_follow(&mut self) -> Task<Message> {
+        let entries = crate::tab_model::ready_entries(self);
         let widths = crate::view::tab_widths(self);
-        let view = crate::view::strip_available(self.active().viewport().width);
-        let offset = crate::ui::tab_strip::reveal(self.strip_offset, &widths, view, self.active);
+        let Some(active) = crate::tab_model::active_index(&entries) else {
+            return Task::none();
+        };
+        let t = crate::kiri::Tokens::for_theme(self.active().theme, self.active().lang);
+        let view = crate::view::strip_view_width(self, t);
+        let offset = crate::ui::tab_strip::reveal(self.strip_offset, &widths, view, active);
         if (offset - self.strip_offset).abs() < 0.5 {
             return Task::none();
         }
@@ -4479,6 +4485,8 @@ pub enum Message {
     QuitApp,
     /// Troca a aba ativa (clique na faixa de abas).
     SelectTab(usize),
+    /// Clique na aba Ajustes da faixa: abre a vista se estiver fechada.
+    SelectSettingsTab,
     /// Aba seguinte (`+1`) ou anterior (`-1`) — Ctrl+Tab / Ctrl+Shift+Tab.
     CycleTab(i32),
     Nav(NavCmd),
@@ -4951,6 +4959,10 @@ impl Session {
     }
 
     fn route(&mut self, message: Message) -> Task<Message> {
+        // Com Ajustes aberto a aba ativa é Ajustes: ⌘W fecha a vista como o ×.
+        if self.settings().open && matches!(&message, Message::CloseTabActive) {
+            return self.toggle_settings();
+        }
         if self.settings().open
             && (acts_on_active_document(&message)
                 || matches!(
@@ -4959,8 +4971,6 @@ impl Session {
                         | Message::OpenRecent(_)
                         | Message::OpenPalette
                         | Message::Close
-                        | Message::CloseTab(_)
-                        | Message::SelectTab(_)
                         | Message::CycleTab(_)
                 ))
         {
@@ -5340,7 +5350,13 @@ impl Session {
                 Task::none()
             }
             Message::Close => self.close_document(),
-            Message::GoHome => self.go_home(),
+            Message::GoHome => {
+                if self.settings().open {
+                    self.select_home_tab()
+                } else {
+                    self.go_home()
+                }
+            }
             Message::HudWake => {
                 if let Session::Ready(tabs) = self {
                     tabs.hud.wake();
@@ -5416,6 +5432,13 @@ impl Session {
                 window::latest().and_then(|id| Task::done(Message::CloseWindow(id)))
             }
             Message::SelectTab(index) => self.select_tab(index),
+            Message::SelectSettingsTab => {
+                if self.settings().open {
+                    Task::none()
+                } else {
+                    self.toggle_settings()
+                }
+            }
             Message::CycleTab(step) => self.cycle_tab(step),
             Message::Nav(cmd) => {
                 let follow = if let Session::Ready(ready) = self {
@@ -5625,6 +5648,9 @@ impl Session {
                     // A janela nova muda quantas abas cabem: a ativa volta à vista.
                     Task::batch([nav_follow(tabs), tabs.strip_follow()])
                 } else {
+                    if let Session::Empty(empty) = self {
+                        empty.window_width = width;
+                    }
                     Task::none()
                 };
                 Task::batch([self.schedule_work(), follow, query_window_scale(id)])
@@ -6196,21 +6222,11 @@ impl Session {
                 // Sobre abre por cima: o ⋯ e o Configurações fecham junto.
                 if opened {
                     self.close_overflow();
-                    self.settings_mut().open = false;
+                    return self.close_settings();
                 }
                 Task::none()
             }
-            Message::ToggleSettings => {
-                let tasks = self.settings_mut().toggle();
-                if self.settings().open {
-                    if let Some(about) = self.about_open_mut() {
-                        *about = false;
-                    }
-                    self.close_overflow();
-                    return tasks.chain(operation::focus(crate::view::settings_search_id()));
-                }
-                tasks
-            }
+            Message::ToggleSettings => self.toggle_settings(),
             Message::SettingsSection(section) => {
                 let settings = self.settings_mut();
                 settings.section = section;
@@ -6410,8 +6426,9 @@ impl Session {
                         *about = true;
                     }
                     self.close_overflow();
-                    self.settings_mut().open = false;
+                    return self.close_settings();
                 }
+                #[cfg(target_os = "windows")]
                 Task::none()
             }
             Message::OutlineLoaded { doc_gen, outline } => {
@@ -6580,9 +6597,8 @@ impl Session {
                         self.settings_mut().query.clear();
                         return Task::none();
                     }
-                    self.settings_mut().open = false;
                     self.settings_mut().query.clear();
-                    return Task::none();
+                    return self.close_settings();
                 }
                 // Paleta (do documento ou do Início) desfaz sozinha; o segundo
                 // Esc segue o cascade.
@@ -7673,18 +7689,10 @@ impl Session {
         if tabs.home().is_some() || tabs.focus.active() == active {
             return Task::none();
         }
-        let before = crate::view::reader_chrome_height(
-            tabs.active(),
-            tabs.strip_visible(),
-            tabs.focus_hides_chrome(),
-        );
+        let before = crate::view::reader_chrome_height(tabs.active(), tabs.focus_hides_chrome());
         let anchor = tabs.active().reading_fraction();
         tabs.set_focus(active);
-        let after = crate::view::reader_chrome_height(
-            tabs.active(),
-            tabs.strip_visible(),
-            tabs.focus_hides_chrome(),
-        );
+        let after = crate::view::reader_chrome_height(tabs.active(), tabs.focus_hides_chrome());
         tabs.shift_pane(before - after);
         tabs.active_mut().restore_fraction(anchor);
         let follow = history_follow(tabs.active());
@@ -7789,7 +7797,14 @@ impl Session {
         let lang = self.lang();
         let open_gen = self.open_gen();
         let render_scale = self.render_scale();
-        let settings = self.settings().carried();
+        let window_width = match self {
+            Session::Ready(tabs) => tabs.active().viewport().width,
+            Session::Empty(empty) => empty.window_width,
+            _ => 0.0,
+        };
+        // Ajustes é aba ativa com a vista aberta: fechar o último PDF a mantém.
+        let mut settings = self.settings().carried();
+        settings.open = self.settings().open;
         // Diários das abas que saem: fechar limpo ou descartado apaga o próprio.
         self.retire_journals();
         // Toda aba solta o seu documento na worker (issue #40): sem isto o
@@ -7805,6 +7820,7 @@ impl Session {
             lang,
             open_gen,
             render_scale,
+            window_width,
             settings,
             ..EmptyState::default()
         });
@@ -8005,17 +8021,19 @@ impl Session {
         )
     }
 
-    /// Troca a aba ativa (clique na faixa).
+    /// Troca a aba ativa (clique na faixa). Com Ajustes aberto a aba Ajustes é
+    /// a ativa: clicar num documento fecha a vista e mostra o documento.
     fn select_tab(&mut self, index: usize) -> Task<Message> {
+        let close = self.close_settings();
         if self.modal_open() {
-            return Task::none();
+            return close;
         }
         let Some(tabs) = self.tabs_mut() else {
-            return Task::none();
+            return close;
         };
         tabs.select(index);
         tabs.enforce_surface_budget();
-        Task::batch([self.schedule_work(), self.nav_follow_active()])
+        Task::batch([close, self.schedule_work(), self.nav_follow_active()])
     }
 
     /// Ctrl+Tab / Ctrl+Shift+Tab dão a volta na faixa.
@@ -8090,6 +8108,71 @@ impl Session {
             Session::Empty(empty) => empty.theme = theme,
             Session::Loading { theme: t, .. } | Session::Failed { theme: t, .. } => *t = theme,
             Session::Ready(tabs) => tabs.set_theme(theme),
+        }
+    }
+
+    /// Abre ou fecha Ajustes pela borda. A faixa de abas depende do estado
+    /// (Início + Ajustes), então o painel acompanha o delta de chrome.
+    fn toggle_settings(&mut self) -> Task<Message> {
+        let before = match self {
+            Session::Ready(tabs) => Some(tabs.chrome_total()),
+            _ => None,
+        };
+        let tasks = self.settings_mut().toggle();
+        let focus = if self.settings().open {
+            if let Some(about) = self.about_open_mut() {
+                *about = false;
+            }
+            self.close_overflow();
+            operation::focus(crate::view::settings_search_id())
+        } else {
+            Task::none()
+        };
+        if let Some(before) = before {
+            if let Session::Ready(tabs) = self {
+                tabs.sync_chrome(before);
+            }
+        }
+        let follow = match self {
+            Session::Ready(tabs) => tabs.strip_follow(),
+            _ => Task::none(),
+        };
+        Task::batch([tasks, self.schedule_work(), follow, focus])
+    }
+
+    /// Fecha Ajustes sem alternar (Esc, Sobre, leitor padrão): mantém a
+    /// decisão do chamador e acerta o chrome do painel. Devolve o trabalho do
+    /// painel, que muda de altura quando a faixa entra ou sai.
+    fn close_settings(&mut self) -> Task<Message> {
+        if !self.settings().open {
+            return Task::none();
+        }
+        let before = match self {
+            Session::Ready(tabs) => Some(tabs.chrome_total()),
+            _ => None,
+        };
+        self.settings_mut().open = false;
+        let follow = match self {
+            Session::Ready(tabs) => {
+                if let Some(before) = before {
+                    tabs.sync_chrome(before);
+                }
+                tabs.strip_follow()
+            }
+            _ => Task::none(),
+        };
+        Task::batch([self.schedule_work(), follow])
+    }
+
+    /// Ícone Início com Ajustes aberto: fecha Ajustes e mostra o Início. Na
+    /// tela vazia o Início já está atrás de Ajustes: só fecha a vista, sem
+    /// remontar o navegador (pastas, prévias e recentes ficam).
+    fn select_home_tab(&mut self) -> Task<Message> {
+        let close = self.close_settings();
+        if matches!(self, Session::Ready(_)) {
+            Task::batch([close, self.go_home()])
+        } else {
+            close
         }
     }
 
@@ -13795,28 +13878,26 @@ mod tests {
                     + crate::kiri::STATUS_HEIGHT
             );
 
-            // Com o Início por cima a faixa entra e as três linhas do leitor
-            // saem: o painel ganha a diferença.
+            // Com o Início por cima as três linhas do leitor saem: o painel
+            // ganha a diferença. A faixa mora na barra, não desconta altura.
             if let Session::Ready(tabs) = &mut session {
                 tabs.set_home(Some(EmptyState::default()));
             }
             let with_strip = crate::view::chrome_height(&session);
             assert_eq!(
                 with_strip - doc,
-                crate::view::tab_strip_height()
-                    - (crate::view::command_row_height()
-                        + crate::kiri::PROGRESS_HEIGHT
-                        + crate::kiri::STATUS_HEIGHT)
+                -(crate::view::command_row_height()
+                    + crate::kiri::PROGRESS_HEIGHT
+                    + crate::kiri::STATUS_HEIGHT)
             );
         });
     }
 
-    /// A faixa de abas tira altura do painel quando aparece, e ela aparece por
-    /// contagem (2+ documentos) ou pelo Início por cima. As duas vias passam
-    /// pelo mesmo ajuste, senão a página fica com a altura da faixa a mais
-    /// que a moldura.
+    /// A faixa de abas mora na barra: aparece por contagem (2+ documentos) ou
+    /// pelo Início por cima, sem tirar altura do painel. O que muda o painel é
+    /// o Início, que esconde as linhas do leitor.
     #[test]
-    fn strip_height_follows_the_home_overlay() {
+    fn home_overlay_hides_reader_rows_not_strip() {
         isolated(|| {
             let Some(first) = sample_ready() else {
                 return;
@@ -13824,7 +13905,6 @@ mod tests {
             let Some(second) = sample_ready() else {
                 return;
             };
-            let strip = crate::view::tab_strip_height();
             let mut tabs = Tabs::single(first);
             tabs.set_viewport(Viewport {
                 width: 800.0,
@@ -13832,14 +13912,11 @@ mod tests {
             });
             assert!(!tabs.strip_visible(), "um documento só não tem faixa");
 
-            // O Início por cima troca as linhas do leitor (comando, progresso e
-            // estado) pela faixa: o painel ganha a diferença, não a faixa
-            // inteira. A relação é a mesma de antes, com as linhas novas.
             tabs.set_home(Some(EmptyState::default()));
             assert!(tabs.strip_visible(), "o Início abre a faixa");
             assert_eq!(
                 tabs.active().viewport.height,
-                600.0 - strip
+                600.0
                     + crate::view::command_row_height()
                     + crate::kiri::PROGRESS_HEIGHT
                     + crate::kiri::STATUS_HEIGHT
@@ -13851,7 +13928,7 @@ mod tests {
 
             tabs.push(second);
             assert!(tabs.strip_visible(), "duas abas têm faixa");
-            assert_eq!(tabs.active().viewport.height, 600.0 - strip);
+            assert_eq!(tabs.active().viewport.height, 600.0);
         });
     }
 
@@ -16284,17 +16361,12 @@ mod tests {
     /// O ganho de altura útil do modo foco, medido do chrome da plataforma
     /// corrente: barra, comandos, progresso, respiro e barra de estado, menos
     /// o respiro dos semáforos que o macOS mantém para arrastar a janela.
-    fn focus_gain(strip: bool) -> f32 {
+    fn focus_gain() -> f32 {
         crate::view::bar_height()
             + crate::view::command_row_height()
             + crate::kiri::PROGRESS_HEIGHT
             + crate::kiri::CHROME_GAP
             + crate::kiri::STATUS_HEIGHT
-            + if strip {
-                crate::view::tab_strip_height()
-            } else {
-                0.0
-            }
             - crate::view::focus_top_inset()
     }
 
@@ -16316,7 +16388,7 @@ mod tests {
             let focus_chrome = crate::view::chrome_height(&session);
             assert_eq!(
                 normal_chrome - focus_chrome,
-                focus_gain(false),
+                focus_gain(),
                 "a altura cedida é a soma do chrome que saiu"
             );
             assert_eq!(pane_height(&session), window - focus_chrome);
@@ -16666,8 +16738,8 @@ mod tests {
             apply(&mut session, Message::ToggleFocusMode);
             assert_eq!(
                 normal_chrome - crate::view::chrome_height(&session),
-                focus_gain(true),
-                "a faixa de abas também cede a altura"
+                focus_gain(),
+                "a barra com a faixa também cede a altura"
             );
             let Session::Ready(tabs) = &session else {
                 panic!("sem abas")
@@ -16679,10 +16751,7 @@ mod tests {
             );
 
             apply(&mut session, Message::CycleTab(1));
-            assert_eq!(
-                active_ready(&session).viewport.height,
-                600.0 + focus_gain(true)
-            );
+            assert_eq!(active_ready(&session).viewport.height, 600.0 + focus_gain());
             assert!(focus_on(&session), "trocar de aba não devolve o chrome");
             apply(&mut session, Message::RotateView);
             assert!(focus_on(&session), "girar a vista não devolve o chrome");
@@ -17868,6 +17937,124 @@ mod tests {
         );
     }
 
+    #[test]
+    fn home_icon_closes_settings_on_empty_window() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::ToggleSettings);
+        assert!(crate::tab_model::strip_visible(&session));
+        apply(&mut session, Message::GoHome);
+        assert!(!session.settings().open);
+        assert!(matches!(session, Session::Empty(_)));
+    }
+
+    #[test]
+    fn home_icon_closes_settings_and_shows_home_over_tabs() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::GoHome);
+        assert!(!session.settings().open);
+        let Session::Ready(tabs) = &session else {
+            panic!("the document tab keeps the window");
+        };
+        assert!(tabs.home().is_some());
+        assert_eq!(tabs.len(), 1);
+    }
+
+    #[test]
+    fn settings_tab_opens_settings_when_closed() {
+        let mut session = Session::empty();
+        apply(&mut session, Message::SelectSettingsTab);
+        assert!(session.settings().open);
+        apply(&mut session, Message::SelectSettingsTab);
+        assert!(session.settings().open);
+    }
+
+    #[test]
+    fn document_tab_while_settings_open_closes_settings() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleSettings);
+        assert!(crate::tab_model::strip_visible(&session));
+        let active: Vec<_> = crate::tab_model::entries(&session)
+            .into_iter()
+            .filter(|entry| entry.active)
+            .map(|entry| entry.key)
+            .collect();
+        assert_eq!(active, vec![crate::tab_model::TabKey::Settings]);
+        apply(&mut session, Message::SelectTab(0));
+        assert!(!session.settings().open);
+        let Session::Ready(tabs) = &session else {
+            panic!("the document tab keeps the window");
+        };
+        assert_eq!(tabs.active_index(), 0);
+    }
+
+    #[test]
+    fn close_shortcut_while_settings_open_closes_settings() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::CloseTabActive);
+        assert!(!session.settings().open);
+        let Session::Ready(tabs) = &session else {
+            panic!("the document stays open");
+        };
+        assert_eq!(tabs.len(), 1);
+    }
+
+    #[test]
+    fn close_tab_while_settings_open_keeps_settings() {
+        let Some(first) = sample_ready() else {
+            return;
+        };
+        let Some(second) = sample_ready() else {
+            return;
+        };
+        let mut tabs = Tabs::single(first);
+        tabs.push(second);
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::CloseTab(0));
+        let Session::Ready(tabs) = &session else {
+            panic!("settings keeps the window");
+        };
+        assert!(tabs.settings.open);
+        assert_eq!(tabs.len(), 1);
+    }
+
+    #[test]
+    fn close_last_tab_while_settings_open_keeps_settings_and_width() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleSettings);
+        apply(
+            &mut session,
+            Message::WindowMetrics {
+                width: 1440.0,
+                height: 900.0,
+                id: window::Id::unique(),
+            },
+        );
+        apply(&mut session, Message::CloseTab(0));
+        let Session::Empty(empty) = &session else {
+            panic!("fechou a última aba");
+        };
+        assert!(empty.settings.open, "Ajustes continua ativo na tela vazia");
+        assert_eq!(
+            empty.window_width, 1440.0,
+            "a faixa usa a largura da janela"
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn set_default_reader_on_home_opens_about_and_closes_settings() {
@@ -18889,7 +19076,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_modal_blocks_keyboard_document_commands_and_tab_clicks() {
+    fn settings_modal_blocks_keyboard_document_commands() {
         let first = sample_ready().expect("settings regression requires fixture and Pdfium");
         let second = sample_ready().expect("second fixture must load");
         let mut tabs = Tabs::single(first);
@@ -18916,15 +19103,12 @@ mod tests {
             (Key::Character("s".into()), cmd),
             (Key::Character("o".into()), cmd),
             (Key::Character("k".into()), cmd),
-            (Key::Character("w".into()), cmd),
             (Key::Character("c".into()), cmd | keyboard::Modifiers::SHIFT),
         ] {
             let message = keyboard_message(key, modifiers, event::Status::Ignored)
                 .expect("shortcut must map to a real document command");
             apply(&mut session, message);
         }
-        apply(&mut session, Message::SelectTab(1));
-        apply(&mut session, Message::CloseTab(0));
         let Session::Ready(tabs) = &session else {
             panic!("settings must not close the document");
         };
@@ -30367,8 +30551,10 @@ mod tests {
                 },
             );
 
-            // A vista interna da janela de 1440, e o offset que o `reveal` pede
-            // para a ativa a partir de onde a faixa está agora.
+            // A vista interna da faixa no centro da barra (não a janela toda:
+            // Início/Abrir e busca/⋯ ocupam as pontas), e o offset que o
+            // `reveal` pede para a ativa a partir de onde a faixa está agora.
+            let tokens = crate::kiri::Tokens::for_theme(Theme::Dark, Lang::Pt);
             let expected = |session: &Session, view: f32| {
                 let tabs = tabs_ref(session);
                 let widths = crate::view::tab_widths(tabs);
@@ -30392,7 +30578,11 @@ mod tests {
             // Começa na primeira aba, com a faixa em zero (senão o `SelectTab(19)`
             // seguinte seria no-op e não provaria nada).
             apply(&mut session, Message::SelectTab(0));
-            let view = crate::view::strip_available(1440.0);
+            let view = crate::view::strip_view_width(tabs_ref(&session), tokens);
+            assert!(
+                view < crate::view::strip_available(1440.0),
+                "a faixa divide a barra com as pontas: {view} não pode ser a janela toda"
+            );
             assert_eq!(tabs_ref(&session).strip_offset(), 0.0, "primeira aba");
 
             // Trocar para a última de 20: a faixa anda e a ativa fica inteira.
@@ -30400,6 +30590,16 @@ mod tests {
             let scrolled = tabs_ref(&session).strip_offset();
             assert!(scrolled > 0.0, "20 abas teriam de fazer a faixa rolar");
             settled(&session, view, "trocar");
+            let widths = crate::view::tab_widths(tabs_ref(&session));
+            let active = tabs_ref(&session).active_index();
+            let gap = crate::ui::tab_strip::spec(crate::kiri::Metrics::current()).gap;
+            let left = widths[..active].iter().sum::<f32>() + gap * active as f32;
+            assert!(
+                left >= scrolled && left + widths[active] <= scrolled + view,
+                "a ativa tem de caber inteira na vista da barra: {left}..{} fora de {scrolled}..{}",
+                left + widths[active],
+                scrolled + view
+            );
 
             // Fechar a aba que estava à esquerda dela.
             let before = tabs_ref(&session).strip_offset();
@@ -30421,7 +30621,7 @@ mod tests {
                     id: window::Id::unique(),
                 },
             );
-            let narrow = crate::view::strip_available(900.0);
+            let narrow = crate::view::strip_view_width(tabs_ref(&session), tokens);
             settled(&session, narrow, "redimensionar");
 
             // Abrir um documento: a aba nova entra no fim e a faixa vai atrás.
@@ -30430,6 +30630,57 @@ mod tests {
             assert_eq!(tabs_ref(&session).len(), opened + 1);
             settled(&session, narrow, "abrir");
         });
+    }
+
+    #[test]
+    fn strip_follow_ignores_the_document_under_home() {
+        let Some(base) = sample_ready() else {
+            return;
+        };
+        let named = |n: usize| {
+            let mut ready = base.clone();
+            ready.source = OpenSource::Path(std::path::PathBuf::from(format!("doc-{n:02}.pdf")));
+            ready
+        };
+        let mut tabs = Tabs::single(named(1));
+        for n in 2..=20 {
+            tabs.push(named(n));
+        }
+        let mut session = Session::Ready(tabs);
+        apply(
+            &mut session,
+            Message::WindowMetrics {
+                width: 1440.0,
+                height: 900.0,
+                id: window::Id::unique(),
+            },
+        );
+        apply(&mut session, Message::SelectTab(19));
+        assert!(
+            tabs_ref(&session).strip_offset() > 0.0,
+            "a última aba rolou"
+        );
+        apply(&mut session, Message::GoHome);
+        {
+            let Session::Ready(tabs) = &mut session else {
+                panic!("o Início fica por cima das abas");
+            };
+            assert!(tabs.home().is_some());
+            tabs.strip_offset = 0.0;
+        }
+        apply(
+            &mut session,
+            Message::WindowMetrics {
+                width: 1000.0,
+                height: 900.0,
+                id: window::Id::unique(),
+            },
+        );
+        assert_eq!(
+            tabs_ref(&session).strip_offset(),
+            0.0,
+            "sem aba ativa por cima do Início, a faixa não rola para um documento escondido"
+        );
     }
 
     #[test]

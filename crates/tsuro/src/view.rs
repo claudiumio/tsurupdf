@@ -128,9 +128,9 @@ fn tool_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 }
 
 /// As linhas do chrome que dependem do estado, não da plataforma. `above` fica
-/// entre a barra e o painel (comando, progresso, faixa de abas); `below` fica
-/// sob o painel (barra de estado). Separadas porque o painel começa depois de
-/// `above` e a janela desconta `above + below`: uma conta para cada pergunta.
+/// entre a barra e o painel (comando e progresso); `below` fica sob o painel
+/// (barra de estado). Separadas porque o painel começa depois de `above` e a
+/// janela desconta `above + below`: uma conta para cada pergunta.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct ChromeRows {
     pub above: f32,
@@ -150,27 +150,26 @@ impl ChromeRows {
 ///
 /// `reader` é "documento na frente sem o Início por cima": é o que liga as
 /// linhas do leitor, não só o progresso.
-fn panel_top(reader: bool, strip: bool) -> f32 {
-    frame_top() + bar_height() + chrome_rows(reader, strip).above + kiri::CHROME_GAP
+fn panel_top(reader: bool) -> f32 {
+    frame_top() + bar_height() + chrome_rows(reader).above + kiri::CHROME_GAP
 }
 
 /// As linhas do chrome que dependem do estado: as do leitor (comando e estado,
-/// só com documento na frente), o progresso e a faixa de abas (quando ela
-/// aparece). Quem guarda a altura do painel ajusta por esta diferença quando
-/// elas entram ou saem sem resize.
+/// só com documento na frente) e o progresso. Quem guarda a altura do painel
+/// ajusta por esta diferença quando elas entram ou saem sem resize.
 ///
 /// Esta é a única aritmética das alturas de chrome variáveis: `panel_top` e
-/// `chrome_height` saem daqui, e ninguém soma uma faixa à mão.
-pub(crate) fn chrome_rows(reader: bool, strip: bool) -> ChromeRows {
-    let strip_rows = if strip { tab_strip_height() } else { 0.0 };
+/// `chrome_height` saem daqui, e ninguém soma uma linha à mão. A faixa de abas
+/// mora na barra do topo, então não entra na conta.
+pub(crate) fn chrome_rows(reader: bool) -> ChromeRows {
     if !reader {
         return ChromeRows {
-            above: strip_rows,
+            above: 0.0,
             below: 0.0,
         };
     }
     ChromeRows {
-        above: command_row_height() + kiri::PROGRESS_HEIGHT + strip_rows,
+        above: command_row_height() + kiri::PROGRESS_HEIGHT,
         below: kiri::STATUS_HEIGHT,
     }
 }
@@ -233,19 +232,18 @@ pub(crate) fn tabs_chrome_height(tabs: &Tabs) -> f32 {
         return frame_top() + focus_rows(tabs.active()).height() + ROOT_PAD;
     }
     let reader = tabs.home().is_none();
-    let strip = tabs.strip_visible();
-    panel_top(reader, strip) + chrome_rows(reader, strip).below + ROOT_PAD
+    panel_top(reader) + chrome_rows(reader).below + ROOT_PAD
 }
 
-/// Altura do chrome de uma janela com documento na frente, com ou sem faixa de
-/// abas e no modo foco pedido: o mesmo número que `chrome_height` devolve
-/// depois da troca. O modo foco tira a barra e o respiro junto com as linhas,
-/// então quem alterna precisa do total, não só de `chrome_rows`.
-pub(crate) fn reader_chrome_height(ready: &Ready, strip: bool, focus: bool) -> f32 {
+/// Altura do chrome de uma janela com documento na frente e no modo foco
+/// pedido: o mesmo número que `chrome_height` devolve depois da troca. O modo
+/// foco tira a barra e o respiro junto com as linhas, então quem alterna
+/// precisa do total, não só de `chrome_rows`.
+pub(crate) fn reader_chrome_height(ready: &Ready, focus: bool) -> f32 {
     if focus {
         return frame_top() + focus_rows(ready).height() + ROOT_PAD;
     }
-    panel_top(true, strip) + chrome_rows(true, strip).below + ROOT_PAD
+    panel_top(true) + chrome_rows(true).below + ROOT_PAD
 }
 
 /// Altura do chrome, para o estado atual da sessão: as linhas acima do painel,
@@ -256,7 +254,7 @@ pub fn chrome_height(session: &Session) -> f32 {
         return tabs_chrome_height(tabs);
     }
     // Carregando ou com erro não há linha de leitor: só a barra e a moldura.
-    panel_top(false, false) + ROOT_PAD
+    panel_top(false) + ROOT_PAD
 }
 
 /// Altura da faixa de abas (issue #40), reservada só com 2+ documentos.
@@ -351,12 +349,6 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
             col = col.push(command_row(tabs, t));
             col = col.push(progress(tabs, t));
         }
-        // Faixa de abas (issue #40): com um documento só a janela é a de
-        // sempre — sem faixa nenhuma. Com o Início por cima, a faixa é o
-        // caminho de volta (mesmo com uma aba).
-        if !focus && tabs.strip_visible() {
-            col = col.push(tab_strip(tabs, t));
-        }
     }
     // Respiro entre o chrome e o painel: a página não encosta no progresso.
     if !focus {
@@ -401,8 +393,8 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
         // No modo foco a vista começa onde o painel começa: no respiro dos
         // semáforos, não abaixo de um chrome que não está na tela.
         Session::Ready(tabs) if tabs.focus_hides_chrome() => frame_top() + focus_top_inset(),
-        Session::Ready(tabs) => panel_top(tabs.home().is_none(), tabs.strip_visible()),
-        _ => panel_top(false, false),
+        Session::Ready(tabs) => panel_top(tabs.home().is_none()),
+        _ => panel_top(false),
     };
     // Tela vazia: `stack![janela, camada]` sempre, pelo mesmo motivo abaixo
     // (abrir a paleta não pode zerar a rolagem da grade).
@@ -491,7 +483,7 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     // chrome em si. A faixa fica acima da barra para o `Stack` não tirar o
     // hover dela quando o ponteiro está num botão da barra — a barra continua
     // recebendo o ponteiro, que é o que mantém os botões vivos.
-    let focus_zone_layer = if focus { focus_zone(tabs) } else { empty() };
+    let focus_zone_layer = if focus { focus_zone() } else { empty() };
     let focus_bar_layer = if focus && tabs.focus_bar() {
         focus_bar(session, tabs, t)
     } else {
@@ -558,9 +550,9 @@ fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 }
 
 /// Coluna do chrome que volta no modo foco: o respiro dos semáforos, a barra,
-/// a faixa de comandos, o progresso, a faixa de abas e o respiro do painel.
-/// Uma expressão só, usada pela barra e pela altura dela — duas cópias foi o
-/// que desalinhou o `41d9772`.
+/// a faixa de comandos, o progresso e o respiro do painel. Uma expressão só,
+/// usada pela barra e pela altura dela — duas cópias foi o que desalinhou o
+/// `41d9772`.
 fn focus_bar_column<'a>(
     session: &'a Session,
     tabs: &'a Tabs,
@@ -571,33 +563,26 @@ fn focus_bar_column<'a>(
     col = col.push(topbar(session, t));
     col = col.push(command_row(tabs, t));
     col = col.push(progress(tabs, t));
-    if tabs.strip_visible() {
-        col = col.push(tab_strip(tabs, t));
-    }
     col.push(Space::new().height(Length::Fixed(kiri::CHROME_GAP)))
 }
 
 /// Altura do chrome que volta no modo foco — o que `focus_bar` desenha, com a
 /// moldura da janela incluída. É também a faixa do topo que devolve o chrome,
 /// então o ponteiro não precisa de pontaria: mesma moldura, mesma barra.
-fn focus_bar_height(tabs: &Tabs) -> f32 {
-    frame_top()
-        + focus_top_inset()
-        + bar_height()
-        + chrome_rows(true, tabs.strip_visible()).above
-        + kiri::CHROME_GAP
+fn focus_bar_height() -> f32 {
+    frame_top() + focus_top_inset() + bar_height() + chrome_rows(true).above + kiri::CHROME_GAP
 }
 
 /// Faixa invisível do modo foco (issue #153): o ponteiro que chega ao topo da
 /// janela devolve o chrome e o que sai o esconde. Um `mouse_area` com só
 /// `on_enter`/`on_exit` — nenhuma mensagem por pixel, e o clique atravessa
 /// para a página, então selecionar texto no alto continua funcionando.
-fn focus_zone(tabs: &Tabs) -> Element<'_, Message> {
+fn focus_zone() -> Element<'static, Message> {
     container(
         mouse_area(
             container(Space::new().width(Length::Fill).height(Length::Fill))
                 .width(Length::Fill)
-                .height(Length::Fixed(focus_bar_height(tabs))),
+                .height(Length::Fixed(focus_bar_height())),
         )
         .on_enter(Message::FocusBar(true))
         .on_exit(Message::FocusBar(false)),
@@ -1764,6 +1749,100 @@ fn centered_lead(
     natural.min(spare.max(0.0)).max(0.0)
 }
 
+/// Medidas da faixa de abas centrada na barra: largura externa (com o respiro
+/// das pontas), interna (o que a rolagem enxerga) e o deslocamento do eixo.
+struct StripPlacement {
+    outer: f32,
+    inner: f32,
+    shift: f32,
+}
+
+fn strip_placement(
+    window: f32,
+    frame: (f32, f32),
+    lead_w: f32,
+    trail_w: f32,
+    widths: &[f32],
+    gap: f32,
+) -> StripPlacement {
+    let side_pad = crate::ui::tab_strip::spec(kiri::Metrics::current()).side_pad;
+    let content = crate::ui::tab_strip::content_width(widths);
+    let max_outer = (window - frame.0 - frame.1 - lead_w - trail_w - 2.0 * gap).max(0.0);
+    let outer = (content + 2.0 * side_pad).min(max_outer);
+    let shift = centered_lead(window, frame, lead_w + gap, outer, trail_w, gap);
+    let inner = (outer - 2.0 * side_pad).max(0.0);
+    StripPlacement {
+        outer,
+        inner,
+        shift,
+    }
+}
+
+/// As pontas que a barra reserva: esquerda (Início/Abrir), direita
+/// (busca/⋯) e o vão entre elas e a faixa. Início por cima das abas tem
+/// outra ponta esquerda (só Abrir) e um vão de 4px.
+fn strip_ends(tabs: &Tabs, t: Tokens) -> ((f32, f32), f32, f32, f32) {
+    let metrics = kiri::Metrics::current();
+    let (bar_left, bar_right) = bar_pad(metrics);
+    let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
+    let badge_w = update_badge_width(t, &tabs.settings.update);
+    if tabs.home().is_none() {
+        let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
+        let search_w = 20.0 + 150.0 + 16.0 + 20.0;
+        let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
+        (frame, lead_w, trail_w, TAB_CENTER_GAP)
+    } else {
+        let gap = 4.0;
+        let lead_w = metrics.button;
+        let trail_w = metrics.button + if badge_w > 0.0 { gap + badge_w } else { 0.0 };
+        (frame, lead_w, trail_w, gap)
+    }
+}
+
+/// Entradas e geometria da faixa dentro da barra: o mesmo cálculo desenha
+/// e rola, então o strip_follow nunca mede uma largura diferente da tela.
+fn tabs_strip_layout(tabs: &Tabs, t: Tokens) -> (Vec<crate::tab_model::TabEntry>, StripPlacement) {
+    let entries = crate::tab_model::ready_entries(tabs);
+    let widths: Vec<f32> = entries.iter().map(tab_entry_width).collect();
+    let (frame, lead_w, trail_w, gap) = strip_ends(tabs, t);
+    let placement = strip_placement(
+        tabs.active().viewport().width,
+        frame,
+        lead_w,
+        trail_w,
+        &widths,
+        gap,
+    );
+    (entries, placement)
+}
+
+/// Largura interna (visível, sem o respiro das pontas) que a faixa tem na
+/// barra para rolar a aba ativa.
+pub(crate) fn strip_view_width(tabs: &Tabs, t: Tokens) -> f32 {
+    tabs_strip_layout(tabs, t).1.inner
+}
+
+/// A faixa como camada no centro da barra, depois do que fica à esquerda.
+fn centered_strip_layer<'a>(
+    entries: &[crate::tab_model::TabEntry],
+    offset: f32,
+    placement: StripPlacement,
+    lead_w: f32,
+    gap: f32,
+    t: Tokens,
+) -> Element<'a, Message> {
+    container(row![
+        Space::new().width(Length::Fixed(lead_w + gap + placement.shift)),
+        container(tab_strip_of(entries, placement.inner, offset, t))
+            .width(Length::Fixed(placement.outer))
+            .height(Length::Shrink),
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let center = row(command_row_left(ready, t))
         .spacing(COMMAND_GROUP_GAP)
@@ -2196,18 +2275,35 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
             trail_w,
             TAB_CENTER_GAP,
         );
-        let bar: Element<'_, Message> = stack![
-            container(row![lead, drag_band(), trail])
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_y(Alignment::Center),
+        // Centro da barra: a faixa de abas quando ela aparece (2+ documentos,
+        // Início ou Ajustes) e a pílula do documento só quando há um documento
+        // só. As duas ocupam o mesmo eixo, entre o início e o fim.
+        let center: Element<'_, Message> = if ready.strip_visible() {
+            let (entries, placement) = tabs_strip_layout(ready, t);
+            centered_strip_layer(
+                &entries,
+                ready.strip_offset(),
+                placement,
+                lead_w,
+                TAB_CENTER_GAP,
+                t,
+            )
+        } else {
             container(row![
                 Space::new().width(Length::Fixed(lead_w + TAB_CENTER_GAP + shift)),
                 doc_pill
             ])
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .into()
+        };
+        let bar: Element<'_, Message> = stack![
+            container(row![lead, drag_band(), trail])
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            center,
         ]
         .into();
         let _ = unified;
@@ -2229,7 +2325,38 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         }
         items.push(settings_button(t, session.settings().open));
     }
-    toolbar_frame(t, row(items).spacing(4).align_y(Alignment::Center).into())
+    let base: Element<'_, Message> = container(row(items).spacing(4).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .into();
+    if !crate::tab_model::strip_visible(session) {
+        return toolbar_frame(t, base);
+    }
+    if let Session::Ready(tabs) = session {
+        let (entries, placement) = tabs_strip_layout(tabs, t);
+        let (_, lead_w, _, gap) = strip_ends(tabs, t);
+        let overlay =
+            centered_strip_layer(&entries, tabs.strip_offset(), placement, lead_w, gap, t);
+        return toolbar_frame(t, stack![base, overlay].into());
+    }
+    let entries = crate::tab_model::entries(session);
+    let widths: Vec<f32> = entries.iter().map(tab_entry_width).collect();
+    let offset = 0.0;
+    let window = match session {
+        Session::Empty(empty) if empty.window_width > 0.0 => empty.window_width,
+        _ => MIN_WINDOW_WIDTH,
+    };
+    let metrics = kiri::Metrics::current();
+    let (bar_left, bar_right) = bar_pad(metrics);
+    let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
+    let gap = 4.0;
+    let lead_w = metrics.button;
+    let badge_w = update_badge_width(t, &session.settings().update);
+    let trail_w = metrics.button + if badge_w > 0.0 { gap + badge_w } else { 0.0 };
+    let placement = strip_placement(window, frame, lead_w, trail_w, &widths, gap);
+    let overlay = centered_strip_layer(&entries, offset, placement, lead_w, gap, t);
+    toolbar_frame(t, stack![base, overlay].into())
 }
 
 /// Camada do menu ⋯: fundo fecha ao clicar, menu no canto.
@@ -2242,7 +2369,7 @@ fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
             ..container::Style::default()
         });
     // Abaixo do chrome inteiro: barra, progresso e faixa de abas quando há.
-    let top = panel_top(tabs.home().is_none(), tabs.strip_visible());
+    let top = panel_top(tabs.home().is_none());
     let card = container(overflow_menu(tabs, t))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2287,7 +2414,7 @@ fn overflow_menu(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
     // Teto com a janela: 600 cobre o menu cheio (561 medidos com os recentes
     // abertos), mas numa janela mais baixa o cartão encolhe até a margem em
     // vez de passar da borda.
-    let top = panel_top(tabs.home().is_none(), tabs.strip_visible());
+    let top = panel_top(tabs.home().is_none());
     let max_h = (tabs.viewport().height - top - MENU_BOTTOM_MARGIN).clamp(1.0, MENU_MAX_H);
     container(scrollable(items))
         .width(Length::Fixed(300.0))
@@ -5970,50 +6097,79 @@ fn disk_stale_row(ready: &Ready, t: Tokens) -> Element<'static, Message> {
     .into()
 }
 
-/// Faixa de abas sob a toolbar (issue #40, spec §5): a tira e as medidas moram
-/// em `ui::tab_strip`, a pílula em `ui::tab`. Aqui ficam só o estado das abas e
-/// as mensagens. Só existe com 2+ abas ou com o Início por cima delas.
-fn tab_strip(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
+/// Tira pura sobre a lista de abas: uma pílula por entrada, na mesma função
+/// para documento e Ajustes.
+fn tab_strip_of<'a>(
+    entries: &[crate::tab_model::TabEntry],
+    available: f32,
+    offset: f32,
+    t: Tokens,
+) -> Element<'a, Message> {
     let mut line = crate::ui::tab_strip::strip(t).on_scroll(Message::TabsScrolled);
-    for (index, doc) in tabs.docs().iter().enumerate() {
-        let active = tabs.home().is_none() && index == tabs.active_index();
-        let surface = surface_of(active);
-        let label = short_name(doc.source.path());
-        let name = tip(
-            t,
-            crate::ui::tab::label_button(t, &label, surface, Message::SelectTab(index)),
-            identity_tip(doc.source.path()),
-            Position::Bottom,
-        );
-        let close = tip(
-            t,
-            button(
-                text("×")
-                    .size(kiri::text_style(kiri::TextKind::Body, false).size)
-                    .line_height(kiri::text_style(kiri::TextKind::Body, false).line_height)
-                    .color(if active { t.muted } else { t.faint }),
-            )
-            .padding(CLOSE_PAD)
-            .style(kiri::ibtn_style(t, false))
-            .on_press(Message::CloseTab(index)),
-            if cfg!(target_os = "macos") {
-                t.lang.pick("Fechar aba (Cmd+W)", "Close tab (Cmd+W)")
-            } else {
-                t.lang.pick("Fechar aba (Ctrl+W)", "Close tab (Ctrl+W)")
-            },
-            Position::Bottom,
-        );
-        line = line.push(
-            crate::ui::tab::tab(t, row![name, close].align_y(Alignment::Center))
-                .active(active)
-                .view(),
-            tab_width(&label, surface),
-        );
+    for entry in entries {
+        let (pill, width) = tab_pill(entry, t);
+        line = line.push(pill, width);
     }
-    line.view(
-        strip_available(tabs.active().viewport().width),
-        tabs.strip_offset(),
+    line.view(available, offset)
+}
+
+/// Pílula de uma aba: conteúdo (glifo ou rótulo), × quando fechável e dica. O
+/// clique e o fechar são a borda da `TabKey`, não estado da pílula.
+fn tab_pill<'a>(entry: &crate::tab_model::TabEntry, t: Tokens) -> (Element<'a, Message>, f32) {
+    let surface = surface_of(entry.active);
+    let face: Element<'a, Message> =
+        crate::ui::tab::label_button(t, &entry.label, surface, select_message(entry)).into();
+    let mut content =
+        row![tip(t, face, entry.tip.clone(), Position::Bottom)].align_y(Alignment::Center);
+    if let Some(message) = close_message(entry.key) {
+        content = content.push(tip(
+            t,
+            tab_close_button(t, entry.active, message),
+            close_tip(t),
+            Position::Bottom,
+        ));
+    }
+    let pill = crate::ui::tab::tab(t, content).active(entry.active).view();
+    (pill, tab_entry_width(entry))
+}
+
+/// Ação de selecionar uma aba: a borda da `TabKey`.
+fn select_message(entry: &crate::tab_model::TabEntry) -> Message {
+    match entry.key {
+        crate::tab_model::TabKey::Document(index) => Message::SelectTab(index),
+        crate::tab_model::TabKey::Settings => Message::SelectSettingsTab,
+    }
+}
+
+/// Ação de fechar a aba, quando ela fecha: documentos e Ajustes têm ×.
+fn close_message(key: crate::tab_model::TabKey) -> Option<Message> {
+    match key {
+        crate::tab_model::TabKey::Document(index) => Some(Message::CloseTab(index)),
+        crate::tab_model::TabKey::Settings => Some(Message::ToggleSettings),
+    }
+}
+
+fn close_tip(t: Tokens) -> String {
+    if cfg!(target_os = "macos") {
+        t.lang.pick("Fechar aba (Cmd+W)", "Close tab (Cmd+W)")
+    } else {
+        t.lang.pick("Fechar aba (Ctrl+W)", "Close tab (Ctrl+W)")
+    }
+    .into()
+}
+
+/// × de uma pílula da faixa: o mesmo botão para documento e Ajustes.
+fn tab_close_button<'a>(t: Tokens, active: bool, message: Message) -> Element<'a, Message> {
+    button(
+        text("×")
+            .size(kiri::text_style(kiri::TextKind::Body, false).size)
+            .line_height(kiri::text_style(kiri::TextKind::Body, false).line_height)
+            .color(if active { t.muted } else { t.faint }),
     )
+    .padding(CLOSE_PAD)
+    .style(kiri::ibtn_style(t, false))
+    .on_press(message)
+    .into()
 }
 
 /// Papel da pílula: a aba ativa (e só ela) leva a superfície e o peso 600.
@@ -6033,35 +6189,34 @@ const CLOSE_PAD: Padding = Padding {
     left: 6.0,
 };
 
-/// Largura em que a pílula da faixa é desenhada: rótulo cortado e medido no
-/// peso do papel, o × e o inset da pílula, lido do mesmo `spec` que a desenha.
-/// É o número que a faixa soma para centrar e para saber onde cada aba começa —
-/// medir diferente do que se desenha desalinha clique e rolagem (TSUR-138/T1).
-fn tab_width(name: &str, surface: crate::ui::tab::Surface) -> f32 {
-    let glyph = kiri::text_style(kiri::TextKind::Body, false).size;
-    let label = crate::ui::tab::label_width(&crate::ui::tab::fit_label(name, surface), surface);
-    let close = crate::fit::width_px_at("×", glyph, crate::fit::Weight::Regular);
+/// Largura em que a pílula da faixa é desenhada: conteúdo (rótulo cortado no
+/// peso do papel), o × quando há e o inset da pílula, lido do mesmo
+/// `spec` que a desenha. É o número que a faixa soma para centrar e para saber
+/// onde cada aba começa — medir diferente do que se desenha desalinha clique e
+/// rolagem (TSUR-138/T1).
+fn tab_entry_width(entry: &crate::tab_model::TabEntry) -> f32 {
+    let surface = surface_of(entry.active);
+    let label =
+        crate::ui::tab::label_width(&crate::ui::tab::fit_label(&entry.label, surface), surface);
+    let content = label + crate::ui::tab::LABEL_PAD.left + crate::ui::tab::LABEL_PAD.right;
+    let close = if entry.closable {
+        let glyph = kiri::text_style(kiri::TextKind::Body, false).size;
+        crate::fit::width_px_at("×", glyph, crate::fit::Weight::Regular)
+            + CLOSE_PAD.left
+            + CLOSE_PAD.right
+    } else {
+        0.0
+    };
     let inset = crate::ui::tab::spec(crate::ui::tab::Placement::Strip).pad;
-    label
-        + crate::ui::tab::LABEL_PAD.left
-        + crate::ui::tab::LABEL_PAD.right
-        + close
-        + CLOSE_PAD.left
-        + CLOSE_PAD.right
-        + inset.left
-        + inset.right
+    content + close + inset.left + inset.right
 }
 
 /// Larguras das pílulas da faixa na ordem das abas: a mesma conta do desenho,
 /// sem passar pela vista (a rolagem da aba ativa é decidida no `session`).
 pub(crate) fn tab_widths(tabs: &Tabs) -> Vec<f32> {
-    tabs.docs()
+    crate::tab_model::ready_entries(tabs)
         .iter()
-        .enumerate()
-        .map(|(index, doc)| {
-            let active = tabs.home().is_none() && index == tabs.active_index();
-            tab_width(&short_name(doc.source.path()), surface_of(active))
-        })
+        .map(tab_entry_width)
         .collect()
 }
 
@@ -6077,9 +6232,7 @@ pub(crate) fn strip_available(window_width: f32) -> f32 {
 /// da pílula, então uma aba de glifas largas não estica a faixa). O fim — onde
 /// moram o `.pdf` e a versão — continua legível pela elipse no meio (CLA-73).
 fn short_name(path: &std::path::Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
+    crate::tab_model::doc_name(path)
 }
 
 /// Painel de navegação (spec §5): cabeçalho de seção 11/14 w700 `label_3`,
@@ -7856,7 +8009,7 @@ mod tests {
             metrics.platform
         );
         assert_eq!(crate::kiri::STATUS_HEIGHT, 24.0);
-        let reader = chrome_rows(true, false);
+        let reader = chrome_rows(true);
         assert_eq!(
             reader.above,
             command_row_height() + crate::kiri::PROGRESS_HEIGHT
@@ -7866,14 +8019,11 @@ mod tests {
             reader.height(),
             command_row_height() + crate::kiri::PROGRESS_HEIGHT + crate::kiri::STATUS_HEIGHT
         );
-        // Sem documento (Início, carregando, erro) nenhuma das duas aparece.
-        let bare = chrome_rows(false, false);
+        // Sem documento (Início, carregando, erro) nenhuma das duas aparece;
+        // a faixa de abas mora na barra e não soma linha nenhuma.
+        let bare = chrome_rows(false);
         assert_eq!((bare.above, bare.below), (0.0, 0.0));
         assert_eq!(bare.height(), 0.0);
-        // O Início por cima das abas soma só a faixa de abas.
-        let home = chrome_rows(false, true);
-        assert_eq!(home.above, crate::view::tab_strip_height());
-        assert_eq!(home.below, 0.0, "o Início não ganha barra de estado");
     }
 
     #[test]
