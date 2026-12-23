@@ -783,8 +783,8 @@ fn channel_hint(t: Tokens, blocked: bool) -> &'static str {
         )
     } else {
         t.lang.pick(
-            "Estável: releases; Nightly: builds.",
-            "Stable: releases; Nightly: main.",
+            "Estável: releases; trocar instala.",
+            "Stable: releases; switching installs.",
         )
     }
 }
@@ -8268,14 +8268,14 @@ mod tests {
             (
                 Lang::Pt,
                 "Canal",
-                "Estável: releases; Nightly: builds.",
+                "Estável: releases; trocar instala.",
                 "Aguarde a instalação terminar.",
                 "Estável",
             ),
             (
                 Lang::En,
                 "Channel",
-                "Stable: releases; Nightly: main.",
+                "Stable: releases; switching installs.",
                 "Wait for the install to finish.",
                 "Stable",
             ),

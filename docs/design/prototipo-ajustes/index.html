@@ -1164,6 +1164,8 @@ stage.addEventListener('click', (e) => {
     refresh({ focusFk: 'tab-' + state.tab, resetScroll: true });
   } else if (action === 'clear-search') {
     state.query = ''; refresh({ focusFk: 'search' });
+  } else if (action === 'search') {
+    if (state.langMenuOpen) { state.langMenuOpen = false; refresh({ focusFk: 'search' }); }
   } else if (action === 'close') {
     state.closed = true; state.langMenuOpen = false; refresh();
     document.getElementById('tbSettings')?.focus();
