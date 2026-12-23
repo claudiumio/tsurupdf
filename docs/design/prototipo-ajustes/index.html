@@ -1175,10 +1175,13 @@ stage.addEventListener('click', (e) => {
 document.addEventListener('click', (e) => {
   if (!state.langMenuOpen) return;
   if (e.target.closest && e.target.closest('.lang-select')) return;
-  state.langMenuOpen = false;
-  // Clique num controle da vista: o handler do stage navega e faz o refresh;
-  // substituir o DOM aqui perderia o clique.
+  // O campo de busca fecha o menu no próprio handler, que também devolve o
+  // foco; limpar o estado aqui faria o handler pular o refresh.
   const actionEl = e.target.closest && e.target.closest('[data-action]');
+  if (actionEl && actionEl.dataset.action === 'search') return;
+  state.langMenuOpen = false;
+  // Clique noutro controle da vista: o handler do stage navega e faz o refresh;
+  // substituir o DOM aqui perderia o clique.
   if (actionEl && stage.contains(actionEl)) return;
   refresh();
 }, true);

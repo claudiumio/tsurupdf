@@ -4758,6 +4758,8 @@ fn settings_switch(t: Tokens, on: bool) -> Element<'static, Message> {
     .style(move |_| container::Style {
         background: Some(Background::Color(t.bg)),
         border: Border {
+            color: t.hairline,
+            width: 1.0,
             radius: 99.0.into(),
             ..Border::default()
         },
