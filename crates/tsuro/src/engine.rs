@@ -3033,6 +3033,47 @@ mod tests {
         );
     }
 
+    /// Nota longa com URL não pode ser truncada ao salvar/reabrir: o texto
+    /// inteiro precisa voltar do /Contents do PDF.
+    #[test]
+    fn save_copy_keeps_long_note_text_with_url() {
+        let Some(bytes) = sample_pdf_bytes() else {
+            return;
+        };
+        let Ok(engine) = PdfiumEngine::open(bytes) else {
+            return;
+        };
+        let page = PageNo::first();
+        let text = engine.page_data(page).expect("page data").text;
+        let Some(first) = text.glyphs.first().map(|g| g.quad()) else {
+            return;
+        };
+        let note_text = format!(
+            "Nota longa: {}\nSegunda linha com https://intranet.example.com/secure/records/2026/12/very-long-document-identifier-{}?{}",
+            "palavra ".repeat(38),
+            "a".repeat(120),
+            "b".repeat(60)
+        );
+        assert!(note_text.chars().count() > 430);
+        let annotations = vec![Annotation {
+            id: 1,
+            page,
+            range: TextRange { start: 0, end: 1 },
+            quads: vec![first],
+            kind: AnnotKind::Note,
+            color: crate::session::AnnotColor::Yellow,
+            text: note_text.clone(),
+            marker: None,
+        }];
+        let saved = engine.save_copy(&annotations).expect("cópia marcada");
+        engine.close();
+        drop(engine);
+        let reopened = PdfiumEngine::open(Arc::from(saved.bytes)).expect("reabrir a cópia");
+        let stored = reopened.annotations(page).expect("anotações da cópia");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].text, note_text);
+    }
+
     type MarkColor = (AnnotKind, (u8, u8, u8), Option<(u8, u8, u8)>);
 
     /// Cor de cada anotação no arquivo salvo: `(tipo, /C, /IC)` na ordem em que
