@@ -2364,8 +2364,19 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
     toolbar_frame(t, stack![base, overlay].into())
 }
 
-/// Camada do menu ⋯: fundo fecha ao clicar, menu no canto.
-fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
+/// Centro da janela, para as camadas modais que não ancoram.
+const MODAL_CENTER: (Alignment, Alignment) = (Alignment::Center, Alignment::Center);
+
+/// Camada modal: o fundo escurece e fecha no clique (`cancel`); o cartão engole
+/// o clique (`PrintNop` é no-op), então nada atravessa para o documento atrás.
+/// `align` e `padding` põem o cartão onde o componente pede — centro, canto ou
+/// ancorado num ponto da folha.
+fn modal_layer<'a>(
+    card: impl Into<Element<'a, Message>>,
+    cancel: Message,
+    align: (Alignment, Alignment),
+    padding: Padding,
+) -> Element<'a, Message> {
     let dim = container(Space::new().width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2373,20 +2384,38 @@ fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
             background: Some(Background::Color(kiri::scrim())),
             ..container::Style::default()
         });
-    // Abaixo do chrome inteiro: barra, progresso e faixa de abas quando há.
-    let top = panel_top(tabs.home().is_none());
-    let card = container(overflow_menu(tabs, t))
+    let card = container(mouse_area(card).on_press(Message::PrintNop))
         .width(Length::Fill)
         .height(Length::Fill)
-        .align_x(Alignment::End)
-        .align_y(Alignment::Start)
-        .padding(Padding {
+        .align_x(align.0)
+        .align_y(align.1)
+        .padding(padding);
+    stack![mouse_area(dim).on_press(cancel), card].into()
+}
+
+/// Modal centrado na janela — o caso comum das camadas sobre o documento.
+fn modal_centered<'a>(
+    card: impl Into<Element<'a, Message>>,
+    cancel: Message,
+) -> Element<'a, Message> {
+    modal_layer(card, cancel, MODAL_CENTER, Padding::ZERO)
+}
+
+/// Camada do menu ⋯: fundo fecha ao clicar, menu no canto.
+fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
+    // Abaixo do chrome inteiro: barra, progresso e faixa de abas quando há.
+    let top = panel_top(tabs.home().is_none());
+    modal_layer(
+        overflow_menu(tabs, t),
+        Message::ToggleOverflow,
+        (Alignment::End, Alignment::Start),
+        Padding {
             top,
             right: 8.0,
             bottom: 0.0,
             left: 0.0,
-        });
-    stack![mouse_area(dim).on_press(Message::ToggleOverflow), card].into()
+        },
+    )
 }
 
 /// Menu ⋯ (#42): a lista vem de `Ready::menu_entries`, a mesma que o teclado
@@ -2631,25 +2660,14 @@ fn print_layout(viewport: Viewport, aspect: f32, chrome_extra: f32) -> PrintLayo
 /// Modal de impressão: fundo fecha ao clicar, cartão captura sem efeito —
 /// nada atravessa para o documento atrás.
 fn print_layer<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Element<'a, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(print_card(ready, dialog, t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    let mut layer = stack![mouse_area(dim).on_press(Message::ClosePrintDialog), card];
+    let layer = modal_centered(print_card(ready, dialog, t), Message::ClosePrintDialog);
     // O aviso do temporário mora na mesma pilha do diálogo, e por cima dele:
     // a geometria do cartão de impressão não muda com o aviso aberto (#145).
     if dialog.confirm_temp_file {
-        layer = layer.push(print_temp_file_layer(t));
+        stack![layer, print_temp_file_layer(t)].into()
+    } else {
+        layer
     }
-    layer.into()
 }
 
 fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Element<'a, Message> {
@@ -2790,23 +2808,7 @@ fn print_card<'a>(ready: &'a Ready, dialog: &'a PrintDialog, t: Tokens) -> Eleme
 /// herda a proteção do documento e não tem descarte garantido, então a rota
 /// só grava depois da confirmação — mesmo padrão do aviso de assinado.
 fn print_temp_file_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(print_temp_file_card(t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    stack![
-        mouse_area(dim).on_press(Message::PrintOpenPdfCancelled),
-        card,
-    ]
-    .into()
+    modal_centered(print_temp_file_card(t), Message::PrintOpenPdfCancelled)
 }
 
 fn print_temp_file_card(t: Tokens) -> Element<'static, Message> {
@@ -3415,25 +3417,17 @@ fn note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         return Space::new().width(Length::Fill).into();
     };
     let [x, y] = ready.postit_pos([POSTIT_W, POSTIT_H]);
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(note_card(draft, t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Start)
-        .align_y(Alignment::Start)
-        .padding(Padding {
+    modal_layer(
+        note_card(draft, t),
+        Message::NoteCancel,
+        (Alignment::Start, Alignment::Start),
+        Padding {
             top: y,
             right: 0.0,
             bottom: 0.0,
             left: x,
-        });
-    stack![mouse_area(dim).on_press(Message::NoteCancel), card,].into()
+        },
+    )
 }
 
 /// Nota do marcador (#221): cartão centrado com um campo de uma linha. Mesmo
@@ -3443,21 +3437,11 @@ fn bookmark_note_layer(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let Some(draft) = ready.bookmark_note.as_ref() else {
         return Space::new().width(Length::Fill).into();
     };
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
     let page_label = ready.page_title(draft.page);
-    let card =
-        container(mouse_area(bookmark_note_card(draft, page_label, t)).on_press(Message::PrintNop))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::BookmarkNoteCancel), card,].into()
+    modal_centered(
+        bookmark_note_card(draft, page_label, t),
+        Message::BookmarkNoteCancel,
+    )
 }
 
 fn bookmark_note_card(
@@ -3728,19 +3712,7 @@ fn sticky_scroll_style(_theme: &iced::Theme, status: scrollable::Status) -> scro
 /// Cartão de recuperação (#128, `funcoes/01-marcacoes.md`): aviso modal como o
 /// de assinatura. O fundo equivale a "Decidir depois": não apaga nada.
 fn recovery_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(recovery_card(ready, t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::RecoveryLater), card,].into()
+    modal_centered(recovery_card(ready, t), Message::RecoveryLater)
 }
 
 fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
@@ -3863,19 +3835,7 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
 /// Retomada por conteúdo (#140): cópias conhecidas do mesmo PDF têm posição.
 /// Modal como o de recuperação — o documento já abriu, a escolha vem antes.
 fn position_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(position_card(ready, t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::PositionDismiss), card].into()
+    modal_centered(position_card(ready, t), Message::PositionDismiss)
 }
 
 fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
@@ -3982,37 +3942,13 @@ fn recovery_failed_row(t: Tokens) -> Element<'static, Message> {
 /// mesmo padrão do popover de nota — fundo escurece e cancela no clique,
 /// cartão engole o clique (`PrintNop` é no-op).
 fn save_warning_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(save_warning_card(ready, t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::SaveCopyCancelled), card,].into()
+    modal_centered(save_warning_card(ready, t), Message::SaveCopyCancelled)
 }
 
 /// Sobre (Ajuda → Sobre o TsuruPDF): nome, versão e missão — mesmo padrão
 /// do aviso de assinado (fundo fecha, cartão engole o clique).
 fn about_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(about_card(t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::ToggleAbout), card,].into()
+    modal_centered(about_card(t), Message::ToggleAbout)
 }
 
 fn about_card(t: Tokens) -> Element<'static, Message> {
@@ -5279,19 +5215,7 @@ fn settings_groups(
 
 /// Fechar aba, Home ou a janela com marcações não salvas.
 fn close_prompt_layer(t: Tokens) -> Element<'static, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
-    let card = container(mouse_area(close_prompt_card(t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    stack![mouse_area(dim).on_press(Message::CloseCancel), card,].into()
+    modal_centered(close_prompt_card(t), Message::CloseCancel)
 }
 
 fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
@@ -5331,26 +5255,18 @@ fn close_prompt_card(t: Tokens) -> Element<'static, Message> {
 
 /// Só o estado da paleta — o overlay não pede Tabs/Ready.
 fn palette_layer(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
-    let dim = container(Space::new().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(kiri::scrim())),
-            ..container::Style::default()
-        });
     // Âncora no topo (Spotlight/VSCode), não no centro como os outros modais.
-    let card = container(mouse_area(palette_card(palette, t)).on_press(Message::PrintNop))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Start)
-        .padding(Padding {
+    modal_layer(
+        palette_card(palette, t),
+        Message::PaletteClose,
+        (Alignment::Center, Alignment::Start),
+        Padding {
             top: 64.0,
             right: 0.0,
             bottom: 0.0,
             left: 0.0,
-        });
-    stack![mouse_area(dim).on_press(Message::PaletteClose), card].into()
+        },
+    )
 }
 
 /// Título de 1 linha para a linha da paleta: outline e nota de marcador
