@@ -6546,15 +6546,18 @@ impl Session {
             }
             Message::EscapeCaptured => {
                 // Esc veio de um campo focado (o iced capturou para desfocar).
-                // Só os modais (cartão de impressão, editor da nota do
-                // marcador) fecham com ele; sem eles, nenhum rascunho, painel,
-                // paleta ou busca é tocado, e o campo apenas perde o foco
+                // Modais (editor da nota do marcador, cartão de impressão) e a
+                // paleta fecham com ele; sem eles, nenhum rascunho, painel ou
+                // busca é tocado, e o campo apenas perde o foco
                 // (#CLA-70, #288, #221).
                 if matches!(self, Session::Ready(tabs) if tabs.bookmark_note.is_some()) {
                     return self.update(Message::BookmarkNoteCancel);
                 }
                 if matches!(self, Session::Ready(tabs) if tabs.print_dialog.is_some()) {
                     return self.update(Message::ClosePrintDialog);
+                }
+                if self.shown_palette().is_some() {
+                    return self.palette_close();
                 }
                 Task::none()
             }
@@ -19994,8 +19997,13 @@ mod tests {
         assert!(session.shown_palette().is_some(), "a paleta abriu");
         apply(&mut session, esc());
         assert!(
-            session.shown_palette().is_some(),
-            "a paleta não fecha no Esc de um campo"
+            session.shown_palette().is_none(),
+            "a paleta fecha no Esc de um campo"
+        );
+        assert_eq!(
+            active_ready(&session).search.query(),
+            "Folio",
+            "a busca ficou"
         );
     }
 
@@ -28846,6 +28854,50 @@ mod tests {
             Session::Ready(tabs) => assert_eq!(tabs.palette().unwrap().selected(), Some(0)),
             other => panic!("esperava Ready, veio {other:?}"),
         }
+    }
+
+    #[test]
+    fn global_palette_in_focus_mode_preserves_the_active_tab_on_escape() {
+        let mut first = tool_ready();
+        let mut second = tool_ready();
+        second.source = OpenSource::Path("outro.pdf".into());
+        plant_text(&mut first, &[(0, "texto local")]);
+        plant_text(&mut second, &[(0, "bissexto")]);
+        let mut tabs = Tabs::single(first);
+        tabs.push(second);
+        tabs.select(0);
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::ToggleFocusMode);
+        apply(&mut session, Message::OpenPalette);
+        apply(&mut session, Message::PaletteQuery("bissexto".into()));
+        let Session::Ready(tabs) = &session else {
+            panic!("esperava Ready");
+        };
+        let items = tabs.palette().expect("paleta aberta").items();
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, PaletteItem::GlobalHit { .. })));
+
+        let escape = |status| {
+            keyboard_message(
+                Key::Named(Named::Escape),
+                keyboard::Modifiers::empty(),
+                status,
+            )
+            .expect("Esc mapeado")
+        };
+        apply(&mut session, escape(event::Status::Captured));
+        assert!(
+            session.shown_palette().is_none(),
+            "primeiro Esc fecha a paleta"
+        );
+        let Session::Ready(tabs) = &session else {
+            panic!("esperava Ready");
+        };
+        assert!(tabs.focus_active());
+        assert_eq!(tabs.active_index(), 0);
+        apply(&mut session, escape(event::Status::Ignored));
+        assert!(matches!(&session, Session::Ready(tabs) if !tabs.focus_active()));
     }
 
     #[test]
