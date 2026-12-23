@@ -286,9 +286,12 @@ impl TextLayer {
         self.glyphs.iter().position(|g| g.quad().contains(x, y))
     }
 
-    /// Glifo mais próximo do ponto (distância ao retângulo; 0 se dentro).
+    /// Linha mais próxima em y e, nela, o glifo mais próximo em x (0 se dentro).
     /// Para o arrasto acompanhar o cursor mesmo no vão entre linhas —
     /// equivale ao `FPDFText_GetCharIndexAtPos` com tolerância.
+    /// A linha (vertical) manda antes do deslocamento horizontal: logo além do
+    /// fim de uma linha curta o ponteiro continua nela, sem pular para a linha
+    /// vizinha.
     pub fn hit_nearest(&self, page_pt: [f32; 2]) -> Option<usize> {
         self.nearest(page_pt, f32::INFINITY)
     }
@@ -304,7 +307,7 @@ impl TextLayer {
 
     fn nearest(&self, page_pt: [f32; 2], reach: f32) -> Option<usize> {
         let [x, y] = page_pt;
-        let mut best: Option<(f32, usize)> = None;
+        let mut best: Option<(f32, f32, usize)> = None;
         for (i, glyph) in self.glyphs.iter().enumerate() {
             let q = glyph.quad();
             let min_x = q.x0.min(q.x1).min(q.x2).min(q.x3);
@@ -328,12 +331,11 @@ impl TextLayer {
             } else {
                 0.0
             };
-            let dist = dx * dx + dy * dy;
-            if best.is_none_or(|(bd, _)| dist < bd) {
-                best = Some((dist, i));
+            if best.is_none_or(|(by, bx, _)| dy < by || (dy == by && dx < bx)) {
+                best = Some((dy, dx, i));
             }
         }
-        best.map(|(_, i)| i)
+        best.map(|(_, _, i)| i)
     }
 
     pub fn slice(&self, range: crate::session::TextRange) -> String {
@@ -662,6 +664,26 @@ mod tests {
         // Vazio: nada.
         let empty = TextLayer::new(PageNo::first(), String::new(), Vec::new());
         assert_eq!(empty.hit_nearest([0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn hit_nearest_past_a_short_line_stays_on_that_line() {
+        // Linha de cima larga (x 20..100, y 0..10) e linha de baixo curta
+        // (x 0..10, y -20..-10). O cursor em (40, -15) está na faixa vertical
+        // da linha curta, mas à direita do fim dela.
+        let layer = TextLayer::new(
+            PageNo::first(),
+            "AB".to_string(),
+            vec![
+                Glyph::new("A", Quad::from_rect(20.0, 0.0, 100.0, 10.0)),
+                Glyph::new("B", Quad::from_rect(0.0, -20.0, 10.0, -10.0)),
+            ],
+        );
+        // Distância euclidiana escolheria A (5 de dy), mas o arrasto deve
+        // continuar na linha de B e grampear no fim dela.
+        assert_eq!(layer.hit_nearest([40.0, -15.0]), Some(1));
+        // Fora da faixa das duas linhas, o vão ainda decide pela mais próxima.
+        assert_eq!(layer.hit_nearest([40.0, -5.0]), Some(0));
     }
 
     fn folded(plain: &str) -> Folded {
