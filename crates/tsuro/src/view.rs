@@ -483,7 +483,7 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     // chrome em si. A faixa fica acima da barra para o `Stack` não tirar o
     // hover dela quando o ponteiro está num botão da barra — a barra continua
     // recebendo o ponteiro, que é o que mantém os botões vivos.
-    let focus_zone_layer = if focus { focus_zone(tabs) } else { empty() };
+    let focus_zone_layer = if focus { focus_zone() } else { empty() };
     let focus_bar_layer = if focus && tabs.focus_bar() {
         focus_bar(session, tabs, t)
     } else {
@@ -569,7 +569,7 @@ fn focus_bar_column<'a>(
 /// Altura do chrome que volta no modo foco — o que `focus_bar` desenha, com a
 /// moldura da janela incluída. É também a faixa do topo que devolve o chrome,
 /// então o ponteiro não precisa de pontaria: mesma moldura, mesma barra.
-fn focus_bar_height(tabs: &Tabs) -> f32 {
+fn focus_bar_height() -> f32 {
     frame_top() + focus_top_inset() + bar_height() + chrome_rows(true).above + kiri::CHROME_GAP
 }
 
@@ -577,12 +577,12 @@ fn focus_bar_height(tabs: &Tabs) -> f32 {
 /// janela devolve o chrome e o que sai o esconde. Um `mouse_area` com só
 /// `on_enter`/`on_exit` — nenhuma mensagem por pixel, e o clique atravessa
 /// para a página, então selecionar texto no alto continua funcionando.
-fn focus_zone(tabs: &Tabs) -> Element<'_, Message> {
+fn focus_zone() -> Element<'static, Message> {
     container(
         mouse_area(
             container(Space::new().width(Length::Fill).height(Length::Fill))
                 .width(Length::Fill)
-                .height(Length::Fixed(focus_bar_height(tabs))),
+                .height(Length::Fixed(focus_bar_height())),
         )
         .on_enter(Message::FocusBar(true))
         .on_exit(Message::FocusBar(false)),
