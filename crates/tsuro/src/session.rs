@@ -4976,6 +4976,27 @@ impl Session {
         {
             return Task::none();
         }
+        // Modal (impressão, aviso de assinado, pedido de fechar, editor de
+        // nota) é dono do teclado: atalhos do documento não agem atrás dele.
+        // Os do próprio modal seguem: ⌘/Ctrl+Enter salva o post-it, a prévia
+        // de impressão e a nota do marcador navegam, e ⌘W ainda pergunta
+        // antes de fechar um rascunho sujo fora dos modais que bloqueiam.
+        let modal_blocks_document = self.blocks_close()
+            || matches!(
+                self,
+                Session::Ready(tabs) if tabs.note_draft.is_some() || tabs.bookmark_note.is_some()
+            );
+        let keep_modal_shortcut = matches!(&message, Message::NoteSave)
+            || (matches!(&message, Message::CloseTabActive) && !self.blocks_close())
+            || (matches!(&message, Message::Nav(_))
+                && matches!(
+                    self,
+                    Session::Ready(tabs)
+                        if tabs.print_dialog.is_some() || tabs.bookmark_note.is_some()
+                ));
+        if modal_blocks_document && acts_on_active_document(&message) && !keep_modal_shortcut {
+            return Task::none();
+        }
         // Paleta aberta come ↑/↓/Enter — também a do Início, onde as teclas
         // do documento ficam bloqueadas logo abaixo.
         if let Message::PanelKey(cmd) = &message {
@@ -5901,9 +5922,6 @@ impl Session {
                 Task::none()
             }
             Message::CopyAnnotations => {
-                if self.modal_open() {
-                    return Task::none();
-                }
                 if let Session::Ready(ready) = self {
                     ready.overflow_open = false;
                     if !ready.annotations.is_empty() {
@@ -9185,6 +9203,7 @@ fn acts_on_active_document(message: &Message) -> bool {
             | Message::CopyAnnotations
             | Message::ExportAnnotations
             | Message::Annotate(_)
+            | Message::SetAnnotColor(_)
             | Message::SetTool(_)
             | Message::ToggleTool
             | Message::AnnotUndo
@@ -32411,12 +32430,7 @@ mod tests {
     #[test]
     fn menu_letter_runs_advertised_shortcut_before_type_ahead() {
         use iced::event::Status;
-        let Some(mut ready) = sample_ready() else {
-            return;
-        };
-        if ready.pages.text.is_empty() {
-            return;
-        }
+        let mut ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
         ready.pages.text[0] = Some(TextLayer::new(
             PageNo::first(),
             "ola mundo".into(),
@@ -32458,12 +32472,7 @@ mod tests {
     #[test]
     fn copy_annotations_does_not_leak_through_modal() {
         use iced::event::Status;
-        let Some(mut ready) = sample_ready() else {
-            return;
-        };
-        if ready.pages.text.is_empty() {
-            return;
-        }
+        let mut ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
         ready.pages.text[0] = Some(TextLayer::new(
             PageNo::first(),
             "ola mundo".into(),
@@ -32481,5 +32490,143 @@ mod tests {
         let ready = active_ready(&session);
         assert!(ready.print_dialog.is_some(), "o diálogo continua aberto");
         assert!(ready.save_status.is_none(), "M não age atrás do modal");
+    }
+
+    /// Diálogo de impressão aberto é dono do teclado: as teclas de documento
+    /// (girar, ferramenta, foco, marcar, cor, copiar, apagar) não passam por
+    /// trás dele, enquanto PageDown, Esc e ⌘/Ctrl+Enter do próprio modal
+    /// continuam valendo.
+    #[test]
+    fn modal_blocks_document_shortcuts_and_keeps_modal_ones() {
+        use iced::event::Status;
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        isolated(|| {
+            let mut ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
+            let glyphs: Vec<Glyph> = (0..3)
+                .map(|i| {
+                    let x0 = 10.0 + (i as f32) * 20.0;
+                    Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
+                })
+                .collect();
+            ready.pages.text[0] = Some(TextLayer::new(PageNo::first(), "ola mundo".into(), glyphs));
+            ready
+                .annotations
+                .push(fake_annot(1, 0, 0, 3, AnnotKind::Highlight, ""));
+            ready.selected_annot = Some(1);
+            ready.selection = Some(Selection {
+                page: PageNo::first(),
+                range: TextRange { start: 0, end: 2 },
+            });
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::OpenPrintDialog);
+            assert!(active_ready(&session).print_dialog.is_some());
+
+            let focus_before = focus_on(&session);
+            let before = active_ready(&session);
+            let view_rotation = before.view_rotation;
+            let tool = before.tool;
+            let annotations = before.annotations.len();
+            let annot_color_pref = before.annot_color_pref;
+            let selection = before.selection.clone();
+            let selected_annot = before.selected_annot;
+            let save_status = before.save_status.clone();
+
+            let keys = [
+                ("R", Key::Character("r".into())),
+                ("F", Key::Character("f".into())),
+                ("T", Key::Character("t".into())),
+                ("H", Key::Character("h".into())),
+                ("U", Key::Character("u".into())),
+                ("S", Key::Character("s".into())),
+                ("N", Key::Character("n".into())),
+                ("M", Key::Character("m".into())),
+                ("1", Key::Character("1".into())),
+                ("2", Key::Character("2".into())),
+                ("3", Key::Character("3".into())),
+                ("4", Key::Character("4".into())),
+                ("5", Key::Character("5".into())),
+                ("0", Key::Character("0".into())),
+                ("Delete", Key::Named(Named::Delete)),
+                ("Backspace", Key::Named(Named::Backspace)),
+            ];
+            for (label, key) in keys {
+                let message = keyboard_message(key, Modifiers::empty(), Status::Ignored)
+                    .unwrap_or_else(|| panic!("{label} precisa continuar mapeado"));
+                apply(&mut session, message);
+                let ready = active_ready(&session);
+                assert!(
+                    ready.print_dialog.is_some(),
+                    "{label}: o diálogo continua aberto"
+                );
+                assert_eq!(ready.view_rotation, view_rotation, "{label}: vista intacta");
+                assert_eq!(ready.tool, tool, "{label}: ferramenta intacta");
+                assert_eq!(
+                    ready.annotations.len(),
+                    annotations,
+                    "{label}: marcações intactas"
+                );
+                assert_eq!(
+                    ready.annot_color_pref, annot_color_pref,
+                    "{label}: cor preferida intacta"
+                );
+                assert_eq!(ready.selection, selection, "{label}: seleção intacta");
+                assert_eq!(
+                    ready.selected_annot, selected_annot,
+                    "{label}: marcação selecionada intacta"
+                );
+                assert_eq!(ready.save_status, save_status, "{label}: status intacto");
+                assert_eq!(focus_on(&session), focus_before, "{label}: foco intacto");
+            }
+
+            // PageDown é do modal: pagina a prévia sem mover o documento.
+            let nav = keyboard_message(
+                Key::Named(Named::PageDown),
+                Modifiers::empty(),
+                Status::Ignored,
+            )
+            .expect("PageDown continua mapeado");
+            assert!(matches!(nav, Message::Nav(NavCmd::Next)));
+            apply(&mut session, nav);
+            assert_eq!(dialog(&session).preview, 1, "PageDown pagina a prévia");
+            assert_eq!(
+                active_ready(&session).visible,
+                PageNo::first(),
+                "o documento não anda atrás do modal"
+            );
+
+            // Esc continua fechando o diálogo.
+            let esc = keyboard_message(
+                Key::Named(Named::Escape),
+                Modifiers::empty(),
+                Status::Ignored,
+            )
+            .expect("Esc continua mapeado");
+            assert!(matches!(esc, Message::ClosePrintDialog));
+            apply(&mut session, esc);
+            assert!(
+                active_ready(&session).print_dialog.is_none(),
+                "Esc fecha o diálogo"
+            );
+
+            // O rascunho de nota é outro modal: o atalho dele salva.
+            if let Session::Ready(ready) = &mut session {
+                ready.note_draft = Some(dummy_draft_with("texto"));
+            }
+            let before_note = active_ready(&session).annotations.len();
+            let save =
+                keyboard_message(Key::Named(Named::Enter), Modifiers::CTRL, Status::Captured)
+                    .expect("Ctrl+Enter continua mapeado");
+            assert!(matches!(save, Message::NoteSave));
+            apply(&mut session, save);
+            assert!(
+                active_ready(&session).note_draft.is_none(),
+                "Ctrl+Enter salva o rascunho com o modal aberto"
+            );
+            assert_eq!(
+                active_ready(&session).annotations.len(),
+                before_note + 1,
+                "a nota vira marcação"
+            );
+        });
     }
 }
