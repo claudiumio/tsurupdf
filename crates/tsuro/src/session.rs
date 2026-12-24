@@ -787,20 +787,20 @@ pub fn suggested_marked_name(source: &std::path::Path) -> String {
 }
 
 /// Nome sugerido da exportação: `contrato.pdf` → `contrato (marcações).md`.
-fn suggested_export_name(source: &std::path::Path) -> String {
+fn suggested_export_name(source: &std::path::Path, lang: Lang) -> String {
     let stem = source
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "documento".into());
-    format!("{stem} (marcações).md")
+        .unwrap_or_else(|| lang.pick("documento", "document").into());
+    format!("{stem} ({}).md", lang.pick("marcações", "annotations"))
 }
 
 /// Nome do PDF para o cabeçalho do Markdown: só o arquivo, nunca a pasta.
-fn doc_file_name(source: &std::path::Path) -> String {
+fn doc_file_name(source: &std::path::Path, lang: Lang) -> String {
     source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "documento".into())
+        .unwrap_or_else(|| lang.pick("documento", "document").into())
 }
 
 /// Grava as marcações em Markdown em `dest` e devolve o aviso para a barra
@@ -824,12 +824,18 @@ fn export_annotations(
             .into(),
         );
     }
-    let md = annotations_markdown(&doc_file_name(source), annotations, text, labels, lang)?;
+    let md = annotations_markdown(
+        &doc_file_name(source, lang),
+        annotations,
+        text,
+        labels,
+        lang,
+    )?;
     Some(match std::fs::write(&dest, md + "\n") {
         Ok(()) => format!(
             "{} {}",
             lang.pick("Marcações exportadas:", "Annotations exported:"),
-            doc_file_name(&dest)
+            doc_file_name(&dest, lang)
         ),
         Err(err) => format!(
             "{} {err}",
@@ -1245,7 +1251,7 @@ fn md_escape(s: &str) -> String {
     for c in s.chars() {
         if matches!(
             c,
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '&'
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '&' | '~'
         ) {
             out.push('\\');
         }
@@ -4963,11 +4969,19 @@ impl Session {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.route(message);
+        let task = self.route(message, false);
         Task::batch([task, self.arm_checkpoints()])
     }
 
-    fn route(&mut self, message: Message) -> Task<Message> {
+    /// Despacho de um item confirmado na paleta: a paleta já fechou, mas o
+    /// comando foi escolhido na camada de cima e pode agir mesmo sobre um
+    /// post-it/nota de marcador que estava embaixo dela.
+    fn update_from_palette(&mut self, message: Message) -> Task<Message> {
+        let task = self.route(message, true);
+        Task::batch([task, self.arm_checkpoints()])
+    }
+
+    fn route(&mut self, message: Message, from_palette: bool) -> Task<Message> {
         // Com Ajustes aberto a aba ativa é Ajustes: ⌘W fecha a vista como o ×.
         if self.settings().open && matches!(&message, Message::CloseTabActive) {
             return self.toggle_settings();
@@ -4993,17 +5007,36 @@ impl Session {
         let modal_blocks_document = self.blocks_close()
             || matches!(
                 self,
-                Session::Ready(tabs) if tabs.note_draft.is_some() || tabs.bookmark_note.is_some()
+                Session::Ready(tabs) if tabs.note_draft.is_some()
+                    || tabs.bookmark_note.is_some()
+                    || tabs.about_open
+                    || tabs.recovery_prompt()
+                    || tabs.position_offer.is_some()
             );
         let keep_modal_shortcut = matches!(&message, Message::NoteSave)
-            || (matches!(&message, Message::CloseTabActive) && !self.blocks_close())
+            || (matches!(&message, Message::CloseTabActive)
+                && !self.blocks_close()
+                && matches!(
+                    self,
+                    Session::Ready(tabs)
+                        if tabs.note_draft.is_some() || tabs.bookmark_note.is_some()
+                ))
             || (matches!(&message, Message::Nav(_))
                 && matches!(
                     self,
                     Session::Ready(tabs)
                         if tabs.print_dialog.is_some() || tabs.bookmark_note.is_some()
                 ));
-        if modal_blocks_document && acts_on_active_document(&message) && !keep_modal_shortcut {
+        // A paleta aberta sobre o post-it é a camada de cima: setas/Enter são
+        // dela, não do modal de baixo (#348).
+        let palette_panel_key =
+            self.shown_palette().is_some() && matches!(&message, Message::PanelKey(_));
+        if !from_palette
+            && modal_blocks_document
+            && acts_on_active_document(&message)
+            && !keep_modal_shortcut
+            && !palette_panel_key
+        {
             return Task::none();
         }
         // Paleta aberta come ↑/↓/Enter — também a do Início, onde as teclas
@@ -5016,6 +5049,30 @@ impl Session {
                     PanelKey::Activate => self.palette_confirm(),
                 };
             }
+        }
+        // Paleta aberta é dona do teclado: atalhos do documento e do chrome
+        // não furam a camada. A confirmação de um item é a exceção declarada
+        // (`update_from_palette`), porque a pessoa escolheu um comando na
+        // camada de cima. Trocar/fechar aba retargeteia a paleta (F1), então
+        // Ctrl+Tab, Ctrl+W e o fechamento seguem o caminho de `retarget_palette`.
+        let palette_keeps_tab_commands = matches!(
+            &message,
+            Message::CloseTabActive | Message::CycleTab(_) | Message::Close
+        );
+        if !from_palette
+            && self.shown_palette().is_some()
+            && !palette_keeps_tab_commands
+            && (acts_on_active_document(&message)
+                || matches!(
+                    &message,
+                    Message::PickFile
+                        | Message::OpenRecent(_)
+                        | Message::ToggleSettings
+                        | Message::ToggleAbout
+                        | Message::GoHome
+                ))
+        {
+            return Task::none();
         }
         // ⋯ aberto come ↑/↓/Enter e as letras: o menu anda antes do documento
         // (setas viram cursor do menu, não vira página atrás dele).
@@ -5935,7 +5992,7 @@ impl Session {
                     ready.overflow_open = false;
                     if !ready.annotations.is_empty() {
                         if let Some(md) = annotations_markdown(
-                            &doc_file_name(ready.source.path()),
+                            &doc_file_name(ready.source.path(), ready.lang),
                             &ready.annotations,
                             &ready.pages.text,
                             &ready.labels,
@@ -5963,7 +6020,7 @@ impl Session {
                         // O diálogo nativo já pede confirmação para substituir.
                         let dest = rfd::FileDialog::new()
                             .add_filter("Markdown", &["md"])
-                            .set_file_name(suggested_export_name(ready.source.path()))
+                            .set_file_name(suggested_export_name(ready.source.path(), ready.lang))
                             .save_file();
                         if let Some(status) = export_annotations(
                             ready.source.path(),
@@ -6566,14 +6623,14 @@ impl Session {
                 // paleta fecham com ele; sem eles, nenhum rascunho, painel ou
                 // busca é tocado, e o campo apenas perde o foco
                 // (#CLA-70, #288, #221).
+                if self.shown_palette().is_some() {
+                    return self.palette_close();
+                }
                 if matches!(self, Session::Ready(tabs) if tabs.bookmark_note.is_some()) {
                     return self.update(Message::BookmarkNoteCancel);
                 }
                 if matches!(self, Session::Ready(tabs) if tabs.print_dialog.is_some()) {
                     return self.update(Message::ClosePrintDialog);
-                }
-                if self.shown_palette().is_some() {
-                    return self.palette_close();
                 }
                 Task::none()
             }
@@ -6582,6 +6639,9 @@ impl Session {
                 // menos o aviso de fechar: Esc fecha ele e só ele, com a busca
                 // intacta (#CLA-70). Enviando, o Esc é ignorado para não
                 // perder o resultado na volta.
+                if self.shown_palette().is_some() {
+                    return self.palette_close();
+                }
                 if let Session::Ready(ready) = self {
                     if let Some(dialog) = ready.print_dialog.as_mut() {
                         if dialog.busy {
@@ -6618,11 +6678,6 @@ impl Session {
                     }
                     self.settings_mut().query.clear();
                     return self.close_settings();
-                }
-                // Paleta (do documento ou do Início) desfaz sozinha; o segundo
-                // Esc segue o cascade.
-                if self.shown_palette().is_some() {
-                    return self.palette_close();
                 }
                 if let Session::Empty(home) = self {
                     home.about_open = false;
@@ -7576,7 +7631,7 @@ impl Session {
             } => Some(format!(
                 "{} {}: {message}",
                 self.lang().pick("Falha ao abrir", "Could not open"),
-                doc_file_name(source.path())
+                doc_file_name(source.path(), self.lang())
             )),
             _ => None,
         }
@@ -8087,6 +8142,9 @@ impl Session {
             || self.settings().open
             || matches!(self, Session::Ready(tabs) if tabs.note_draft.is_some()
                 || tabs.bookmark_note.is_some()
+                || tabs.about_open
+                || tabs.recovery_prompt()
+                || tabs.position_offer.is_some()
                 || tabs.close_prompt())
     }
 
@@ -8282,10 +8340,28 @@ impl Session {
         }
     }
 
+    /// Camadas que ficam por cima da paleta no `view` (ou que já capturam o
+    /// teclado todo, como Ajustes): abrir a paleta neles a esconderia. As que
+    /// ficam abaixo dela — impressão, post-it, nota do marcador, Sobre, aviso
+    /// de assinado — permitem a paleta por cima, e a camada de cima fecha
+    /// primeiro no Esc e despacha pelo `update_from_palette`.
+    fn palette_blocked_by_modal(&self) -> bool {
+        self.settings().open
+            || matches!(
+                self,
+                Session::Ready(tabs) if tabs.close_prompt()
+                    || tabs.recovery_prompt()
+                    || tabs.position_offer.is_some()
+            )
+    }
+
     fn open_palette(&mut self) -> Task<Message> {
         if self.shown_palette().is_some() {
             // Já aberta: só refoca (Ctrl+K repetido não apaga a query).
             return iced::widget::operation::focus(crate::view::palette_input_id());
+        }
+        if self.palette_blocked_by_modal() {
+            return Task::none();
         }
         let Some(context) = self.palette_context_for("") else {
             return Task::none();
@@ -8370,7 +8446,7 @@ impl Session {
         // Despacho é `id.message()`: a paleta não tem tabela própria de
         // mensagens, então não há como divergir do atalho de teclado.
         match id.message() {
-            Some(message) => self.update(message),
+            Some(message) => self.update_from_palette(message),
             None => match id {
                 PaletteAction::GoToPage => {
                     iced::widget::operation::focus(crate::view::page_input_id())
@@ -32677,5 +32753,382 @@ mod tests {
                 "a nota vira marcação"
             );
         });
+    }
+
+    /// Regressão #348: a paleta aberta sobre a impressão é a camada de cima.
+    /// Setas/Enter não podem morrer no guarda modal; Enter despacha; Esc
+    /// fecha só a paleta e devolve o diálogo de baixo.
+    #[test]
+    fn palette_over_print_dialog_owns_keyboard_and_escape() {
+        use iced::event::Status;
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        isolated(|| {
+            let ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::OpenPrintDialog);
+            assert!(active_ready(&session).print_dialog.is_some());
+            apply(&mut session, Message::OpenPalette);
+            assert!(
+                session.shown_palette().is_some(),
+                "a paleta abre por cima da impressão (camada de cima)"
+            );
+            apply(&mut session, Message::PanelKey(PanelKey::Next));
+            assert_eq!(
+                session.shown_palette().and_then(|p| p.selected()),
+                Some(1),
+                "setas andam na paleta, não no modal de baixo"
+            );
+            let before = active_ready(&session).zoom_step_factor();
+            apply(&mut session, Message::PaletteQuery("aumentar".into()));
+            apply(&mut session, Message::PanelKey(PanelKey::Activate));
+            assert!(session.shown_palette().is_none());
+            assert!(
+                active_ready(&session).print_dialog.is_some(),
+                "o diálogo de baixo continua aberto"
+            );
+            assert!(
+                (active_ready(&session).zoom_step_factor() - before * 1.1).abs() < 0.01,
+                "o comando confirmado na paleta despacha"
+            );
+
+            // Esc capturado fecha a camada de cima (paleta), não a impressão.
+            apply(&mut session, Message::OpenPalette);
+            let esc = keyboard_message(
+                Key::Named(Named::Escape),
+                Modifiers::empty(),
+                Status::Captured,
+            )
+            .expect("Esc mapeado");
+            apply(&mut session, esc.clone());
+            assert!(session.shown_palette().is_none());
+            assert!(active_ready(&session).print_dialog.is_some());
+            apply(&mut session, esc);
+            assert!(
+                active_ready(&session).print_dialog.is_none(),
+                "o Esc seguinte fecha a impressão"
+            );
+        });
+    }
+
+    /// M não atravessa o cartão Sobre (modal como a impressão): não copia nem
+    /// troca o status invisível por trás dele.
+    #[test]
+    fn copy_annotations_does_not_leak_through_about() {
+        use iced::event::Status;
+        let mut ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
+        ready.pages.text[0] = Some(TextLayer::new(
+            PageNo::first(),
+            "ola mundo".into(),
+            Vec::new(),
+        ));
+        ready
+            .annotations
+            .push(fake_annot(1, 0, 0, 3, AnnotKind::Highlight, ""));
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleAbout);
+        assert!(active_ready(&session).about_open);
+        let m = window_event(plain_key_event("m"), Status::Ignored, window::Id::unique())
+            .expect("M continua mapeado");
+        apply(&mut session, m);
+        let ready = active_ready(&session);
+        assert!(ready.about_open);
+        assert!(ready.save_status.is_none(), "M não age atrás do Sobre");
+    }
+
+    /// Regressão #348: a paleta aberta sobre o post-it é a camada de cima.
+    /// O guarda modal não pode matar setas/Enter da paleta nem despachar seus
+    /// comandos por baixo do rascunho; Esc fecha só a paleta.
+    #[test]
+    fn palette_over_note_draft_stays_on_top_and_dispatches() {
+        isolated(|| {
+            let mut ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
+            ready.note_draft = Some(dummy_draft_with("rascunho"));
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::OpenPalette);
+            let palette = session
+                .shown_palette()
+                .expect("paleta abre sobre o post-it");
+            assert_eq!(palette.selected(), Some(0));
+            apply(&mut session, Message::PanelKey(PanelKey::Next));
+            let palette = session.shown_palette().expect("paleta segue aberta");
+            assert_eq!(
+                palette.selected(),
+                Some(1),
+                "setas são da paleta, não do modal de baixo"
+            );
+            let before = active_ready(&session).zoom_step_factor();
+            apply(&mut session, Message::PaletteQuery("aumentar".into()));
+            apply(&mut session, Message::PanelKey(PanelKey::Activate));
+            assert!(session.shown_palette().is_none(), "Enter fecha a paleta");
+            let ready = active_ready(&session);
+            assert!(
+                (ready.zoom_step_factor() - before * 1.1).abs() < 0.01,
+                "o comando confirmado despacha mesmo com o post-it abaixo"
+            );
+            assert!(ready.note_draft.is_some(), "o post-it não é descartado");
+
+            // Esc capturado (campo focado) fecha a paleta, não o post-it.
+            apply(&mut session, Message::OpenPalette);
+            let esc = keyboard_message(
+                Key::Named(Named::Escape),
+                keyboard::Modifiers::empty(),
+                event::Status::Captured,
+            )
+            .expect("Esc mapeado");
+            apply(&mut session, esc);
+            assert!(session.shown_palette().is_none());
+            assert!(active_ready(&session).note_draft.is_some());
+
+            // Esc ignorado (ClosePrintDialog) também tira só a camada de cima.
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::ClosePrintDialog);
+            assert!(session.shown_palette().is_none());
+            assert!(active_ready(&session).note_draft.is_some());
+        });
+    }
+
+    /// Camadas que o `view` desenha por cima da paleta (ou Ajustes, que captura
+    /// o teclado): a paleta não abre para ficar escondida. As camadas abaixo
+    /// da paleta seguem abertas por baixo (o teste de confirmar ação após
+    /// abrir impressão já prova que a paleta pode vir por cima).
+    #[test]
+    fn palette_does_not_open_over_overlays_above_it() {
+        isolated(|| {
+            let mut ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
+            ready.annotations.push(unsaved_mark());
+            let mut session = Session::Ready(Tabs::single(ready));
+
+            apply(&mut session, Message::OpenPalette);
+            apply(&mut session, Message::Close);
+            assert!(matches!(
+                &session,
+                Session::Ready(tabs) if tabs.close_prompt() && !tabs.palette_open()
+            ));
+            apply(&mut session, Message::OpenPalette);
+            assert!(
+                session.shown_palette().is_none(),
+                "pedido de fechar está por cima da paleta"
+            );
+            apply(&mut session, Message::CloseCancel);
+
+            if let Session::Ready(tabs) = &mut session {
+                tabs.active_mut().recovery = RecoveryState::Disponivel(Vec::new());
+            }
+            apply(&mut session, Message::OpenPalette);
+            assert!(
+                session.shown_palette().is_none(),
+                "cartão de recuperação está por cima da paleta"
+            );
+            if let Session::Ready(tabs) = &mut session {
+                tabs.active_mut().recovery = RecoveryState::Nenhum;
+                tabs.active_mut().position_offer = Some(PositionOffer {
+                    candidates: Vec::new(),
+                });
+            }
+            apply(&mut session, Message::OpenPalette);
+            assert!(
+                session.shown_palette().is_none(),
+                "oferta de posição está por cima da paleta"
+            );
+        });
+    }
+
+    /// Paleta aberta é dona do teclado: M não copia por trás, nem atalhos de
+    /// documento com modificador furam a camada (impressão, fechar, ajustes,
+    /// salvar cópia sem nada para salvar).
+    #[test]
+    fn palette_owns_keyboard_and_m_does_not_copy_behind_it() {
+        use iced::event::Status;
+        use iced::keyboard::{Key, Modifiers};
+        isolated(|| {
+            let mut ready = sample_ready().expect("teste precisa da fixture e do Pdfium");
+            ready.pages.text[0] = Some(TextLayer::new(
+                PageNo::first(),
+                "ola mundo".into(),
+                Vec::new(),
+            ));
+            ready
+                .annotations
+                .push(fake_annot(1, 0, 0, 3, AnnotKind::Highlight, ""));
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::OpenPalette);
+            assert!(session.shown_palette().is_some());
+
+            let id = window::Id::unique();
+            let m = window_event(plain_key_event("m"), Status::Ignored, id)
+                .expect("M continua mapeado");
+            apply(&mut session, m);
+            assert!(
+                session.shown_palette().is_some(),
+                "M não fecha a paleta por trás"
+            );
+            assert!(
+                active_ready(&session).save_status.is_none(),
+                "M não copia destaques atrás da paleta"
+            );
+
+            #[cfg(target_os = "macos")]
+            let cmd = Modifiers::LOGO;
+            #[cfg(not(target_os = "macos"))]
+            let cmd = Modifiers::CTRL;
+
+            let print = keyboard_message(Key::Character("p".into()), cmd, Status::Ignored)
+                .expect("Ctrl+P mapeado");
+            apply(&mut session, print);
+            assert!(
+                active_ready(&session).print_dialog.is_none(),
+                "Ctrl+P não abre impressão atrás da paleta"
+            );
+            assert!(session.shown_palette().is_some());
+
+            let settings = keyboard_message(Key::Character(",".into()), cmd, Status::Ignored)
+                .expect("Ctrl+, mapeado");
+            apply(&mut session, settings);
+            assert!(
+                !session.settings().open,
+                "Ctrl+, não abre Ajustes atrás da paleta"
+            );
+            assert!(session.shown_palette().is_some());
+
+            // Salvar cópia sem marcações: sem a guarda, o handler escreveria
+            // "Nada para salvar" no status escondido atrás da paleta.
+            let Some(fresh) = sample_ready() else {
+                return;
+            };
+            let mut session = Session::Ready(Tabs::single(fresh));
+            apply(&mut session, Message::OpenPalette);
+            let save = keyboard_message(Key::Character("s".into()), cmd, Status::Ignored)
+                .expect("Ctrl+S mapeado");
+            assert!(matches!(save, Message::SaveCopyRequested));
+            apply(&mut session, save);
+            assert!(active_ready(&session).save_status.is_none());
+            assert!(session.shown_palette().is_some());
+        });
+    }
+
+    /// M com múltiplas abas age só na aba ativa; o status não contamina a
+    /// outra aba.
+    #[test]
+    fn copy_annotations_only_marks_the_active_tab() {
+        let mut first = tool_ready();
+        let mut second = tool_ready();
+        second.source = OpenSource::Path("segundo.pdf".into());
+        plant_text(&mut first, &[(0, "primeiro")]);
+        plant_text(&mut second, &[(0, "segundo")]);
+        first
+            .annotations
+            .push(fake_annot(1, 0, 0, 8, AnnotKind::Highlight, ""));
+        second
+            .annotations
+            .push(fake_annot(1, 0, 0, 7, AnnotKind::Highlight, ""));
+        let mut tabs = Tabs::single(first);
+        tabs.push(second);
+        tabs.select(1);
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::CopyAnnotations);
+        match &session {
+            Session::Ready(tabs) => {
+                assert!(
+                    tabs.active()
+                        .save_status
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Markdown")),
+                    "a aba ativa confirma a cópia"
+                );
+                assert!(
+                    tabs.docs()[0].save_status.is_none(),
+                    "a outra aba fica sem status"
+                );
+            }
+            other => panic!("esperava Ready, veio {other:?}"),
+        }
+    }
+
+    /// M no modo foco copia e guarda o status; sair do foco mostra o aviso.
+    #[test]
+    fn copy_annotations_works_in_focus_mode() {
+        use iced::event::Status;
+        let mut ready = tool_ready();
+        plant_text(&mut ready, &[(0, "modo foco")]);
+        ready
+            .annotations
+            .push(fake_annot(1, 0, 0, 5, AnnotKind::Highlight, ""));
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ToggleFocusMode);
+        assert!(matches!(&session, Session::Ready(tabs) if tabs.focus_hides_chrome()));
+        let m = window_event(plain_key_event("m"), Status::Ignored, window::Id::unique())
+            .expect("M continua mapeado");
+        apply(&mut session, m);
+        let ready = active_ready(&session);
+        assert_eq!(
+            ready.save_status.as_deref(),
+            Some("Destaques copiados como Markdown.")
+        );
+        assert!(matches!(&session, Session::Ready(tabs) if tabs.focus_hides_chrome()));
+    }
+
+    /// O Markdown literal não pode virar cerca de código/strikeout: `~` entra
+    /// no escape como o resto da sintaxe.
+    #[test]
+    fn markdown_escapes_tilde_syntax() {
+        let text = vec![fake_layer(0, "a ~ b ~~c~~")];
+        let annots = vec![
+            fake_annot(1, 0, 0, 11, AnnotKind::Highlight, ""),
+            fake_annot(2, 0, 0, 3, AnnotKind::Note, "~~~\ncodigo"),
+        ];
+        assert_eq!(
+            annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default(), Lang::Pt)
+                .unwrap(),
+            "## Destaques — doc.pdf\n\n- p.1 — \"a \\~ b \\~\\~c\\~\\~\" _(destaque)_\n- p.1 — \"a \\~\" — Nota: \"\\~\\~\\~  \n  codigo\""
+        );
+    }
+
+    /// Nome sugerido do arquivo exportado segue o idioma da interface e o
+    /// fallback sem tronco também.
+    #[test]
+    fn suggested_export_name_follows_the_interface_language() {
+        let source = Path::new("/tmp/contrato.pdf");
+        assert_eq!(
+            suggested_export_name(source, Lang::Pt),
+            "contrato (marcações).md"
+        );
+        assert_eq!(
+            suggested_export_name(source, Lang::En),
+            "contrato (annotations).md"
+        );
+        assert_eq!(
+            suggested_export_name(Path::new("/tmp/ata.v1.tar.gz"), Lang::En),
+            "ata.v1.tar (annotations).md"
+        );
+        assert_eq!(
+            suggested_export_name(Path::new("/"), Lang::Pt),
+            "documento (marcações).md"
+        );
+        assert_eq!(
+            suggested_export_name(Path::new("/"), Lang::En),
+            "document (annotations).md"
+        );
+    }
+
+    /// Sem nome de arquivo no caminho, o cabeçalho e o status do Markdown
+    /// também falam o idioma da interface.
+    #[test]
+    fn export_document_name_fallback_follows_the_interface_language() {
+        assert_eq!(doc_file_name(Path::new("/"), Lang::Pt), "documento");
+        assert_eq!(doc_file_name(Path::new("/"), Lang::En), "document");
+        let text = vec![fake_layer(0, "ok")];
+        let annots = vec![fake_annot(1, 0, 0, 2, AnnotKind::Highlight, "")];
+        let md = annotations_markdown(
+            &doc_file_name(Path::new("/"), Lang::En),
+            &annots,
+            &text,
+            &PageLabels::default(),
+            Lang::En,
+        )
+        .unwrap();
+        assert_eq!(
+            md,
+            "## Highlights — document\n\n- p.1 — \"ok\" _(highlight)_"
+        );
     }
 }
