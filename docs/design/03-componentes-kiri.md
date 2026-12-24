@@ -166,7 +166,7 @@ tooltip::tip(
 | `field::search` | 24 fixo | ∞ (99) | 16 | 0/10 na moldura, 4/8 no texto | 13/16; placeholder `muted`, não `faint` (1,84:1 no claro) |
 | `menu::row` | 24 fixo | 8 | 16 | 0/10 (34 à esquerda sem ícone) | 13/16 w500; atalho 13/16 `faint` |
 | `tooltip` | 19 fixo | 6 | — | 3/6 | 11/13 w500 |
-| `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/15,6: prefixo 600, tag 500 — a pílula fixa `.size(12)` e o peso, sem `line_height`, então a entrelinha é a padrão do iced (1,3 × 12); `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |
+| `ui::badge` (update) | `Metrics::control` + 4 | ∞ (99) | 12 | 0/10 | 12/15 (`Callout`): prefixo 600, tag 500; `line_height` explícito e conteúdo centralizado na altura fixa; tag limitada a `TAG_MAX` (60 px) com elipse no meio (a dica mostra a versão completa) — a nightly longa não empurra a pílula do documento nem colide na janela mínima; `gap` 5 do glifo ao prefixo, `word_gap` 4 do prefixo à tag |
 | `ui::tab` (aba) | 26 fixo (`TAB_PILL_HEIGHT`) | 9 (`Radius::Tab`) | — | `Placement::Strip` 1 nos quatro lados; `Placement::Bar` 9 à esquerda (1 + 8) | rótulo é do chamador: a faixa usa 13/16 e peso 600 na ativa, a barra 13/16 e 400 — **divergência aberta** com a §5, que pede 600 na ativa; ativa `ink` sobre `surface`, repouso `muted` transparente |
 | `ui::card` (superfície elevada) | — | 12 (menu) · 20 (popover) · 26 (folha) | fio 1 px `line_elevated` | — | `elevated`, texto `ink`; sombra 0 4 24 r0,3 no menu, 0 18 46 r0,25 na folha e no popover |
 | `ui::action` (rótulo) | 24 / 28 / 32 | ∞ no primário, 6 no fantasma | — | 4/10 · 6/14 · 8/12 | 13/16 |

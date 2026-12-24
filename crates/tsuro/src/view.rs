@@ -831,7 +831,19 @@ fn update_badge(t: Tokens, update: &UpdateState) -> Option<Element<'static, Mess
             .icon("refresh")
             .label(label.to_string()),
     };
-    Some(badge.on_press(message).view())
+    let badge = badge.on_press(message).view();
+    Some(match tag {
+        Some(tag) => tip(
+            t,
+            badge,
+            format!(
+                "{} {tag}",
+                t.lang.pick("Versão disponível:", "Available version:")
+            ),
+            Position::Bottom,
+        ),
+        None => badge,
+    })
 }
 
 fn settings_button(t: Tokens, open: bool) -> Element<'static, Message> {
@@ -8710,6 +8722,59 @@ mod tests {
     }
 
     #[test]
+    fn the_nightly_badge_keeps_the_document_pill_on_axis_and_clear_of_search() {
+        use crate::kiri::{Metrics, Platform};
+        let t = settings_tokens();
+        let tag = "v0.9.2-nightly.20261224.187";
+        let reserved = update_badge_width(t, &UpdateState::Available(tag.into()));
+        assert!(
+            (150.0..=180.0).contains(&reserved),
+            "a nightly longa cabe no orçamento: {reserved}"
+        );
+        let pill = drawn_pill();
+        let search_w = 20.0 + 150.0 + 16.0 + 20.0;
+        for metrics in [
+            Metrics::for_platform(Platform::MacOs),
+            Metrics::for_platform(Platform::Windows),
+            Metrics::for_platform(Platform::Linux),
+        ] {
+            let (left, right) = super::bar_pad(metrics);
+            let frame = (super::ROOT_PAD + left, super::ROOT_PAD + right);
+            let lead = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
+            let before = lead + super::TAB_CENTER_GAP;
+            let trail = search_w + 1.0 + metrics.button + reserved + 2.0 * 6.0;
+            for window in [1024.0, 1600.0] {
+                let shift =
+                    super::centered_lead(window, frame, before, pill, trail, super::TAB_CENTER_GAP);
+                let center = frame.0 + before + shift + pill / 2.0;
+                assert!(
+                    (center - window / 2.0).abs() < 0.01,
+                    "{:?} em {window}: centro {center}",
+                    metrics.platform
+                );
+            }
+            if metrics.unified_title() {
+                continue;
+            }
+            let shift = super::centered_lead(
+                MIN_WINDOW_WIDTH,
+                frame,
+                before,
+                pill,
+                trail,
+                super::TAB_CENTER_GAP,
+            );
+            let pill_right = frame.0 + before + shift + pill;
+            let trail_left = MIN_WINDOW_WIDTH - frame.1 - trail;
+            assert!(
+                pill_right + super::TAB_CENTER_GAP <= trail_left + 0.01,
+                "{:?} em 700: pílula até {pill_right}, busca em {trail_left}",
+                metrics.platform
+            );
+        }
+    }
+
+    #[test]
     fn update_badge_follows_the_channel_check_result() {
         let t = settings_tokens();
         assert!(update_badge(
@@ -9742,8 +9807,9 @@ mod tests {
     }
 
     /// Inventário das dicas: cada uma pendura o alvo no `ui::tooltip`, e nenhum
-    /// sítio volta a montar a pílula à mão. São 32 — 19 penduradas neste
-    /// arquivo, 8 nos itens de segmentado e 5 que desceram para os componentes
+    /// sítio volta a montar a pílula à mão. São 33 — 20 penduradas neste
+    /// arquivo (a versão completa do badge de update é a nova), 8 nos itens de
+    /// segmentado e 5 que desceram para os componentes
     /// (3 no `ui::pager` — o campo e as duas setas —, 1 no `ui::field` e 1 no
     /// `ui::segmented`), onde quem pendura é o componente dono.
     #[test]
@@ -9768,10 +9834,11 @@ mod tests {
         // menos, 20. A dica do glifo de busca desceu para o
         // `ui::field::search_field` (`.tip`), 19; a do campo do pager desceu
         // para o `ui::pager` (`.field_tip`), 18. A dica do contador da busca
-        // parcial (CLA-126) voltou a ser 19.
+        // parcial (CLA-126) voltou a ser 19. A dica da versão completa no
+        // badge de update (nightly truncada) soma a vigésima.
         assert_eq!(
             VIEW.matches(below).count(),
-            19,
+            20,
             "dicas penduradas em alvo, uma por sítio do `view.rs`"
         );
         assert_eq!(
