@@ -11229,8 +11229,12 @@ impl Ready {
     /// Abre o editor da nota do marcador da página visível (#221). Salvar cria
     /// o marcador quando a página ainda não tem um e a nota não está vazia.
     /// Store ilegível não vira "sem nota": reporta e não abre, senão salvar
-    /// reescreveria a lista a partir de algo que não foi lido.
+    /// reescreveria a lista a partir de algo que não foi lido. Com o editor já
+    /// aberto, mantém o rascunho e devolve `true` para o chamador só refocar.
     pub(crate) fn open_bookmark_note(&mut self) -> bool {
+        if self.bookmark_note.is_some() {
+            return true;
+        }
         let page = self.visible;
         let path = self.source.path().to_path_buf();
         if file_identity(&path).is_none() {
@@ -33130,5 +33134,40 @@ mod tests {
             md,
             "## Highlights — document\n\n- p.1 — \"ok\" _(highlight)_"
         );
+    }
+
+    /// Escolher a nota do marcador de novo pela paleta (camada de cima) não
+    /// pode reler o store e apagar o rascunho que a pessoa está digitando.
+    #[test]
+    fn bookmark_note_draft_survives_edit_again_from_palette() {
+        isolated(|| {
+            let Some(ready) = sample_ready() else {
+                return;
+            };
+            let store = std::env::temp_dir().join(format!(
+                "tsuro-bookmarks-draft-{}-session",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&store);
+            crate::bookmarks::with_bookmarks_path(store.clone(), || {
+                let mut session = Session::Ready(Tabs::single(ready));
+                apply(&mut session, Message::EditBookmarkNote);
+                apply(
+                    &mut session,
+                    Message::BookmarkNoteChanged("rascunho não salvo".into()),
+                );
+                assert!(active_ready(&session).bookmark_note_dirty());
+                apply(&mut session, Message::OpenPalette);
+                assert!(matches!(&session, Session::Ready(tabs) if tabs.palette_open()));
+                let _ = session.run_action(PaletteAction::EditBookmarkNote);
+                assert!(!matches!(&session, Session::Ready(tabs) if tabs.palette_open()));
+                let draft = active_ready(&session)
+                    .bookmark_note
+                    .as_ref()
+                    .expect("o editor continua aberto");
+                assert_eq!(draft.text, "rascunho não salvo");
+            });
+            let _ = std::fs::remove_file(&store);
+        });
     }
 }
