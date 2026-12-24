@@ -1815,7 +1815,7 @@ fn search_nav_width(count: Option<&str>, has_hits: bool, metrics: kiri::Metrics)
     width
 }
 
-fn search_field_width(ready: &Ready, t: Tokens, metrics: kiri::Metrics) -> f32 {
+pub(crate) fn search_field_width(ready: &Ready, t: Tokens, metrics: kiri::Metrics) -> f32 {
     let spec = crate::ui::field::spec();
     let base = spec.frame_padding.left
         + spec.frame_padding.right

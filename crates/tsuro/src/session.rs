@@ -5277,7 +5277,11 @@ impl Session {
                 doc_gen,
                 result,
             } => {
-                let follow_query = if let Session::Ready(tabs) = self {
+                let width_changed = if let Session::Ready(tabs) = self {
+                    let active = tabs.active();
+                    let t = crate::kiri::Tokens::for_theme(active.theme, active.lang);
+                    let before =
+                        crate::view::search_field_width(active, t, crate::kiri::Metrics::current());
                     let Some(ready) = tabs.by_gen(doc_gen) else {
                         return Task::none();
                     };
@@ -5301,11 +5305,18 @@ impl Session {
                             ready.page_data_failed.insert(page.index());
                         }
                     }
-                    !tabs.active().search.query().is_empty()
+                    !tabs.active().search.query().is_empty() && {
+                        let after = crate::view::search_field_width(
+                            tabs.active(),
+                            t,
+                            crate::kiri::Metrics::current(),
+                        );
+                        (after - before).abs() > 0.01
+                    }
                 } else {
                     false
                 };
-                let follow = if follow_query {
+                let follow = if width_changed {
                     match self {
                         Session::Ready(tabs) => tabs.strip_follow(),
                         _ => Task::none(),
@@ -31287,6 +31298,101 @@ mod tests {
                 "limpar devolve a vista: {cleared} != {before_view}"
             );
             settled(&session, from, cleared, "limpar busca");
+        });
+    }
+
+    /// `PageData` que chega com a busca ativa só reacompanha a aba ativa
+    /// quando o contador muda a largura do campo. Sem isso, todo texto de
+    /// página que chega puxava a faixa de volta mesmo com o usuário rolando
+    /// para longe da ativa.
+    #[test]
+    fn page_data_follows_only_when_search_width_changes() {
+        recovery_case("page-data-search-width", |_, _| {
+            let Some(base) = sample_ready() else {
+                return;
+            };
+            let named = |n: usize| {
+                let mut ready = base.clone();
+                ready.open_gen = n as u64;
+                ready.source = OpenSource::Path(std::path::PathBuf::from(format!(
+                    "contrato-de-prestacao-de-servicos-com-titulo-muito-longo-{n:02}.pdf"
+                )));
+                ready
+            };
+            let mut tabs = Tabs::single(named(1));
+            for n in 2..=29 {
+                tabs.push(named(n));
+            }
+            let mut active = named(30);
+            let total = active.pages.total as usize;
+            if total < 2 {
+                return;
+            }
+            for i in 0..total {
+                let page = PageNo::from_index(i as u32);
+                let text = if i == 0 { "a" } else { "z" };
+                active.pages.media[i] = Some(MediaBox {
+                    width: 612.0,
+                    height: 792.0,
+                });
+                active.pages.text[i] = Some(TextLayer::new(
+                    page,
+                    text.into(),
+                    vec![Glyph::new(text, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+                ));
+            }
+            tabs.push(active);
+            let last = tabs.len() - 1;
+            let mut session = Session::Ready(tabs);
+            apply(
+                &mut session,
+                Message::WindowMetrics {
+                    width: 700.0,
+                    height: 900.0,
+                    id: window::Id::unique(),
+                },
+            );
+            apply(&mut session, Message::SelectTab(0));
+            apply(&mut session, Message::SelectTab(last));
+            apply(&mut session, Message::SearchChanged("a".into()));
+            assert!(tabs_ref(&session).strip_offset() > 0.0);
+
+            apply(&mut session, Message::TabsScrolled(0.0));
+            let doc_gen = active_ready(&session).open_gen;
+            let page = PageNo::from_index(1);
+            let payload = |text: &str| {
+                let layer = TextLayer::new(
+                    page,
+                    text.into(),
+                    vec![Glyph::new(text, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+                );
+                Message::PageData {
+                    page,
+                    doc_gen,
+                    result: Ok(PageData {
+                        media: MediaBox {
+                            width: 612.0,
+                            height: 792.0,
+                        },
+                        text: layer,
+                        links: Vec::new(),
+                        read: TextRead::Whole,
+                    }),
+                }
+            };
+
+            apply(&mut session, payload("z"));
+            assert_eq!(
+                tabs_ref(&session).strip_offset(),
+                0.0,
+                "largura igual preserva a rolagem manual"
+            );
+
+            apply(&mut session, payload(&"a ".repeat(11)));
+            assert!(
+                tabs_ref(&session).strip_offset() > 0.0,
+                "contador de 1 para 2 dígitos alarga o campo e reacompanha a ativa"
+            );
         });
     }
 
