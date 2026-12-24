@@ -5901,6 +5901,9 @@ impl Session {
                 Task::none()
             }
             Message::CopyAnnotations => {
+                if self.modal_open() {
+                    return Task::none();
+                }
                 if let Session::Ready(ready) = self {
                     ready.overflow_open = false;
                     if !ready.annotations.is_empty() {
@@ -8628,14 +8631,29 @@ impl Session {
         Task::none()
     }
 
-    /// Letra solta no ⋯: pula para a próxima linha que começa por ela, a
-    /// partir do cursor, e dá a volta. Letra sem linha correspondente não move
-    /// nada — o menu não fecha por engano.
+    /// Letra solta no ⋯: atalho de uma letra anunciado no menu (`M`, `R`, `F`)
+    /// roda o comando, como o rótulo promete; as demais pulam para a próxima
+    /// linha que começa por ela, a partir do cursor, e dão a volta. Letra sem
+    /// linha correspondente não move nada — o menu não fecha por engano.
     fn menu_jump(&mut self, typed: char) -> Task<Message> {
+        let typed = typed.to_lowercase().next().unwrap_or(typed);
         let Session::Ready(tabs) = self else {
             return Task::none();
         };
         let entries = tabs.menu_entries(tabs.settings.theme_pref, tabs.focus_active());
+        let shortcut = entries.iter().find_map(|entry| {
+            let message = entry.message()?;
+            let hint = shortcut_hint(&message)?;
+            let mut chars = hint.chars();
+            let key = chars.next()?;
+            (chars.next().is_none()
+                && key.is_ascii_alphabetic()
+                && key.eq_ignore_ascii_case(&typed))
+            .then_some(message)
+        });
+        if let Some(message) = shortcut {
+            return self.update(message);
+        }
         let rows = Ready::menu_rows(&entries);
         if rows.is_empty() {
             return Task::none();
@@ -8644,7 +8662,6 @@ impl Session {
             .menu_cursor()
             .and_then(|cursor| rows.iter().position(|row| *row == cursor))
             .map_or(0, |at| at + 1);
-        let typed = typed.to_lowercase().next().unwrap_or(typed);
         let needle = typed.to_string();
         let hit = (0..rows.len())
             .map(|offset| rows[(start + offset) % rows.len()])
@@ -32372,5 +32389,97 @@ mod tests {
             1,
             "só o PDF da pasta entre os resultados: {kinds:?}"
         );
+    }
+
+    fn plain_key_event(ch: &str) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character(ch.into()),
+            modified_key: Key::Character(ch.into()),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(ch.into()),
+            repeat: false,
+        })
+    }
+
+    /// Com o ⋯ aberto, a letra que o menu anuncia como atalho (`M`, `R`, `F`)
+    /// roda o comando, como o rótulo promete; o type-ahead só fica com as
+    /// letras sem atalho (`P` em "Página única", coberto no teste do menu).
+    #[test]
+    fn menu_letter_runs_advertised_shortcut_before_type_ahead() {
+        use iced::event::Status;
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        if ready.pages.text.is_empty() {
+            return;
+        }
+        ready.pages.text[0] = Some(TextLayer::new(
+            PageNo::first(),
+            "ola mundo".into(),
+            Vec::new(),
+        ));
+        ready
+            .annotations
+            .push(fake_annot(1, 0, 0, 3, AnnotKind::Highlight, ""));
+        let mut session = Session::Ready(Tabs::single(ready));
+        let id = window::Id::unique();
+        // M: copiar destaques, não pular para "Modo foco".
+        apply(&mut session, Message::ToggleOverflow);
+        let message = menu_event(plain_key_event("m"), Status::Ignored, id)
+            .expect("M com o ⋯ aberto precisa virar mensagem");
+        apply(&mut session, message);
+        let ready = active_ready(&session);
+        assert!(!ready.overflow_open, "M fecha o ⋯");
+        assert_eq!(
+            ready.save_status.as_deref(),
+            Some("Destaques copiados como Markdown.")
+        );
+        assert_eq!(ready.menu_cursor(), None);
+        // R: girar a vista, não pular para "Rolagem contínua".
+        apply(&mut session, Message::ToggleOverflow);
+        let message = menu_event(plain_key_event("r"), Status::Ignored, id).unwrap();
+        apply(&mut session, message);
+        assert_eq!(active_ready(&session).view_rotation, 1);
+        assert!(!active_ready(&session).overflow_open);
+        // F: modo foco, não pular para "Fechar documento".
+        apply(&mut session, Message::ToggleOverflow);
+        let message = menu_event(plain_key_event("f"), Status::Ignored, id).unwrap();
+        apply(&mut session, message);
+        assert!(matches!(&session, Session::Ready(tabs) if tabs.focus_hides_chrome()));
+        assert!(!active_ready(&session).overflow_open);
+    }
+
+    /// Modal aberto captura o teclado: M não pode copiar por trás do diálogo
+    /// de impressão nem trocar o status invisível.
+    #[test]
+    fn copy_annotations_does_not_leak_through_modal() {
+        use iced::event::Status;
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        if ready.pages.text.is_empty() {
+            return;
+        }
+        ready.pages.text[0] = Some(TextLayer::new(
+            PageNo::first(),
+            "ola mundo".into(),
+            Vec::new(),
+        ));
+        ready
+            .annotations
+            .push(fake_annot(1, 0, 0, 3, AnnotKind::Highlight, ""));
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::OpenPrintDialog);
+        assert!(active_ready(&session).print_dialog.is_some());
+        let message = window_event(plain_key_event("m"), Status::Ignored, window::Id::unique())
+            .expect("M continua mapeado");
+        apply(&mut session, message);
+        let ready = active_ready(&session);
+        assert!(ready.print_dialog.is_some(), "o diálogo continua aberto");
+        assert!(ready.save_status.is_none(), "M não age atrás do modal");
     }
 }
