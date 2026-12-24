@@ -874,9 +874,11 @@ fn render_tally_without_a_success_names_the_failures() {
 
 /// Soak de ciclo completo do motor: alterna os PDFs de amostra abrindo, lendo
 /// (texto de todas as páginas e render em escala de leitura), marcando
-/// (destaque e nota), salvando a cópia, relendo a cópia e fechando, em ciclo
-/// sem pausa. A cada bloco mede RSS, fds e threads para pegar vazamento de
-/// motor, arquivo ou thread; no fim exige que os três fiquem estáveis.
+/// (destaque e nota), salvando a cópia, relendo a cópia do disco e fechando,
+/// em ciclo sem pausa. A cada 10 ciclos e no último mede RSS, fds e threads
+/// para pegar vazamento de motor, arquivo ou thread; no fim exige que os três
+/// fiquem estáveis (fora do Linux, onde não há `/proc`, as assertivas de
+/// recurso são puladas).
 ///
 /// `TSURO_SOAK_CYCLES=240 cargo test -p tsuro --release perf_bench -- --ignored --nocapture --test-threads=1`
 #[test]
@@ -895,7 +897,15 @@ fn soak_engine_cycle() {
     let work = std::env::temp_dir().join(format!("tsuro-soak-{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
 
-    let (mut rss, mut fds, mut threads) = proc_stats();
+    let baseline = proc_stats();
+    let measured = baseline.is_some();
+    if cfg!(target_os = "linux") {
+        assert!(
+            measured,
+            "sem /proc/self/status para medir RSS, fds e threads"
+        );
+    }
+    let (mut rss, mut fds, mut threads) = baseline.unwrap_or_default();
     let (rss0, fds0, threads0) = (rss, fds, threads);
     let mut rss_after_warmup = rss;
     let mut ap_failed = 0usize;
@@ -962,8 +972,13 @@ fn soak_engine_cycle() {
         // reler a cópia do disco, como o usuário reabrindo o arquivo salvo
         let out = work.join(format!("copia-{i}.pdf"));
         std::fs::write(&out, &saved.bytes).expect("gravar cópia");
-        let reopened =
-            PdfiumEngine::open(Arc::from(saved.bytes.as_slice())).expect("reabrir cópia");
+        let from_disk = std::fs::read(&out).expect("reler cópia do disco");
+        assert_eq!(
+            from_disk.len(),
+            saved.bytes.len(),
+            "ciclo {i}: cópia gravada com tamanho diferente"
+        );
+        let reopened = PdfiumEngine::open(Arc::from(from_disk)).expect("reabrir cópia");
         let stored = reopened
             .annotations(PageNo::first())
             .expect("anotações da cópia");
@@ -982,8 +997,15 @@ fn soak_engine_cycle() {
         reopened.close();
         std::fs::remove_file(&out).expect("limpar cópia");
 
-        if i % 10 == 9 {
-            let (r, f, t) = proc_stats();
+        if i % 10 == 9 || i + 1 == cycles {
+            let Some((r, f, t)) = proc_stats() else {
+                assert!(
+                    !measured,
+                    "ciclo {}: /proc/self/status sumiu no meio do soak",
+                    i + 1
+                );
+                continue;
+            };
             println!(
                 "ciclo {:>3} {:<20} pages={} rss={:>6} MiB fds={} threads={} t={:.1}s",
                 i + 1,
@@ -1018,6 +1040,10 @@ fn soak_engine_cycle() {
         saved_bytes / (1024 * 1024),
         ap_failed
     );
+    if !measured {
+        println!("soak: /proc indisponível; assertivas de RSS, fds e threads puladas");
+        return;
+    }
     assert!(
         fds <= fds0 + 2,
         "vazou descritor de arquivo: {} -> {}",
@@ -1039,19 +1065,24 @@ fn soak_engine_cycle() {
     );
 }
 
-/// `(RSS em KiB, fds abertos, threads)` do processo de teste.
-fn proc_stats() -> (usize, usize, usize) {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let field = |name: &str| -> usize {
-        status
-            .lines()
-            .find(|l| l.starts_with(name))
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    };
-    let fds = std::fs::read_dir("/proc/self/fd")
-        .map(|dir| dir.count())
-        .unwrap_or(0);
-    (field("VmRSS:"), fds, field("Threads:"))
+/// `(RSS em KiB, fds abertos, threads)` do processo de teste, lido de
+/// `/proc/self`. `None` fora do Linux, onde `/proc` não existe.
+fn proc_stats() -> Option<(usize, usize, usize)> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let field = |name: &str| -> Option<usize> {
+            status
+                .lines()
+                .find(|l| l.starts_with(name))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        };
+        let fds = std::fs::read_dir("/proc/self/fd").ok()?.count();
+        Some((field("VmRSS:")?, fds, field("Threads:")?))
+    }
 }
