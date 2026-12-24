@@ -871,3 +871,187 @@ fn render_tally_without_a_success_names_the_failures() {
         "pixels= rgba_mib=0.0 mib_per_s=0.0 failures=3"
     );
 }
+
+/// Soak de um dia de escritório: alterna os PDFs de amostra abrindo, lendo
+/// (texto de todas as páginas e render em escala de leitura), marcando
+/// (destaque e nota), salvando a cópia, relendo a cópia e fechando, em ciclo
+/// sem pausa. A cada bloco mede RSS, fds e threads para pegar vazamento de
+/// motor, arquivo ou thread; no fim exige que os três fiquem estáveis.
+///
+/// `TSURO_SOAK_CYCLES=240 cargo test -p tsuro --release perf_bench -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn soak_office_day() {
+    use crate::engine::PdfiumEngine;
+    use crate::page::PageNo;
+    use crate::session::{AnnotColor, AnnotKind, Annotation, TextRange};
+
+    let cycles: usize = std::env::var("TSURO_SOAK_CYCLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let fixtures = fixtures();
+    assert!(!fixtures.is_empty(), "sem PDF de amostra");
+    let work = std::env::temp_dir().join(format!("tsuro-soak-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+
+    let (mut rss, mut fds, mut threads) = proc_stats();
+    let (rss0, fds0, threads0) = (rss, fds, threads);
+    let mut rss_after_warmup = rss;
+    let mut ap_failed = 0usize;
+    let mut saved_bytes = 0usize;
+    let started = Instant::now();
+
+    for i in 0..cycles {
+        let path = &fixtures[i % fixtures.len()];
+        let src = std::fs::read(path).expect("ler fixture");
+
+        // abrir
+        let engine = PdfiumEngine::open(Arc::from(src)).expect("abrir com Pdfium");
+        let pages = engine.page_count();
+        assert!(pages > 0, "ciclo {i}: PDF sem páginas");
+
+        // ler: texto de toda página e render da primeira em escala de leitura
+        let mut first_quads = Vec::new();
+        for p in 0..pages {
+            let page = PageNo::from_index(p);
+            let data = engine.page_data(page).expect("texto da página");
+            if p == 0 {
+                first_quads = data.text.glyphs.iter().map(|g| g.quad()).collect();
+            }
+        }
+        let bitmap = engine
+            .render(PageNo::first(), Scale::from_factor(1.5), 0)
+            .expect("render");
+        assert!(
+            bitmap.bitmap.width > 0 && bitmap.bitmap.height > 0,
+            "render vazio"
+        );
+
+        // marcar: destaque + nota no primeiro trecho com glifo
+        let mut annotations = Vec::new();
+        if let Some(q) = first_quads.first().copied() {
+            annotations.push(Annotation {
+                id: 1,
+                page: PageNo::first(),
+                range: TextRange { start: 0, end: 1 },
+                quads: vec![q],
+                kind: AnnotKind::Highlight,
+                color: AnnotColor::Yellow,
+                text: String::new(),
+                marker: None,
+            });
+            annotations.push(Annotation {
+                id: 2,
+                page: PageNo::first(),
+                range: TextRange { start: 1, end: 2 },
+                quads: vec![q],
+                kind: AnnotKind::Note,
+                color: AnnotColor::Yellow,
+                text: format!("nota do ciclo {i}"),
+                marker: None,
+            });
+        }
+
+        // salvar a cópia
+        let saved = engine.save_copy(&annotations).expect("salvar cópia");
+        ap_failed += saved.ap_failed_pages.len();
+        engine.close();
+        saved_bytes += saved.bytes.len();
+
+        // reler a cópia do disco, como o usuário reabrindo o arquivo salvo
+        let out = work.join(format!("copia-{i}.pdf"));
+        std::fs::write(&out, &saved.bytes).expect("gravar cópia");
+        let reopened =
+            PdfiumEngine::open(Arc::from(saved.bytes.as_slice())).expect("reabrir cópia");
+        let stored = reopened
+            .annotations(PageNo::first())
+            .expect("anotações da cópia");
+        assert_eq!(
+            stored.len(),
+            annotations.len(),
+            "ciclo {i}: anotações perdidas"
+        );
+        let dumped = format!("{stored:?}");
+        if !annotations.is_empty() {
+            assert!(
+                dumped.contains(&format!("nota do ciclo {i}")),
+                "ciclo {i}: nota não voltou da cópia"
+            );
+        }
+        reopened.close();
+        std::fs::remove_file(&out).expect("limpar cópia");
+
+        if i % 10 == 9 {
+            let (r, f, t) = proc_stats();
+            println!(
+                "ciclo {:>3} {:<20} pages={} rss={:>6} MiB fds={} threads={} t={:.1}s",
+                i + 1,
+                path.file_name().unwrap().to_string_lossy(),
+                pages,
+                r / 1024,
+                f,
+                t,
+                started.elapsed().as_secs_f64()
+            );
+            if i == 9 {
+                rss_after_warmup = r;
+            }
+            rss = r;
+            fds = f;
+            threads = t;
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&work);
+    println!(
+        "soak: {} ciclos em {:.1}s | RSS {} -> {} MiB (pós-aquecimento {} MiB) | fds {} -> {} | threads {} -> {} | cópias {} MiB | páginas sem /AP {}",
+        cycles,
+        started.elapsed().as_secs_f64(),
+        rss0 / 1024,
+        rss / 1024,
+        rss_after_warmup / 1024,
+        fds0,
+        fds,
+        threads0,
+        threads,
+        saved_bytes / (1024 * 1024),
+        ap_failed
+    );
+    assert!(
+        fds <= fds0 + 2,
+        "vazou descritor de arquivo: {} -> {}",
+        fds0,
+        fds
+    );
+    assert!(
+        threads <= threads0 + 1,
+        "vazou thread de motor: {} -> {}",
+        threads0,
+        threads
+    );
+    assert!(
+        rss <= rss_after_warmup + 150 * 1024,
+        "RSS cresceu {} MiB depois do aquecimento ({} -> {} MiB)",
+        (rss - rss_after_warmup) / 1024,
+        rss_after_warmup / 1024,
+        rss / 1024
+    );
+}
+
+/// `(RSS em KiB, fds abertos, threads)` do processo de teste.
+fn proc_stats() -> (usize, usize, usize) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| -> usize {
+        status
+            .lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    let fds = std::fs::read_dir("/proc/self/fd")
+        .map(|dir| dir.count())
+        .unwrap_or(0);
+    (field("VmRSS:"), fds, field("Threads:"))
+}
