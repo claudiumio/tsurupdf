@@ -6950,6 +6950,10 @@ impl Session {
                                     "{} {printer} (job {job})",
                                     ready.lang.pick("Enviado para", "Sent to")
                                 ));
+                                // A faixa mostra um aviso só, e o de salvar tem
+                                // precedência: sem limpar, um "Nada para salvar"
+                                // antigo esconderia a confirmação do envio.
+                                ready.save_status = None;
                             }
                             Err(err) => {
                                 if let Some(dialog) = ready.print_dialog.as_mut() {
@@ -7441,10 +7445,19 @@ impl Session {
     /// tela vazia e a segunda linha da tela de erro (L34).
     fn picker_unavailable(&mut self, notice: String) {
         match self {
-            Session::Ready(tabs) => match tabs.home.as_mut() {
-                Some(home) => home.open_notice = Some(notice),
-                None => tabs.open_error = Some(notice),
-            },
+            Session::Ready(tabs) => {
+                if let Some(home) = tabs.home.as_mut() {
+                    home.open_notice = Some(notice);
+                } else {
+                    tabs.open_error = Some(notice);
+                    // A faixa mostra um aviso só: avisos de salvar/imprimir
+                    // mais antigos (que têm precedência) esconderiam o de
+                    // seletor ausente.
+                    let ready = tabs.active_mut();
+                    ready.save_status = None;
+                    ready.print_status = None;
+                }
+            }
             Session::Empty(empty) => empty.open_notice = Some(notice),
             Session::Failed { warning, .. } => *warning = Some(notice),
             Session::Loading { .. } => {}
@@ -17768,6 +17781,35 @@ mod tests {
         });
     }
 
+    /// Com documento aberto o aviso de seletor ausente entra em `open_error`,
+    /// que a faixa mostra depois de `save_status` e `print_status`: os avisos
+    /// antigos saem para o novo aparecer.
+    #[test]
+    fn picker_notice_clears_older_statuses_in_the_open_tab() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.save_status = Some("Nada para salvar.".into());
+        ready.print_status = Some("Enviado para Jato (job 1)".into());
+        let mut session = Session::Ready(Tabs::single(ready));
+        session.picker_unavailable("sem seletor".into());
+        let Session::Ready(tabs) = &session else {
+            panic!("o aviso não troca o estado: {session:?}");
+        };
+        assert_eq!(tabs.open_error(), Some("sem seletor"));
+        let ready = tabs.active();
+        assert!(
+            ready.save_status.is_none(),
+            "status antigo de salvar esconderia o aviso: {:?}",
+            ready.save_status
+        );
+        assert!(
+            ready.print_status.is_none(),
+            "status antigo de enviar esconderia o aviso: {:?}",
+            ready.print_status
+        );
+    }
+
     /// O botão "Abrir outro" continua ligado ao seletor: uma escolha na tela de
     /// erro leva direto a abrir o arquivo (L34). O `PickFile` em si levanta o
     /// painel do SO e não roda em teste — o que se prova aqui é o roteamento
@@ -25521,6 +25563,44 @@ mod tests {
             panic!("expected Ready, got {session:?}");
         };
         assert!(ready.print_dialog.is_none());
+        assert_eq!(
+            ready.print_status.as_deref(),
+            Some("Enviado para Jato (job 7)")
+        );
+    }
+
+    /// A faixa mostra `save_status` antes de `print_status`: um "Nada para
+    /// salvar" antigo esconderia a confirmação de envio se não saísse.
+    #[test]
+    fn submitted_ok_clears_a_stale_save_status_so_the_sent_status_shows() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        let Session::Ready(ready) = &mut session else {
+            panic!("expected Ready, got {session:?}");
+        };
+        ready.save_status = Some("Nada para salvar.".into());
+        apply(&mut session, Message::PrintSubmit);
+        let Session::Ready(ready) = &session else {
+            panic!("expected Ready, got {session:?}");
+        };
+        let doc_gen = ready.open_gen;
+        apply(
+            &mut session,
+            Message::PrintSubmitted {
+                doc_gen,
+                printer: "Jato".into(),
+                result: Ok(7),
+            },
+        );
+        let Session::Ready(ready) = &session else {
+            panic!("expected Ready, got {session:?}");
+        };
+        assert!(
+            ready.save_status.is_none(),
+            "status antigo de salvar esconderia o envio: {:?}",
+            ready.save_status
+        );
         assert_eq!(
             ready.print_status.as_deref(),
             Some("Enviado para Jato (job 7)")
