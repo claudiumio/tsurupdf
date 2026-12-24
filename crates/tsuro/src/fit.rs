@@ -184,20 +184,24 @@ pub(crate) fn fit_at(name: &str, budget: f32, size: f32, weight: Weight) -> Stri
 
 /// Nome inteiro se couber em `budget` px; senão corta pelo fim e fecha com
 /// reticências + extensão original (e.g. `Relatorio….pdf`), preservando a extensão
-/// no fim do rótulo. Nome sem extensão termina em reticências. A elipse e a
-/// extensão só cedem se não couberem nem sozinhas.
+/// no fim do rótulo. Nome sem extensão termina em reticências. A extensão só
+/// fica quando cabe com a elipse e ao menos um caractere do tronco; senão o
+/// nome inteiro é medido, para uma pasta pontuada não perder o começo.
 pub(crate) fn fit_name_at(name: &str, budget: f32, size: f32, weight: Weight) -> String {
     let name: String = name.nfc().collect();
     if width_px_at(&name, size, weight) <= budget {
         return name;
     }
     let (stem, ext) = split_extension(&name);
-    let ext = if width_px_at(&format!("{ELLIPSIS}{ext}"), size, weight) <= budget {
-        ext
+    let preserve_ext = !ext.is_empty()
+        && stem.chars().next().is_some_and(|first| {
+            width_px_at(&format!("{first}{ELLIPSIS}{ext}"), size, weight) <= budget
+        });
+    let (stem, ext) = if preserve_ext {
+        (stem, ext)
     } else {
-        ""
+        (&name[..], "")
     };
-    let stem = if ext.is_empty() { &name } else { stem };
     let mut stem: Vec<char> = stem.chars().collect();
     loop {
         let mut out: String = stem.iter().copied().collect();
@@ -411,7 +415,8 @@ mod tests {
     }
 
     /// Pasta com ponto e sufixo largo não vira `…`: se a extensão não cabe
-    /// nem com a elipse, o nome inteiro é medido e o começo continua legível.
+    /// com a elipse e um caractere do tronco, o nome inteiro é medido e o
+    /// começo continua legível.
     #[test]
     fn dotted_folder_with_long_suffix_keeps_its_prefix() {
         let name = "Projects.WWWWWWWWWWWWWWWWWWWW";
@@ -424,6 +429,22 @@ mod tests {
         assert!(out.starts_with("Projects"), "{out}");
         assert!(out.ends_with('…'), "{out}");
         assert_ne!(out, "…");
+    }
+
+    /// Caso do TSUR-3: `v2.1` cabe? Não com a extensão inteira, então o
+    /// nome inteiro é cortado e o prefixo `v2.1` não some em `….relatorio…`.
+    #[test]
+    fn dotted_versioned_name_keeps_its_prefix_before_ellipsis() {
+        let name = "v2.1.relatorio_final_2024";
+        let out = fit_name_at(name, 138.0, 13.0, Weight::Regular);
+        assert!(
+            width_px(&out, 13.0) <= 138.0,
+            "mede {} px: {out}",
+            width_px(&out, 13.0)
+        );
+        assert!(out.starts_with("v2.1"), "{out}");
+        assert!(out.ends_with('…'), "{out}");
+        assert!(!out.starts_with('…'), "elipse não abre o rótulo: {out}");
     }
 
     #[test]

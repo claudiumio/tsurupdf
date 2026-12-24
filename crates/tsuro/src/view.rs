@@ -5956,6 +5956,16 @@ fn card_detail(detail: &str) -> String {
     crate::fit::fit_at(detail, HOME_TEXT_W, 11.0, crate::fit::Weight::Regular)
 }
 
+/// Dica do cartão: título inteiro e, quando o detalhe foi cortado, o
+/// detalhe inteiro também.
+fn card_tip(title: &str, detail: &str) -> String {
+    if card_detail(detail) == detail {
+        title.to_string()
+    } else {
+        format!("{title} — {detail}")
+    }
+}
+
 /// Moldura comum dos cartões: área de prévia em cima, ícone + nome + detalhe
 /// embaixo; o cartão inteiro é o botão.
 fn home_card<'a>(
@@ -5971,6 +5981,7 @@ fn home_card<'a>(
         .height(Length::Fixed(HOME_PAGE_INSET_TOP + HOME_PREVIEW_H))
         .clip(true)
         .style(kiri::home_preview_style(t));
+    let tip_label = card_tip(&title, &detail);
     let name = card_title(&title);
     let detail = card_detail(&detail);
     let footer = row![
@@ -5999,7 +6010,7 @@ fn home_card<'a>(
             .padding(HOME_CARD_PAD)
             .style(kiri::home_card_style(t))
             .on_press(message),
-        title,
+        tip_label,
         Position::Bottom,
     )
 }
@@ -9150,7 +9161,7 @@ mod tests {
     /// extensão e preserva nome curto, sem extensão e Unicode.
     #[test]
     fn home_card_names_fit_the_miolo_with_ellipsis_and_extension() {
-        use super::{card_detail, card_title, HOME_TEXT_W};
+        use super::{card_detail, card_tip, card_title, HOME_TEXT_W};
         assert_eq!(HOME_TEXT_W, 138.0);
         let old = super::middle_truncate("GABARITO Q... ESTUDO.pdf", 22);
         assert!(
@@ -9189,11 +9200,24 @@ mod tests {
             crate::fit::width_px(&dotted_folder, 13.0) <= HOME_TEXT_W + 0.01,
             "{dotted_folder}"
         );
+        let versioned = card_title("v2.1.relatorio_final_2024");
+        assert!(
+            versioned.starts_with("v2.1") && versioned.ends_with('…'),
+            "{versioned}"
+        );
         let parent = "pasta_com_um_nome_bem_longo_que_nao_caberia_na_linha";
         let detail = card_detail(parent);
         let width = crate::fit::width_px(&detail, 11.0);
         assert!(width <= HOME_TEXT_W + 0.01, "detalhe mede {width} px");
         assert!(detail.contains('…'), "{detail}");
+        assert_eq!(
+            card_tip("contrato.pdf", "docs"),
+            "contrato.pdf",
+            "detalhe curto não entra na dica"
+        );
+        let tip = card_tip("contrato.pdf", parent);
+        assert!(tip.contains("contrato.pdf"), "{tip}");
+        assert!(tip.contains(parent), "dica guarda o detalhe inteiro: {tip}");
     }
 
     #[test]
