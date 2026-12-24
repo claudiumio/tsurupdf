@@ -6622,7 +6622,9 @@ impl Session {
                 // Modais (editor da nota do marcador, cartão de impressão) e a
                 // paleta fecham com ele; sem eles, nenhum rascunho, painel ou
                 // busca é tocado, e o campo apenas perde o foco
-                // (#CLA-70, #288, #221).
+                // (#CLA-70, #288, #221). Ajustes fecha de primeira quando é a
+                // camada de cima (#TSUR-371): o campo de busca focado captura
+                // o primeiro Esc só para desfocar.
                 if self.shown_palette().is_some() {
                     return self.palette_close();
                 }
@@ -6630,6 +6632,21 @@ impl Session {
                     return self.update(Message::BookmarkNoteCancel);
                 }
                 if matches!(self, Session::Ready(tabs) if tabs.print_dialog.is_some()) {
+                    return self.update(Message::ClosePrintDialog);
+                }
+                let layer_above_settings = match self {
+                    Session::Empty(home) => home.about_open,
+                    Session::Ready(tabs) => {
+                        tabs.close_prompt()
+                            || tabs.recovery_prompt()
+                            || tabs.position_offer.is_some()
+                            || tabs.note_draft.is_some()
+                            || tabs.save_warning
+                            || tabs.about_open
+                    }
+                    _ => false,
+                };
+                if self.settings().open && !layer_above_settings {
                     return self.update(Message::ClosePrintDialog);
                 }
                 Task::none()
@@ -19275,6 +19292,58 @@ mod tests {
         );
         apply(&mut session, Message::RotateView);
         assert_eq!(active_ready(&session).view_rotation, 1);
+    }
+
+    /// Regressão TSUR-371: no Windows real o campo "Buscar ajustes" focado
+    /// captura o primeiro Esc (`Captured`), e Ajustes tem de fechar nesse
+    /// mesmo Esc; o teste acima só cobria `Ignored`.
+    #[test]
+    fn escape_captured_closes_settings_on_the_first_press() {
+        use iced::event::Status;
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        let mut session = Session::Ready(Tabs::single(tool_ready()));
+        apply(&mut session, Message::ToggleSettings);
+        assert!(session.settings().open);
+        let esc = || {
+            keyboard_message(
+                Key::Named(Named::Escape),
+                Modifiers::empty(),
+                Status::Captured,
+            )
+            .expect("Esc capturado mapeia")
+        };
+        let first = esc();
+        assert!(matches!(first, Message::EscapeCaptured));
+        apply(&mut session, first);
+        assert!(!session.settings().open, "o primeiro Esc fecha Ajustes");
+
+        // Com consulta digitada, o Esc da busca limpa a consulta antes de
+        // fechar, como no caminho sem campo focado.
+        apply(&mut session, Message::ToggleSettings);
+        apply(&mut session, Message::SettingsQuery("fonte".into()));
+        apply(&mut session, esc());
+        assert!(session.settings().open, "a vista fica no primeiro Esc");
+        assert!(session.settings().query.is_empty(), "a consulta foi limpa");
+        apply(&mut session, esc());
+        assert!(!session.settings().open, "o Esc seguinte fecha Ajustes");
+
+        // Camada acima de Ajustes fecha primeiro: o diálogo de impressão
+        // aberto por baixo leva o primeiro Esc, Ajustes fica para o segundo.
+        apply(&mut session, Message::OpenPrintDialog);
+        apply(&mut session, Message::ToggleSettings);
+        assert!(active_ready(&session).print_dialog.is_some());
+        assert!(session.settings().open);
+        apply(&mut session, esc());
+        assert!(active_ready(&session).print_dialog.is_none());
+        assert!(session.settings().open, "a camada de cima fecha primeiro");
+        apply(&mut session, esc());
+        assert!(!session.settings().open, "Ajustes fecha no Esc seguinte");
+
+        let mut empty = Session::Empty(EmptyState::default());
+        apply(&mut empty, Message::ToggleSettings);
+        assert!(empty.settings().open);
+        apply(&mut empty, esc());
+        assert!(!empty.settings().open, "Ajustes fecha no Início também");
     }
 
     #[test]
