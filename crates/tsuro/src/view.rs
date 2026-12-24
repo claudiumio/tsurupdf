@@ -9180,6 +9180,15 @@ mod tests {
         assert!(out.ends_with('…') && !out.contains(".pdf"), "{out}");
         assert_eq!(card_title("guia-folio.pdf"), "guia-folio.pdf");
         assert_eq!(card_title("contrato.pdf"), "contrato.pdf");
+        let dotted_folder = card_title("Projects.WWWWWWWWWWWWWWWWWWWW");
+        assert!(
+            dotted_folder.starts_with("Projects") && dotted_folder.ends_with('…'),
+            "{dotted_folder}"
+        );
+        assert!(
+            crate::fit::width_px(&dotted_folder, 13.0) <= HOME_TEXT_W + 0.01,
+            "{dotted_folder}"
+        );
         let parent = "pasta_com_um_nome_bem_longo_que_nao_caberia_na_linha";
         let detail = card_detail(parent);
         let width = crate::fit::width_px(&detail, 11.0);

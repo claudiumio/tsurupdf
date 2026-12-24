@@ -192,6 +192,12 @@ pub(crate) fn fit_name_at(name: &str, budget: f32, size: f32, weight: Weight) ->
         return name;
     }
     let (stem, ext) = split_extension(&name);
+    let ext = if width_px_at(&format!("{ELLIPSIS}{ext}"), size, weight) <= budget {
+        ext
+    } else {
+        ""
+    };
+    let stem = if ext.is_empty() { &name } else { stem };
     let mut stem: Vec<char> = stem.chars().collect();
     loop {
         let mut out: String = stem.iter().copied().collect();
@@ -402,6 +408,22 @@ mod tests {
             fit_name_at(&decomposed, 400.0, 13.0, Weight::Regular),
             composed
         );
+    }
+
+    /// Pasta com ponto e sufixo largo não vira `…`: se a extensão não cabe
+    /// nem com a elipse, o nome inteiro é medido e o começo continua legível.
+    #[test]
+    fn dotted_folder_with_long_suffix_keeps_its_prefix() {
+        let name = "Projects.WWWWWWWWWWWWWWWWWWWW";
+        let out = fit_name_at(name, 138.0, 13.0, Weight::Regular);
+        assert!(
+            width_px(&out, 13.0) <= 138.0,
+            "mede {} px: {out}",
+            width_px(&out, 13.0)
+        );
+        assert!(out.starts_with("Projects"), "{out}");
+        assert!(out.ends_with('…'), "{out}");
+        assert_ne!(out, "…");
     }
 
     #[test]
