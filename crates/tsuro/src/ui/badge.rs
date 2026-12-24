@@ -39,9 +39,10 @@ const TRACK_AIR: f32 = 2.0;
 /// Teto da tag em px, medido no Medium. Uma nightly completa
 /// (`v0.9.2-nightly.20261224.187`, ~166 px) empurra a pílula para ~285 px: a
 /// pílula do documento sai do eixo em 1024 e a trilha colide com ela na janela
-/// mínima. Com o teto, a pílula cabe em ~177 px nas duas pontas do chrome e a
-/// tag longa entra com reticências no meio, preservando início e fim.
-pub const TAG_MAX: f32 = 60.0;
+/// mínima. Com o teto, a pílula cabe em ~163 px — a folga real do orçamento no
+/// piso de 700 px, inclusive no macOS — e a tag longa entra com reticências no
+/// meio, preservando início e fim.
+pub const TAG_MAX: f32 = 49.0;
 
 /// Tamanho do rótulo e vão entre glifo e texto, em px. O par 12/15 é o
 /// `Callout` da escala (`TextKind::Callout`), não a entrelinha padrão do iced.
@@ -59,11 +60,13 @@ pub fn spec(metrics: Metrics) -> Spec {
 }
 
 /// A tag como a pílula a desenha: inteira quando cabe em [`TAG_MAX`], senão
-/// elipse no meio medida pela mesma tabela de avanços do `width`. A cauda do
-/// corte pode começar no ponto que separa a versão do run (`.187`); repetir o
-/// ponto depois da elipse lê como quatro pontos (`v0.9….187`), então ele sai.
+/// elipse no meio medida pela mesma tabela de avanços do `width`. O corte pode
+/// deixar um ponto colado nos dois lados da elipse (`v0.9….187`, `v0.…187`);
+/// ponto junto de elipse lê como quatro pontos, então ele sai.
 fn shown_tag(tag: &str, spec: Spec) -> String {
-    fit_at(tag, TAG_MAX, spec.text, Weight::Medium).replace("….", "…")
+    fit_at(tag, TAG_MAX, spec.text, Weight::Medium)
+        .replace("….", "…")
+        .replace(".…", "…")
 }
 
 /// Largura que a barra precisa reservar para a pílula, medida pela mesma
@@ -395,11 +398,11 @@ mod tests {
 
     #[test]
     fn width_reserves_what_the_pill_draws() {
-        // Desenhado no render de 1024 com Inter real: 172 px para a nightly
+        // Desenhado no render de 1024 com Inter real: 159 px para a nightly
         // longa (já truncada) e 171,4 px para o reinício. A reserva tem de
         // cobrir o desenho — curta corta o texto, e é o orçamento da pílula do
         // documento que paga a diferença.
-        let painted = 172.0;
+        let painted = 159.0;
         let w = width("Nova versão", Some("v0.9.2-nightly.20261224.187"));
         assert!(
             (painted..=painted + 8.0).contains(&w),
@@ -423,8 +426,8 @@ mod tests {
         let long = "v0.9.2-nightly.20261224.187";
         let shown = shown_tag(long, spec);
         assert_eq!(
-            shown, "v0.9…187",
-            "início e run preservados, sem ponto duplicado"
+            shown, "v0…187",
+            "prefixo e run preservados, sem ponto colado à elipse"
         );
         assert!(width_px_at(&shown, spec.text, Weight::Medium) <= TAG_MAX);
         assert_eq!(
@@ -434,7 +437,7 @@ mod tests {
         );
 
         let w = width("Nova versão", Some(long));
-        assert!(w <= 180.0, "a pílula longa cabe no orçamento da barra: {w}");
+        assert!(w <= 167.0, "a pílula longa cabe no orçamento da barra: {w}");
         assert_eq!(
             w,
             width("Nova versão", Some(shown.as_str())),
@@ -445,7 +448,7 @@ mod tests {
             "v0.9.10-nightly.20261224.999",
         ] {
             let w = width("Nova versão", Some(other));
-            assert!(w <= 180.0, "{other}: {w}");
+            assert!(w <= 167.0, "{other}: {w}");
         }
     }
 

@@ -8728,11 +8728,20 @@ mod tests {
         let tag = "v0.9.2-nightly.20261224.187";
         let reserved = update_badge_width(t, &UpdateState::Available(tag.into()));
         assert!(
-            (150.0..=180.0).contains(&reserved),
-            "a nightly longa cabe no orçamento: {reserved}"
+            (150.0..=167.0).contains(&reserved),
+            "a nightly longa cabe no orçamento de 700 px no macOS: {reserved}"
         );
         let pill = drawn_pill();
-        let search_w = 20.0 + 150.0 + 16.0 + 20.0;
+        let field = crate::ui::field::spec();
+        let search_w = field.frame_padding.left
+            + field.frame_padding.right
+            + field.icon
+            + 2.0 * field.gap
+            + super::SEARCH_INPUT_W;
+        assert_eq!(
+            search_w, 194.0,
+            "moldura 20 + ícone 16 + vãos 8 + input 150"
+        );
         for metrics in [
             Metrics::for_platform(Platform::MacOs),
             Metrics::for_platform(Platform::Windows),
@@ -8742,7 +8751,7 @@ mod tests {
             let frame = (super::ROOT_PAD + left, super::ROOT_PAD + right);
             let lead = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
             let before = lead + super::TAB_CENTER_GAP;
-            let trail = search_w + 1.0 + metrics.button + reserved + 2.0 * 6.0;
+            let trail = search_w + 1.0 + metrics.button + reserved + 2.0 * 6.0 + 4.0;
             for window in [1024.0, 1600.0] {
                 let shift =
                     super::centered_lead(window, frame, before, pill, trail, super::TAB_CENTER_GAP);
@@ -8752,9 +8761,6 @@ mod tests {
                     "{:?} em {window}: centro {center}",
                     metrics.platform
                 );
-            }
-            if metrics.unified_title() {
-                continue;
             }
             let shift = super::centered_lead(
                 MIN_WINDOW_WIDTH,
