@@ -872,7 +872,7 @@ fn render_tally_without_a_success_names_the_failures() {
     );
 }
 
-/// Soak de um dia de escritório: alterna os PDFs de amostra abrindo, lendo
+/// Soak de ciclo completo do motor: alterna os PDFs de amostra abrindo, lendo
 /// (texto de todas as páginas e render em escala de leitura), marcando
 /// (destaque e nota), salvando a cópia, relendo a cópia e fechando, em ciclo
 /// sem pausa. A cada bloco mede RSS, fds e threads para pegar vazamento de
@@ -881,7 +881,7 @@ fn render_tally_without_a_success_names_the_failures() {
 /// `TSURO_SOAK_CYCLES=240 cargo test -p tsuro --release perf_bench -- --ignored --nocapture --test-threads=1`
 #[test]
 #[ignore]
-fn soak_office_day() {
+fn soak_engine_cycle() {
     use crate::engine::PdfiumEngine;
     use crate::page::PageNo;
     use crate::session::{AnnotColor, AnnotKind, Annotation, TextRange};
