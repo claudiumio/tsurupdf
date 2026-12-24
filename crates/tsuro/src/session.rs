@@ -20948,11 +20948,13 @@ mod tests {
         assert!(!ready.can_annot_undo());
     }
 
-    /// Toda camada modal sai agora de `view::modal_layer`, e o clique no fundo
-    /// envia a mensagem de cancelar daquela camada: cada uma tem de fechar a sua
-    /// e só ela. As camadas que dependem de estado que o fixture não alcança
-    /// (recuperação, posição, aviso de assinado, aviso do temporário) ficam de
-    /// fora; as que abrem por mensagem entram todas.
+    /// As mensagens de cancelar que o clique no fundo de cada camada envia: cada
+    /// uma fecha a sua e não mexe na de baixo quando o estado tem duas. O wiring
+    /// scrim→mensagem mora em `view::modal_layer` e não é observável daqui — o
+    /// iced 0.13 não expõe a árvore de elementos —, então esta prova cobre o
+    /// lado do estado. As camadas que dependem de estado que o fixture não
+    /// alcança (recuperação, posição, aviso de assinado, aviso do temporário)
+    /// ficam de fora; as que abrem por mensagem entram todas.
     #[test]
     fn each_modal_cancel_message_closes_its_own_layer() {
         let Some(mut ready) = sample_ready() else {
@@ -20980,6 +20982,26 @@ mod tests {
         assert!(!closed(&session));
         apply(&mut session, Message::NoteCancel);
         assert!(closed(&session), "NotaCancel fecha o post-it");
+
+        // Duas camadas no estado ao mesmo tempo: cancelar a de cima (paleta) não
+        // pode fechar a de baixo (post-it), que é o "só a sua" do teste.
+        match &mut session {
+            Session::Ready(tabs) => tabs.active_mut().note_draft = Some(dummy_draft_with("nova")),
+            _ => unreachable!(),
+        }
+        apply(&mut session, Message::OpenPalette);
+        apply(&mut session, Message::PaletteClose);
+        match &mut session {
+            Session::Ready(tabs) => {
+                assert!(!tabs.palette_open(), "PaletteClose fecha a paleta");
+                assert!(
+                    tabs.active().note_draft.is_some(),
+                    "cancelar a paleta não fecha o post-it"
+                );
+                tabs.active_mut().note_draft = None;
+            }
+            _ => unreachable!(),
+        }
 
         // Nota do marcador: o fundo cancela.
         apply(&mut session, Message::EditBookmarkNote);

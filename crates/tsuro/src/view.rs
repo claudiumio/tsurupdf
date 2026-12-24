@@ -2367,6 +2367,10 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
 /// Centro da janela, para as camadas modais que não ancoram.
 const MODAL_CENTER: (Alignment, Alignment) = (Alignment::Center, Alignment::Center);
 
+/// Topo da paleta (Spotlight/VSCode), 64 px abaixo da borda — fora da escala do
+/// `kiri`, que para em `S24`.
+const PALETTE_TOP: f32 = 64.0;
+
 /// Camada modal: o fundo escurece e fecha no clique (`cancel`); o cartão engole
 /// o clique (`PrintNop` é no-op), então nada atravessa para o documento atrás.
 /// `align` e `padding` põem o cartão onde o componente pede — centro, canto ou
@@ -2411,7 +2415,7 @@ fn overflow_layer(tabs: &Tabs, t: Tokens) -> Element<'_, Message> {
         (Alignment::End, Alignment::Start),
         Padding {
             top,
-            right: 8.0,
+            right: kiri::spacing(kiri::Spacing::S8),
             bottom: 0.0,
             left: 0.0,
         },
@@ -5261,7 +5265,7 @@ fn palette_layer(palette: &PaletteState, t: Tokens) -> Element<'_, Message> {
         Message::PaletteClose,
         (Alignment::Center, Alignment::Start),
         Padding {
-            top: 64.0,
+            top: PALETTE_TOP,
             right: 0.0,
             bottom: 0.0,
             left: 0.0,
