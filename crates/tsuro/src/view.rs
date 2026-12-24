@@ -5777,6 +5777,17 @@ const HOME_MAX_W: f32 = 1000.0;
 /// Cartão do Início e a área da página dentro da prévia (a prévia do motor
 /// vem recortada nessa proporção — ver `Session::schedule_thumb`).
 const HOME_CARD_W: f32 = 184.0;
+const HOME_CARD_PAD: f32 = 6.0;
+const HOME_CARD_BORDER: f32 = 1.0;
+const HOME_FOOTER_PAD_X: f32 = 4.0;
+const HOME_FOOTER_GLYPH: f32 = 16.0;
+const HOME_FOOTER_GAP: f32 = 8.0;
+/// Largura útil do nome e do detalhe: desconta padding e borda do cartão,
+/// padding do rodapé, o glifo e o vão entre glifo e texto.
+const HOME_TEXT_W: f32 = HOME_CARD_W
+    - 2.0 * (HOME_CARD_PAD + HOME_CARD_BORDER + HOME_FOOTER_PAD_X)
+    - HOME_FOOTER_GLYPH
+    - HOME_FOOTER_GAP;
 pub const HOME_PREVIEW_W: f32 = 144.0;
 pub const HOME_PREVIEW_H: f32 = 108.0;
 /// Respiro da página dentro da área de prévia (topo e laterais).
@@ -5934,6 +5945,17 @@ fn folder_card<'a>(entry: &FsEntry, t: Tokens) -> Element<'a, Message> {
     )
 }
 
+/// Nome do cartão cortado pela largura real: cabe no miolo e fecha em
+/// reticências + extensão. O título inteiro continua na dica (`tip`).
+fn card_title(name: &str) -> String {
+    crate::fit::fit_name_at(name, HOME_TEXT_W, 13.0, crate::fit::Weight::Regular)
+}
+
+/// Detalhe do cartão (pasta-mãe) medido na mesma largura útil, em 11 px.
+fn card_detail(detail: &str) -> String {
+    crate::fit::fit_at(detail, HOME_TEXT_W, 11.0, crate::fit::Weight::Regular)
+}
+
 /// Moldura comum dos cartões: área de prévia em cima, ícone + nome + detalhe
 /// embaixo; o cartão inteiro é o botão.
 fn home_card<'a>(
@@ -5949,27 +5971,32 @@ fn home_card<'a>(
         .height(Length::Fixed(HOME_PAGE_INSET_TOP + HOME_PREVIEW_H))
         .clip(true)
         .style(kiri::home_preview_style(t));
+    let name = card_title(&title);
+    let detail = card_detail(&detail);
     let footer = row![
         glyph,
         column![
-            text(middle_truncate(&title, 22))
-                .size(13)
-                .wrapping(text::Wrapping::None),
-            text(middle_truncate(&detail, 26))
+            text(name).size(13).wrapping(text::Wrapping::None),
+            text(detail)
                 .size(11)
                 .color(t.muted)
                 .wrapping(text::Wrapping::None),
         ]
         .spacing(2),
     ]
-    .spacing(8)
+    .spacing(HOME_FOOTER_GAP)
     .align_y(Alignment::Center)
-    .padding(Padding::from([8, 4]));
+    .padding(Padding {
+        top: 8.0,
+        right: HOME_FOOTER_PAD_X,
+        bottom: 8.0,
+        left: HOME_FOOTER_PAD_X,
+    });
     tip(
         t,
         button(column![preview, footer])
             .width(Length::Fixed(HOME_CARD_W))
-            .padding(6)
+            .padding(HOME_CARD_PAD)
             .style(kiri::home_card_style(t))
             .on_press(message),
         title,
@@ -9115,6 +9142,49 @@ mod tests {
             sweep_x(u16::MAX, LOADING_BAR_W),
             sweep_x(u16::MAX % LOADING_STEPS, LOADING_BAR_W)
         );
+    }
+
+    /// Regressão do transbordo horizontal dos cartões do Início: o corte por
+    /// 22 caracteres deixava `GABARITO Q… ESTUDO.pdf` com 172,8 px num miolo
+    /// de 138 px. O corte medido cabe no cartão, termina em reticências +
+    /// extensão e preserva nome curto, sem extensão e Unicode.
+    #[test]
+    fn home_card_names_fit_the_miolo_with_ellipsis_and_extension() {
+        use super::{card_detail, card_title, HOME_TEXT_W};
+        assert_eq!(HOME_TEXT_W, 138.0);
+        let old = super::middle_truncate("GABARITO Q... ESTUDO.pdf", 22);
+        assert!(
+            crate::fit::width_px(&old, 13.0) > HOME_TEXT_W,
+            "a sonda antiga tem de transbordar: {old}"
+        );
+        let names = [
+            "GABARITO Q... ESTUDO.pdf",
+            "RELAÇÃO_DE_ÇÕES_ÓRGÃOS.pdf",
+            "Relatorio_de_Atividades_2024_final_v3.pdf",
+            "\u{6771}\u{4eac}\u{306e}\u{6587}\u{66f8}\u{306e}\u{66f8}\u{304d}\u{65b9}_2024_11_capitulo_final_revisado.pdf",
+            "Relatório_\u{1f600}_2024_versao_final.pdf",
+        ];
+        for name in names {
+            let out = card_title(name);
+            let width = crate::fit::width_px(&out, 13.0);
+            assert!(width <= HOME_TEXT_W + 0.01, "{out} mede {width} px");
+            assert!(out.contains('…'), "{out} devia ter reticências");
+            assert!(out.ends_with("….pdf"), "extensão final: {out}");
+        }
+        let sem_ext = "Relatorio_sem_extensao_bem_longo_para_nao_caber";
+        let out = card_title(sem_ext);
+        assert!(
+            crate::fit::width_px(&out, 13.0) <= HOME_TEXT_W + 0.01,
+            "{out}"
+        );
+        assert!(out.ends_with('…') && !out.contains(".pdf"), "{out}");
+        assert_eq!(card_title("guia-folio.pdf"), "guia-folio.pdf");
+        assert_eq!(card_title("contrato.pdf"), "contrato.pdf");
+        let parent = "pasta_com_um_nome_bem_longo_que_nao_caberia_na_linha";
+        let detail = card_detail(parent);
+        let width = crate::fit::width_px(&detail, 11.0);
+        assert!(width <= HOME_TEXT_W + 0.01, "detalhe mede {width} px");
+        assert!(detail.contains('…'), "{detail}");
     }
 
     #[test]

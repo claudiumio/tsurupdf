@@ -182,11 +182,49 @@ pub(crate) fn fit_at(name: &str, budget: f32, size: f32, weight: Weight) -> Stri
     }
 }
 
+/// Nome inteiro se couber em `budget` px; senão corta pelo fim e fecha com
+/// reticências + extensão original (e.g. `Relatorio….pdf`), preservando a extensão
+/// no fim do rótulo. Nome sem extensão termina em reticências. A elipse e a
+/// extensão só cedem se não couberem nem sozinhas.
+pub(crate) fn fit_name_at(name: &str, budget: f32, size: f32, weight: Weight) -> String {
+    let name: String = name.nfc().collect();
+    if width_px_at(&name, size, weight) <= budget {
+        return name;
+    }
+    let (stem, ext) = split_extension(&name);
+    let mut stem: Vec<char> = stem.chars().collect();
+    loop {
+        let mut out: String = stem.iter().copied().collect();
+        out.push(ELLIPSIS);
+        out.push_str(ext);
+        if width_px_at(&out, size, weight) <= budget {
+            return out;
+        }
+        if stem.pop().is_none() {
+            break;
+        }
+    }
+    let minimal = format!("{ELLIPSIS}{ext}");
+    if width_px_at(&minimal, size, weight) <= budget {
+        minimal
+    } else {
+        ELLIPSIS.to_string()
+    }
+}
+
+/// `nome.pdf` → (`nome`, `.pdf`); sem ponto interior, tudo é tronco.
+fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use unicode_normalization::UnicodeNormalization;
 
-    use crate::fit::{advance, advance_at, fit_at, width_px, width_px_at, Weight};
+    use crate::fit::{advance, advance_at, fit_at, fit_name_at, width_px, width_px_at, Weight};
     use crate::kiri::TAB_NAME_MAX;
 
     /// Nomes reais e os piores casos: acento longo, CJK e emoji.
@@ -321,6 +359,54 @@ mod tests {
         for name in NAMES {
             assert_eq!(fit_at(name, 5.0, 13.0, Weight::Regular), "…");
         }
+    }
+
+    #[test]
+    fn card_name_keeps_extension_and_ellipsis_within_budget() {
+        let budget = 138.0;
+        for name in [
+            "GABARITO Q... ESTUDO.pdf",
+            "RELAÇÃO_DE_ÇÕES_ÓRGÃOS.pdf",
+            "Relatorio_de_Atividades_2024_final_v3.pdf",
+            "\u{6771}\u{4eac}\u{306e}\u{6587}\u{66f8}\u{306e}\u{66f8}\u{304d}\u{65b9}_2024.pdf",
+            "Relatório_\u{1f600}_2024_versao_final.pdf",
+        ] {
+            let out = fit_name_at(name, budget, 13.0, Weight::Regular);
+            assert!(
+                width_px_at(&out, 13.0, Weight::Regular) <= budget,
+                "{out} passa de {budget}"
+            );
+            assert!(out.contains('…'), "{out} devia ter reticências");
+            assert!(out.ends_with(".pdf"), "extensão no fim: {out}");
+            assert!(out.ends_with("….pdf"), "fim reticências + extensão: {out}");
+        }
+    }
+
+    #[test]
+    fn card_name_without_extension_ends_in_ellipsis() {
+        let name = "Relatorio_sem_extensao_bem_longo_para_nao_caber";
+        let out = fit_name_at(name, 138.0, 13.0, Weight::Regular);
+        assert!(width_px(&out, 13.0) <= 138.0, "{out}");
+        assert!(out.ends_with('…') && !out.contains(".pdf"), "{out}");
+        assert_eq!(fit_name_at("curto", 138.0, 13.0, Weight::Regular), "curto");
+    }
+
+    #[test]
+    fn card_short_names_pass_intact() {
+        for name in ["guia-folio.pdf", "contrato.pdf", "nota"] {
+            assert_eq!(fit_name_at(name, 138.0, 13.0, Weight::Regular), name);
+        }
+        let composed = "Locação_e_Ação_2024.pdf";
+        let decomposed: String = composed.nfd().collect();
+        assert_eq!(
+            fit_name_at(&decomposed, 400.0, 13.0, Weight::Regular),
+            composed
+        );
+    }
+
+    #[test]
+    fn card_extreme_budget_falls_back_to_ellipsis() {
+        assert_eq!(fit_name_at("contrato.pdf", 5.0, 13.0, Weight::Regular), "…");
     }
 
     #[test]
