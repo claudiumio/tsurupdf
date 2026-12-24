@@ -50,8 +50,14 @@ fn fit_weight(surface: Surface) -> crate::fit::Weight {
 /// desenhado: na ativa, a fonte é mais larga e o mesmo orçamento devolve menos
 /// glifos.
 pub fn fit_label(name: &str, surface: Surface) -> String {
+    fit_label_to(name, surface, kiri::TAB_NAME_MAX)
+}
+
+/// Mesmo corte, com teto menor quando a barra apertada precisa abrir espaço
+/// para a busca sem cobrir o campo.
+pub(crate) fn fit_label_to(name: &str, surface: Surface, max: f32) -> String {
     let style = label_style(surface);
-    crate::fit::fit_at(name, kiri::TAB_NAME_MAX, style.size, fit_weight(surface))
+    crate::fit::fit_at(name, max.max(0.0), style.size, fit_weight(surface))
 }
 
 /// Largura de um rótulo já cortado, no peso do papel. É o número que o
