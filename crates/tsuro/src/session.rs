@@ -824,7 +824,7 @@ fn export_annotations(
             .into(),
         );
     }
-    let md = annotations_markdown(&doc_file_name(source), annotations, text, labels)?;
+    let md = annotations_markdown(&doc_file_name(source), annotations, text, labels, lang)?;
     Some(match std::fs::write(&dest, md + "\n") {
         Ok(()) => format!(
             "{} {}",
@@ -1166,6 +1166,7 @@ fn annotations_markdown(
     annotations: &[Annotation],
     text: &[Option<TextLayer>],
     labels: &PageLabels,
+    lang: Lang,
 ) -> Option<String> {
     if annotations.is_empty() {
         return None;
@@ -1174,7 +1175,11 @@ fn annotations_markdown(
     sorted.sort_by_key(|a| (a.page.index(), a.range.start));
     let doc_name = doc_name.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut lines = vec![
-        format!("## Destaques — {}", md_escape(&doc_name)),
+        format!(
+            "## {} — {}",
+            lang.pick("Destaques", "Highlights"),
+            md_escape(&doc_name)
+        ),
         String::new(),
     ];
     for annot in sorted {
@@ -1193,7 +1198,8 @@ fn annotations_markdown(
             })
             .unwrap_or_default();
         let quote = if quote.is_empty() {
-            "_(trecho indisponível)_".to_string()
+            lang.pick("_(trecho indisponível)_", "_(excerpt unavailable)_")
+                .to_string()
         } else {
             format!("\"{}\"", md_escape(&quote))
         };
@@ -1218,13 +1224,16 @@ fn annotations_markdown(
             Some(label) => format!("p.{n} ({})", md_escape(label)),
             None => format!("p.{n}"),
         };
-        lines.push(match annot.kind {
-            AnnotKind::Note if !note.is_empty() => format!("- {page} — {quote} — Nota: \"{note}\""),
-            AnnotKind::Note => format!("- {page} — {quote} _(nota)_"),
-            AnnotKind::Highlight => format!("- {page} — {quote} _(destaque)_"),
-            AnnotKind::Underline => format!("- {page} — {quote} _(sublinhado)_"),
-            AnnotKind::Strikeout => format!("- {page} — {quote} _(riscado)_"),
-        });
+        let kind = match annot.kind {
+            AnnotKind::Note if !note.is_empty() => {
+                format!("— {}: \"{note}\"", lang.pick("Nota", "Note"))
+            }
+            AnnotKind::Note => lang.pick("_(nota)_", "_(note)_").into(),
+            AnnotKind::Highlight => lang.pick("_(destaque)_", "_(highlight)_").into(),
+            AnnotKind::Underline => lang.pick("_(sublinhado)_", "_(underline)_").into(),
+            AnnotKind::Strikeout => lang.pick("_(riscado)_", "_(strikeout)_").into(),
+        };
+        lines.push(format!("- {page} — {quote} {kind}"));
     }
     Some(lines.join("\n"))
 }
@@ -5930,6 +5939,7 @@ impl Session {
                             &ready.annotations,
                             &ready.pages.text,
                             &ready.labels,
+                            ready.lang,
                         ) {
                             ready.save_status = Some(
                                 ready
@@ -19297,7 +19307,8 @@ mod tests {
             fake_annot(2, 0, 16, 23, AnnotKind::Strikeout, ""),
             fake_annot(3, 0, 0, 8, AnnotKind::Highlight, ""),
         ];
-        let md = annotations_markdown("guia.pdf", &annots, &text, &PageLabels::default()).unwrap();
+        let md = annotations_markdown("guia.pdf", &annots, &text, &PageLabels::default(), Lang::Pt)
+            .unwrap();
         assert_eq!(
             md,
             "## Destaques — guia.pdf\n\
@@ -19312,7 +19323,8 @@ mod tests {
     fn copy_annotations_collapses_whitespace_to_one_line() {
         let text = vec![fake_layer(0, "primeiro\n   trecho")];
         let annots = vec![fake_annot(1, 0, 0, 18, AnnotKind::Highlight, "")];
-        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap();
+        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default(), Lang::Pt)
+            .unwrap();
         assert!(md.ends_with("- p.1 — \"primeiro trecho\" _(destaque)_"));
     }
 
@@ -19325,7 +19337,7 @@ mod tests {
         ];
         let labels = PageLabels::from_labels(vec![Some("capa".into()), Some("i*i".into()), None]);
         assert_eq!(
-            annotations_markdown("doc.pdf", &annots, &text, &labels).unwrap(),
+            annotations_markdown("doc.pdf", &annots, &text, &labels, Lang::Pt).unwrap(),
             "## Destaques — doc.pdf\n\
              \n\
              - p.1 (capa) — \"trecho\" _(destaque)_\n\
@@ -19342,7 +19354,8 @@ mod tests {
             // a forma existe caso uma nota sem texto apareça.
             fake_annot(2, 0, 7, 13, AnnotKind::Note, ""),
         ];
-        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap();
+        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default(), Lang::Pt)
+            .unwrap();
         assert_eq!(
             md,
             "## Destaques — doc.pdf\n\
@@ -19355,7 +19368,9 @@ mod tests {
     #[test]
     fn markdown_reports_unavailable_excerpts_instead_of_dropping_them() {
         let text = vec![fake_layer(0, "trecho")];
-        assert!(annotations_markdown("doc.pdf", &[], &text, &PageLabels::default()).is_none());
+        assert!(
+            annotations_markdown("doc.pdf", &[], &text, &PageLabels::default(), Lang::Pt).is_none()
+        );
         let annots = vec![
             fake_annot(1, 0, 0, 0, AnnotKind::Highlight, ""),
             fake_annot(2, 0, 50, 60, AnnotKind::Underline, ""),
@@ -19363,7 +19378,8 @@ mod tests {
             fake_annot(4, 1, 0, 6, AnnotKind::Strikeout, ""),
         ];
         assert_eq!(
-            annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap(),
+            annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default(), Lang::Pt)
+                .unwrap(),
             "## Destaques — doc.pdf\n\
              \n\
              - p.1 — _(trecho indisponível)_ _(destaque)_\n\
@@ -19371,6 +19387,31 @@ mod tests {
              - p.1 — _(trecho indisponível)_ _(sublinhado)_\n\
              - p.2 — _(trecho indisponível)_ _(riscado)_",
             "intervalo vazio, fora do texto e página sem camada viram aviso, não somem"
+        );
+    }
+
+    #[test]
+    fn markdown_follows_the_interface_language() {
+        let text = vec![fake_layer(0, "um dois tres quatro cinco")];
+        let annots = vec![
+            fake_annot(1, 0, 0, 2, AnnotKind::Highlight, ""),
+            fake_annot(2, 0, 3, 7, AnnotKind::Underline, ""),
+            fake_annot(3, 0, 8, 12, AnnotKind::Strikeout, ""),
+            fake_annot(4, 0, 13, 19, AnnotKind::Note, ""),
+            fake_annot(5, 0, 20, 25, AnnotKind::Note, "ver isso"),
+            fake_annot(6, 1, 0, 3, AnnotKind::Highlight, ""),
+        ];
+        assert_eq!(
+            annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default(), Lang::En)
+                .unwrap(),
+            "## Highlights — doc.pdf\n\
+             \n\
+             - p.1 — \"um\" _(highlight)_\n\
+             - p.1 — \"dois\" _(underline)_\n\
+             - p.1 — \"tres\" _(strikeout)_\n\
+             - p.1 — \"quatro\" _(note)_\n\
+             - p.1 — \"cinco\" — Note: \"ver isso\"\n\
+             - p.2 — _(excerpt unavailable)_ _(highlight)_"
         );
     }
 
@@ -19387,7 +19428,7 @@ mod tests {
             "Revisar ação\n\n\n- item_a\n===\n2. depois #fim\n  `código`  \n\n",
         )];
         assert_eq!(
-            annotations_markdown("relatório_final\n.pdf", &annots, &text, &PageLabels::default()).unwrap(),
+            annotations_markdown("relatório_final\n.pdf", &annots, &text, &PageLabels::default(), Lang::Pt).unwrap(),
             "## Destaques — relatório\\_final .pdf\n\
              \n\
              - p.1 — \"função \\*crítica\\* \\[ver\\] \\<b\\> \\& cia\" — Nota: \"Revisar ação  \n    \n  \
@@ -19430,10 +19471,18 @@ mod tests {
             &text,
             &PageLabels::default(),
             Lang::En,
-            Some(dest),
+            Some(dest.clone()),
         );
+        let written_en = std::fs::read_to_string(&dest).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert_eq!(
+            written_en,
+            "## Highlights — guia.pdf\n\
+             \n\
+             - p.1 — \"ola\" — Note: \"linha 1  \n  linha 2\"\n",
+            "o arquivo sai no idioma da interface"
+        );
         assert_eq!(
             written,
             "## Destaques — guia.pdf\n\
