@@ -5535,19 +5535,8 @@ impl Session {
                         );
                         return Task::none();
                     };
-                    // Falha de leitura não é "sem marcadores": gravar daqui
-                    // apagaria a lista inteira, então a alteração não é tentada.
-                    let all = match crate::bookmarks::read_bookmarks() {
-                        Ok(all) => all,
-                        Err(e) => {
-                            ready.save_status = Some(format!(
-                                "{}: {e}",
-                                ready
-                                    .lang
-                                    .pick("Erro ao ler marcador", "Failed to read bookmark")
-                            ));
-                            return Task::none();
-                        }
+                    let Some(all) = ready.load_bookmarks() else {
+                        return Task::none();
                     };
                     let (updated, added) = crate::bookmarks::toggle_bookmark(
                         all,
@@ -5555,12 +5544,8 @@ impl Session {
                         crate::bookmarks::Bookmark { page, note: None },
                         identity,
                     );
-                    match crate::bookmarks::save_bookmarks(&updated) {
+                    match ready.store_bookmarks(&updated) {
                         Ok(()) => {
-                            ready.bookmarks = crate::bookmarks::find_bookmarks(&updated, &path)
-                                .into_iter()
-                                .cloned()
-                                .collect();
                             ready.save_status = Some(if added {
                                 ready
                                     .lang
@@ -10419,6 +10404,36 @@ impl Ready {
         draft.text.trim() != stored
     }
 
+    /// Marcadores do disco. Falha de leitura não é "sem marcadores": gravar
+    /// daqui apagaria a lista inteira, então o status diz o erro e quem chama
+    /// não tenta a alteração.
+    fn load_bookmarks(&mut self) -> Option<Vec<crate::bookmarks::BookmarkEntry>> {
+        match crate::bookmarks::read_bookmarks() {
+            Ok(all) => Some(all),
+            Err(e) => {
+                self.save_status = Some(format!(
+                    "{}: {e}",
+                    self.lang
+                        .pick("Erro ao ler marcador", "Failed to read bookmark")
+                ));
+                None
+            }
+        }
+    }
+
+    /// Grava a lista e recarrega os marcadores deste arquivo do que foi gravado.
+    /// `Err` traz a mensagem do disco: quem chama nomeia o status (marcador ou
+    /// nota do marcador).
+    fn store_bookmarks(&mut self, all: &[crate::bookmarks::BookmarkEntry]) -> Result<(), String> {
+        crate::bookmarks::save_bookmarks(all).map_err(|e| e.to_string())?;
+        let path = self.source.path().to_path_buf();
+        self.bookmarks = crate::bookmarks::find_bookmarks(all, &path)
+            .into_iter()
+            .cloned()
+            .collect();
+        Ok(())
+    }
+
     pub(crate) fn selected_annot(&self) -> Option<u64> {
         self.selected_annot
     }
@@ -11104,20 +11119,13 @@ impl Ready {
             );
             return false;
         }
-        let live = match crate::bookmarks::read_bookmarks() {
-            Ok(all) => crate::bookmarks::find_bookmarks(&all, &path)
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-            Err(e) => {
-                self.save_status = Some(format!(
-                    "{}: {e}",
-                    self.lang
-                        .pick("Erro ao ler marcador", "Failed to read bookmark")
-                ));
-                return false;
-            }
+        let Some(all) = self.load_bookmarks() else {
+            return false;
         };
+        let live = crate::bookmarks::find_bookmarks(&all, &path)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
         let on_page = live.iter().find(|bookmark| bookmark.page == page).cloned();
         // O que acabou de ser lido passa a ser a referência da comparação de
         // "mudou algo" — `bookmark_note_dirty` lê esta lista.
@@ -11157,24 +11165,12 @@ impl Ready {
             );
             return false;
         };
-        let all = match crate::bookmarks::read_bookmarks() {
-            Ok(all) => all,
-            Err(e) => {
-                self.save_status = Some(format!(
-                    "{}: {e}",
-                    self.lang
-                        .pick("Erro ao ler marcador", "Failed to read bookmark")
-                ));
-                return false;
-            }
+        let Some(all) = self.load_bookmarks() else {
+            return false;
         };
-        let updated = crate::bookmarks::set_note(all, path.clone(), page, note.clone(), identity);
-        match crate::bookmarks::save_bookmarks(&updated) {
+        let updated = crate::bookmarks::set_note(all, path, page, note.clone(), identity);
+        match self.store_bookmarks(&updated) {
             Ok(()) => {
-                self.bookmarks = crate::bookmarks::find_bookmarks(&updated, &path)
-                    .into_iter()
-                    .cloned()
-                    .collect();
                 self.bookmark_note = None;
                 self.save_status = Some(
                     match note {
@@ -11204,9 +11200,6 @@ impl Ready {
     /// digitado). Sobre o trecho de uma nota existente, reabre em modo de
     /// edição com o texto dela.
     pub(crate) fn open_note_draft(&mut self) -> bool {
-        if self.note_draft.is_some() {
-            return false;
-        }
         let Some(sel) = self.selection.clone() else {
             return false;
         };
@@ -11232,12 +11225,30 @@ impl Ready {
             Some(a) => (Some(a.id), a.text.clone(), a.marker_pt()),
             None => (None, String::new(), derived_marker_pt(&quads)),
         };
-        let anchor = self.note_anchor(sel.page, &quads, marker);
+        self.open_note_draft_at(sel.page, sel.range, quads, &text, editing, marker)
+    }
+
+    /// Rascunho do post-it já ancorado na nota. `false` com um rascunho aberto
+    /// (no-op — não apaga o texto digitado). Os dois caminhos de abertura (a
+    /// seleção atual e o clique no marcador) passam por aqui.
+    fn open_note_draft_at(
+        &mut self,
+        page: PageNo,
+        range: TextRange,
+        quads: Vec<Quad>,
+        text: &str,
+        editing: Option<u64>,
+        marker: [f32; 2],
+    ) -> bool {
+        if self.note_draft.is_some() {
+            return false;
+        }
+        let anchor = self.note_anchor(page, &quads, marker);
         self.note_draft = Some(NoteDraft {
-            page: sel.page,
-            range: sel.range,
+            page,
+            range,
             quads,
-            content: text_editor::Content::with_text(&text),
+            content: text_editor::Content::with_text(text),
             editing,
             anchor,
             anchor_scroll: self.doc_scroll_y,
@@ -11326,20 +11337,14 @@ impl Ready {
         else {
             return false;
         };
-        if self.note_draft.is_some() {
-            return false;
-        }
-        let anchor = self.note_anchor(annot.page, &annot.quads, annot.marker_pt());
-        self.note_draft = Some(NoteDraft {
-            page: annot.page,
-            range: annot.range,
-            quads: annot.quads.clone(),
-            content: text_editor::Content::with_text(&annot.text),
-            editing: Some(annot.id),
-            anchor,
-            anchor_scroll: self.doc_scroll_y,
-        });
-        true
+        self.open_note_draft_at(
+            annot.page,
+            annot.range,
+            annot.quads.clone(),
+            &annot.text,
+            Some(annot.id),
+            annot.marker_pt(),
+        )
     }
 
     /// Salva o rascunho como nota (`kind: Note`, texto do draft) via pilha
@@ -20792,6 +20797,55 @@ mod tests {
         assert!(!ready.open_note_draft_for_id(u64::MAX));
     }
 
+    /// Os dois caminhos de abrir o post-it (seleção e clique no marcador) passam
+    /// por `open_note_draft_at`: o mesmo trecho tem de dar o mesmo rascunho,
+    /// inclusive a âncora — é ela que decide onde o cartão nasce na janela.
+    #[test]
+    fn postit_opens_at_the_same_anchor_from_the_marker_and_from_the_selection() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let note = note_on_selection(&mut ready, "âncora");
+        ready.selection = Some(Selection {
+            page: PageNo::first(),
+            range: TextRange { start: 0, end: 2 },
+        });
+        assert!(ready.open_note_draft(), "a seleção abre o rascunho");
+        let by_selection = ready.note_draft.take().expect("rascunho da seleção");
+        assert!(ready.open_note_draft_for_id(note.id), "o marcador abre");
+        let by_marker = ready.note_draft.take().expect("rascunho do marcador");
+        assert_eq!(by_marker.page, by_selection.page);
+        assert_eq!(by_marker.range, by_selection.range);
+        assert_eq!(
+            quads_tuple(&by_marker.quads),
+            quads_tuple(&by_selection.quads)
+        );
+        assert_eq!(by_marker.editing, by_selection.editing);
+        assert_eq!(by_marker.anchor, by_selection.anchor);
+        assert_eq!(by_marker.anchor_scroll, by_selection.anchor_scroll);
+        assert_eq!(note_text(&by_marker), note_text(&by_selection));
+    }
+
+    /// Rascunho aberto e clique no marcador de outra nota: no-op. O guarda vive
+    /// no caminho compartilhado, não em quem chama, e o texto digitado fica.
+    #[test]
+    fn second_open_from_the_marker_keeps_the_typed_note() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        let note = note_on_selection(&mut ready, "gravada");
+        ready.note_draft = Some(dummy_draft_with("digitando..."));
+        assert!(
+            !ready.open_note_draft_for_id(note.id),
+            "não troca o rascunho"
+        );
+        assert_eq!(
+            note_text(ready.note_draft.as_ref().unwrap()),
+            "digitando..."
+        );
+        assert!(ready.annotations.len() == 1, "nenhuma nota nova");
+    }
+
     /// Tamanho da pilha de undo das marcações: o setup (`note_on_selection`)
     /// já empilha a criação da nota, então os testes comparam o tamanho antes
     /// e depois da interação em vez de assumirem pilha vazia.
@@ -20892,6 +20946,117 @@ mod tests {
         assert!(ready.note_draft.is_some());
         assert!(ready.annotations.is_empty());
         assert!(!ready.can_annot_undo());
+    }
+
+    /// As mensagens de cancelar que o clique no fundo de cada camada envia: cada
+    /// uma fecha a sua e não mexe na de baixo quando o estado tem duas. O wiring
+    /// scrim→mensagem mora em `view::modal_layer` e não é observável daqui — o
+    /// iced 0.13 não expõe a árvore de elementos —, então esta prova cobre o
+    /// lado do estado. As camadas que dependem de estado que o fixture não
+    /// alcança (recuperação, posição, aviso de assinado, aviso do temporário)
+    /// ficam de fora; as que abrem por mensagem entram todas.
+    #[test]
+    fn each_modal_cancel_message_closes_its_own_layer() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.note_draft = Some(dummy_draft_with("nova"));
+        let mut session = Session::Ready(Tabs::single(ready));
+
+        let closed = |session: &Session| match session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                ready.note_draft.is_none()
+                    && ready.bookmark_note.is_none()
+                    && ready.print_dialog.is_none()
+                    && !ready.about_open
+                    && !ready.overflow_open
+                    && !tabs.palette_open()
+                    && !tabs.close_prompt()
+            }
+            Session::Empty(_) => true,
+            _ => true,
+        };
+
+        // Post-it: o fundo cancela.
+        assert!(!closed(&session));
+        apply(&mut session, Message::NoteCancel);
+        assert!(closed(&session), "NotaCancel fecha o post-it");
+
+        // Duas camadas no estado ao mesmo tempo: cancelar a de cima (paleta) não
+        // pode fechar a de baixo (post-it), que é o "só a sua" do teste.
+        match &mut session {
+            Session::Ready(tabs) => tabs.active_mut().note_draft = Some(dummy_draft_with("nova")),
+            _ => unreachable!(),
+        }
+        apply(&mut session, Message::OpenPalette);
+        apply(&mut session, Message::PaletteClose);
+        match &mut session {
+            Session::Ready(tabs) => {
+                assert!(!tabs.palette_open(), "PaletteClose fecha a paleta");
+                assert!(
+                    tabs.active().note_draft.is_some(),
+                    "cancelar a paleta não fecha o post-it"
+                );
+                tabs.active_mut().note_draft = None;
+            }
+            _ => unreachable!(),
+        }
+
+        // Nota do marcador: o fundo cancela.
+        apply(&mut session, Message::EditBookmarkNote);
+        assert!(!closed(&session));
+        apply(&mut session, Message::BookmarkNoteCancel);
+        assert!(
+            closed(&session),
+            "BookmarkNoteCancel fecha a nota do marcador"
+        );
+
+        // Paleta: Esc e o fundo mandam a mesma mensagem.
+        apply(&mut session, Message::OpenPalette);
+        assert!(!closed(&session));
+        apply(&mut session, Message::PaletteClose);
+        assert!(closed(&session), "PaletteClose fecha a paleta");
+
+        // Sobre: o fundo manda o mesmo toggle do menu.
+        apply(&mut session, Message::ToggleAbout);
+        assert!(!closed(&session));
+        apply(&mut session, Message::ToggleAbout);
+        assert!(closed(&session), "ToggleAbout fecha o Sobre");
+
+        // Menu ⋯: idem.
+        apply(&mut session, Message::ToggleOverflow);
+        assert!(!closed(&session));
+        apply(&mut session, Message::ToggleOverflow);
+        assert!(closed(&session), "ToggleOverflow fecha o menu");
+
+        // Impressão: o fundo cancela.
+        apply(&mut session, Message::OpenPrintDialog);
+        assert!(!closed(&session));
+        apply(&mut session, Message::ClosePrintDialog);
+        assert!(closed(&session), "ClosePrintDialog fecha a impressão");
+
+        // Fechar com marcação suja: o fundo equivale a Cancelar.
+        match &mut session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active_mut();
+                ready.annotations.push(Annotation {
+                    id: 1,
+                    page: PageNo::first(),
+                    range: TextRange { start: 0, end: 1 },
+                    quads: vec![Quad::from_rect(0.0, 0.0, 10.0, 10.0)],
+                    kind: AnnotKind::Highlight,
+                    color: crate::session::AnnotColor::Yellow,
+                    text: String::new(),
+                    marker: None,
+                });
+            }
+            _ => unreachable!(),
+        }
+        apply(&mut session, Message::CloseTab(0));
+        assert!(!closed(&session), "marcação suja abre o aviso de fechar");
+        apply(&mut session, Message::CloseCancel);
+        assert!(closed(&session), "CloseCancel volta para o documento");
     }
 
     #[test]
@@ -28739,6 +28904,51 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&store).unwrap(), "", "nada gravado");
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gravar a nota do marcador fecha o editor, deixa a lista em memória igual
+    /// ao que foi gravado e some com o "trabalho não salvo" — o aviso de fechar
+    /// não pergunta mais. Era o recarregar que `store_bookmarks` centraliza.
+    #[test]
+    fn bookmark_note_save_refreshes_the_list_and_clears_the_close_gate() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let store = std::env::temp_dir().join(format!(
+            "tsuro-bookmarks-note-{}-refresh",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store);
+        crate::bookmarks::with_bookmarks_path(store.clone(), || {
+            let mut session = Session::Ready(Tabs::single(ready));
+            apply(&mut session, Message::EditBookmarkNote);
+            apply(&mut session, Message::BookmarkNoteChanged("revisar".into()));
+            let doc = active_ready(&session);
+            assert!(doc.bookmark_note_dirty(), "o texto digitado está pendente");
+
+            apply(&mut session, Message::BookmarkNoteSave);
+            let doc = active_ready(&session);
+            assert!(doc.bookmark_note.is_none(), "o editor fecha ao gravar");
+            let stored = doc
+                .bookmarks
+                .iter()
+                .find(|bookmark| bookmark.page == doc.visible)
+                .and_then(|bookmark| bookmark.note.clone());
+            assert_eq!(
+                stored.as_deref(),
+                Some("revisar"),
+                "a lista em memória atualiza"
+            );
+            assert!(!doc.unsaved(), "nada pendente depois de gravar");
+
+            // O aviso de fechar olha `unsaved`: fechar agora não pergunta.
+            apply(&mut session, Message::CloseTab(0));
+            assert!(
+                !matches!(&session, Session::Ready(tabs) if tabs.close_prompt()),
+                "sem pendência, fechar não pede confirmação"
+            );
+        });
+        let _ = std::fs::remove_file(&store);
     }
 
     #[test]

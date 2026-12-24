@@ -958,7 +958,7 @@ fn opaque_rgb((r, g, b): (f32, f32, f32)) -> (u8, u8, u8) {
     (byte(r), byte(g), byte(b))
 }
 
-/// Véu dos modais (spec §4): preto 25%, o mesmo em todos os sete lugares.
+/// Véu dos modais (spec §4): preto 25%, pintado só por `view::modal_layer`.
 /// O render faz o blend em espaço linear, então 0.25 de alfa escurece só
 /// ~12%; 0.475 entrega os 25% que o spec mede na tela.
 pub fn scrim() -> Color {
