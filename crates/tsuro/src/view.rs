@@ -1049,15 +1049,26 @@ fn search_count_tip(search: &Search, gaps: (bool, bool), lang: Lang) -> Option<S
     (!why.is_empty()).then(|| why.join("; "))
 }
 
+/// Largura fixa do texto dentro do campo de busca; a moldura, o ícone e o
+/// `trailing` crescem por fora. O orçamento da barra lê este mesmo número.
+const SEARCH_INPUT_W: f32 = 150.0;
+
+/// Tamanho e vão do contador/chevrons da busca, os mesmos que `search_nav`
+/// desenha e que o orçamento da barra precisa para não deixar a faixa de abas
+/// invadir o campo.
+const SEARCH_COUNT_SIZE: f32 = 11.0;
+const SEARCH_NAV_GAP: f32 = 2.0;
+
 /// Navegação da busca na pílula: contador + ‹ › (só com consulta; botões só
 /// com hits). Vazio encolhe para não empurrar a página.
 fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
     if ready.search.query().is_empty() {
         return Space::new().width(Length::Shrink).into();
     }
-    let mut nav = row![].spacing(2).align_y(Alignment::Center);
+    let mut nav = row![].spacing(SEARCH_NAV_GAP).align_y(Alignment::Center);
     if let Some(count) = search_count_text(&ready.search, ready.search_scanning(), t.lang) {
-        let counter: Element<'a, Message> = text(count).size(11).color(t.muted).into();
+        let counter: Element<'a, Message> =
+            text(count).size(SEARCH_COUNT_SIZE).color(t.muted).into();
         nav = nav.push(
             match search_count_tip(&ready.search, ready.text_gaps(), t.lang) {
                 Some(why) => tip(t, counter, why, Position::Bottom),
@@ -1788,6 +1799,40 @@ fn strip_placement(
     }
 }
 
+/// Largura externa do campo de busca no frame corrente: a moldura, o ícone,
+/// os dois vãos da linha e o texto fixo, mais o `trailing` que `search_nav`
+/// desenha quando há consulta. Derivar do desenho evita o orçamento fixo de
+/// 206 px que, com hits, ficava ~70 px curto e deixava a faixa de abas cobrir a
+/// busca.
+fn search_nav_width(count: Option<&str>, has_hits: bool, metrics: kiri::Metrics) -> f32 {
+    let Some(count) = count else {
+        return 0.0;
+    };
+    let mut width = crate::fit::width_px_at(count, SEARCH_COUNT_SIZE, crate::fit::Weight::Regular);
+    if has_hits {
+        width += 2.0 * SEARCH_NAV_GAP + 2.0 * metrics.control;
+    }
+    width
+}
+
+fn search_field_width(ready: &Ready, t: Tokens, metrics: kiri::Metrics) -> f32 {
+    let spec = crate::ui::field::spec();
+    let base = spec.frame_padding.left
+        + spec.frame_padding.right
+        + spec.icon
+        + 2.0 * spec.gap
+        + SEARCH_INPUT_W;
+    let count = search_count_text(&ready.search, ready.search_scanning(), t.lang);
+    base + search_nav_width(count.as_deref(), !ready.search.hits().is_empty(), metrics)
+}
+
+/// Largura da ponta direita da barra: busca, separador de 1, botão ⋯ e o
+/// aviso de versão quando existe (`right` tem 4 px entre os dois).
+fn bar_trail_width(ready: &Ready, badge_w: f32, t: Tokens, metrics: kiri::Metrics) -> f32 {
+    let right = metrics.button + if badge_w > 0.0 { 4.0 + badge_w } else { 0.0 };
+    search_field_width(ready, t, metrics) + 1.0 + 2.0 * 6.0 + right
+}
+
 /// As pontas que a barra reserva: esquerda (Início/Abrir), direita
 /// (busca/⋯) e o vão entre elas e a faixa. Início por cima das abas tem
 /// outra ponta esquerda (só Abrir) e um vão de 4px.
@@ -1798,8 +1843,7 @@ fn strip_ends(tabs: &Tabs, t: Tokens) -> ((f32, f32), f32, f32, f32) {
     let badge_w = update_badge_width(t, &tabs.settings.update);
     if tabs.home().is_none() {
         let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
-        let search_w = 20.0 + 150.0 + 16.0 + 20.0;
-        let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
+        let trail_w = bar_trail_width(tabs.active(), badge_w, t, metrics);
         (frame, lead_w, trail_w, TAB_CENTER_GAP)
     } else {
         let gap = 4.0;
@@ -2084,30 +2128,15 @@ const TAB_DOT: f32 = 6.0;
 /// o desenho dá à pílula — nem o teto de 200 px para um nome curto, nem a soma
 /// sem o dot quando ele está na tela — para o vão inicial pôr o eixo exato
 /// quando cabe.
-fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
+fn pill_fixed_width(ready: &Ready) -> f32 {
     let body = kiri::text_style(kiri::TextKind::Body, false);
-    // O nome da aba ativa é 600; a conta mede o rótulo no peso em que ele é
-    // desenhado, senão a pílula cresce sem o orçamento saber.
-    let active = crate::ui::tab::Surface::Active;
-    let name = ready
-        .source
-        .path()
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut pill = crate::ui::tab::label_width(&crate::ui::tab::fit_label(&name, active), active);
-    // O dot, quando o desenho o pinta.
-    let items = if ready.marks_dirty() {
-        pill += TAB_DOT;
-        3.0
-    } else {
-        2.0
-    };
+    let mut fixed = if ready.marks_dirty() { TAB_DOT } else { 0.0 };
+    let items = if ready.marks_dirty() { 3.0 } else { 2.0 };
     // ×: glifo de 13 px mais o miolo do botão [4, 6].
-    pill += crate::fit::width_px("×", body.size) + 12.0;
+    fixed += crate::fit::width_px("×", body.size) + 12.0;
     // O respiro entre os itens da linha (`DOC_ROW_GAP`), um vão a menos que o
     // número de itens.
-    pill += DOC_ROW_GAP * (items - 1.0);
+    fixed += DOC_ROW_GAP * (items - 1.0);
     // Paddings da pílula: saem do papel da barra (`ui::tab::spec`), não de um
     // literal. Os 2 px a mais vêm da conta original, que presumia moldura de
     // 1 px dos dois lados; a pílula nunca desenhou fio (`ui::tab::style` tem
@@ -2115,8 +2144,39 @@ fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
     // largura). Ficam porque o orçamento é o do desenho de hoje — tirá-los
     // move a folga do eixo em 1 px, e isso é outro PR, com medida.
     let pad = crate::ui::tab::spec(crate::ui::tab::Placement::Bar).pad;
-    pill += pad.left + pad.right + 2.0;
-    pill
+    fixed += pad.left + pad.right + 2.0;
+    fixed
+}
+
+fn doc_pill_budget(ready: &Ready, label: &str) -> f32 {
+    let active = crate::ui::tab::Surface::Active;
+    crate::ui::tab::label_width(label, active) + pill_fixed_width(ready)
+}
+
+fn tab_pill_budget(ready: &Ready, _metrics: kiri::Metrics) -> f32 {
+    let name = ready
+        .source
+        .path()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let label = crate::ui::tab::fit_label(&name, crate::ui::tab::Surface::Active);
+    doc_pill_budget(ready, &label)
+}
+
+/// Rótulo e largura da pílula de um documento só, encurtando o nome quando a
+/// busca com hits não deixa a pílula inteira caber antes do campo.
+fn single_doc_pill(ready: &Ready, name: &str, available: f32) -> (String, f32) {
+    let surface = crate::ui::tab::Surface::Active;
+    let label = crate::ui::tab::fit_label(name, surface);
+    let budget = doc_pill_budget(ready, &label);
+    if budget <= available {
+        return (label, budget);
+    }
+    let label_budget = (available - pill_fixed_width(ready)).max(0.0);
+    let label = crate::ui::tab::fit_label_to(name, surface, label_budget);
+    let budget = doc_pill_budget(ready, &label);
+    (label, budget)
 }
 
 fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
@@ -2140,6 +2200,21 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let metrics = kiri::Metrics::current();
+        let unified = metrics.unified_title();
+        let (bar_left, bar_right) = bar_pad(metrics);
+        let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
+        let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
+        let badge_w = update_badge_width(t, &session.settings().update);
+        let trail_w = bar_trail_width(ready, badge_w, t, metrics);
+        // Com um documento só, a pílula cede largura do rótulo antes de
+        // encostar na busca quando o campo cresce com hits.
+        let available =
+            (ready.viewport().width - frame.0 - frame.1 - lead_w - trail_w - 2.0 * TAB_CENTER_GAP)
+                .max(0.0);
+        let name_surface = crate::ui::tab::Surface::Active;
+        let name_style = crate::ui::tab::label_style(name_surface);
+        let (pill_label, budget) = single_doc_pill(ready, &name, available);
         let mut doc_row = row![].spacing(DOC_ROW_GAP).align_y(Alignment::Center);
         if ready.marks_dirty() {
             doc_row = doc_row.push(
@@ -2152,11 +2227,9 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // O nome da aba ativa é 600 na faixa e aqui: a pílula da barra é a
         // mesma aba, então o peso vem do papel (`ui::tab::label_style`), não de
         // um `true` local.
-        let name_surface = crate::ui::tab::Surface::Active;
-        let name_style = crate::ui::tab::label_style(name_surface);
         doc_row = doc_row.push(tip(
             t,
-            text(crate::ui::tab::fit_label(&name, name_surface))
+            text(pill_label)
                 .size(name_style.size)
                 .line_height(name_style.line_height)
                 .font(name_style.font())
@@ -2214,7 +2287,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
                 .pick("Buscar no documento (Ctrl+F)", "Find in document (Ctrl+F)")
         })
         .trailing(search_nav(ready, t))
-        .width(Length::Fixed(150.0))
+        .width(Length::Fixed(SEARCH_INPUT_W))
         .view();
 
         // O fim da barra é o que sobrou do chrome depois que os painéis
@@ -2257,15 +2330,6 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // apertar, o centro do vão que sobra, até as sobras irem a zero sem
         // encostar em nenhum dos dois. Sem corte binário, redimensionar não
         // salta em largura nenhuma.
-        let metrics = kiri::Metrics::current();
-        let unified = metrics.unified_title();
-        let (bar_left, bar_right) = bar_pad(metrics);
-        let frame = (ROOT_PAD + bar_left, ROOT_PAD + bar_right);
-        let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
-        let search_w = 20.0 + 150.0 + 16.0 + 20.0;
-        let badge_w = update_badge_width(t, &session.settings().update);
-        let trail_w = search_w + 1.0 + metrics.button + badge_w + 2.0 * 6.0;
-        let budget = tab_pill_budget(ready, metrics);
         // O vão entre o início e o fim é a sobra real do eixo da janela: centro
         // exato em janela larga, e o centro dessa sobra ao apertar — a sobra
         // integral dos dois lados juntos, com a folga mínima, até zero, sem
@@ -8295,6 +8359,123 @@ mod tests {
                     "{name} em {window}: o desenho cai em {center}, fora da folga de {AXIS_SLACK}"
                 );
                 assert!(room > 0.0, "{name} em {window} encosta no vizinho");
+            }
+        }
+    }
+
+    /// Com hits a busca alarga para a esquerda: contador e dois chevrons.
+    /// O orçamento da faixa tinha um número fixo e deixava o strip cobrir a
+    /// lupa, o foco e as primeiras letras da consulta. A largura derivada do
+    /// desenho mantém o strip sempre antes do campo nas três plataformas, do
+    /// piso da janela para cima, mesmo com 40 abas de título longo e a
+    /// contagem no teto.
+    #[test]
+    fn the_strip_never_reaches_the_search_field_when_hits_widen_it() {
+        use super::{
+            bar_pad, bar_trail_width, centered_lead, doc_pill_budget, search_field_width,
+            search_nav_width, single_doc_pill, strip_ends, strip_placement, TAB_CENTER_GAP,
+        };
+        use crate::kiri::{Metrics, Platform};
+        use crate::session::Tabs;
+        let t = settings_tokens();
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/guia-folio.pdf");
+        let viewport = crate::page::Viewport {
+            width: 700.0,
+            height: 768.0,
+        };
+        let Some(mut ready) = crate::session::bench::ready_with_text(
+            &fixture,
+            viewport,
+            &"a ".repeat(crate::search::MAX_SEARCH_HITS + 1),
+        ) else {
+            return;
+        };
+        let linux = Metrics::for_platform(Platform::Linux);
+        let empty = search_field_width(&ready, t, linux);
+        ready.set_query("a".into());
+        assert!(!ready.search.hits().is_empty());
+        assert!(ready.search.truncated(), "a camada satura o teto de hits");
+        let hits = search_field_width(&ready, t, linux);
+        ready.search.step(1);
+        let selected = search_field_width(&ready, t, linux);
+        assert!(
+            empty < hits && hits < selected,
+            "campo vazio {empty}, com hits {hits}, com hit atual {selected}"
+        );
+        let nav = search_nav_width(Some("1 de 2000+…"), true, linux);
+        let zero = search_nav_width(Some("0"), false, linux);
+        assert_eq!(search_nav_width(None, true, linux), 0.0);
+        assert!(
+            nav > zero + 50.0,
+            "chevrons e contador: {nav} contra {zero}"
+        );
+
+        let host = Metrics::current();
+        let tabs = Tabs::single(ready.clone());
+        let trail = strip_ends(&tabs, t).2;
+        assert!(
+            (trail - bar_trail_width(&ready, 0.0, t, host)).abs() < 0.01,
+            "o strip não reserva o que a busca desenha"
+        );
+        assert!(
+            trail > 300.0,
+            "a consulta com hits tem de custar mais que o campo vazio: {trail}"
+        );
+
+        let widths = vec![236.0; 40];
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            let metrics = Metrics::for_platform(platform);
+            let (bar_left, bar_right) = bar_pad(metrics);
+            let frame = (super::ROOT_PAD + bar_left, super::ROOT_PAD + bar_right);
+            let lead_w = 2.0 * metrics.button + 1.0 + 2.0 * 6.0;
+            let trail_w = bar_trail_width(&ready, 0.0, t, metrics);
+            for window in [MIN_WINDOW_WIDTH, 880.0, 1024.0, 1440.0] {
+                let p = strip_placement(window, frame, lead_w, trail_w, &widths, TAB_CENTER_GAP);
+                let left = frame.0 + lead_w + TAB_CENTER_GAP + p.shift;
+                let right = left + p.outer;
+                let search_left = window - frame.1 - trail_w;
+                assert!(
+                    right <= search_left - TAB_CENTER_GAP + 0.01,
+                    "{platform:?} em {window}: strip termina em {right} e a busca começa em {search_left}"
+                );
+                assert!(
+                    left >= frame.0 + lead_w + TAB_CENTER_GAP - 0.01,
+                    "{platform:?} em {window}: strip sai pela esquerda em {left}"
+                );
+                assert!(p.inner >= 0.0);
+
+                let long_name = "10-Termo de Referência para Aquisição de \
+                    Equipamentos de Tecnologia da Informação e Comunicação (cópia 40).pdf";
+                let available =
+                    (window - frame.0 - frame.1 - lead_w - trail_w - 2.0 * TAB_CENTER_GAP).max(0.0);
+                let full_label =
+                    crate::ui::tab::fit_label(long_name, crate::ui::tab::Surface::Active);
+                if window == MIN_WINDOW_WIDTH {
+                    assert!(
+                        doc_pill_budget(&ready, &full_label) > available,
+                        "{platform:?} em {window}: o caso precisa apertar a pílula"
+                    );
+                }
+                let (_, pill) = single_doc_pill(&ready, long_name, available);
+                assert!(
+                    pill <= available + 0.01,
+                    "{platform:?} em {window}: pílula {pill} > vão {available}"
+                );
+                let shift = centered_lead(
+                    window,
+                    frame,
+                    lead_w + TAB_CENTER_GAP,
+                    pill,
+                    trail_w,
+                    TAB_CENTER_GAP,
+                );
+                let pill_left = frame.0 + lead_w + TAB_CENTER_GAP + shift;
+                let pill_right = pill_left + pill;
+                assert!(
+                    pill_right <= search_left - TAB_CENTER_GAP + 0.01,
+                    "{platform:?} em {window}: pílula termina em {pill_right}, busca em {search_left}"
+                );
             }
         }
     }

@@ -5277,7 +5277,7 @@ impl Session {
                 doc_gen,
                 result,
             } => {
-                if let Session::Ready(tabs) = self {
+                let follow_query = if let Session::Ready(tabs) = self {
                     let Some(ready) = tabs.by_gen(doc_gen) else {
                         return Task::none();
                     };
@@ -5301,8 +5301,19 @@ impl Session {
                             ready.page_data_failed.insert(page.index());
                         }
                     }
-                }
-                self.schedule_work()
+                    !tabs.active().search.query().is_empty()
+                } else {
+                    false
+                };
+                let follow = if follow_query {
+                    match self {
+                        Session::Ready(tabs) => tabs.strip_follow(),
+                        _ => Task::none(),
+                    }
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.schedule_work(), follow])
             }
             Message::MediaBoxes { doc_gen, result } => {
                 if let Session::Ready(tabs) = self {
@@ -5743,10 +5754,15 @@ impl Session {
             }
             Message::SearchChanged(query) => {
                 // #74: digitar só recalcula os highlights — o salto é no Enter.
-                if let Session::Ready(tabs) = self {
+                let follow = if let Session::Ready(tabs) = self {
                     tabs.active_mut().set_query(query);
-                }
-                self.schedule_work()
+                    // Os hits mudam a largura do campo de busca e, com ela, a
+                    // vista da faixa: a ativa continua inteira na área dela.
+                    tabs.strip_follow()
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.schedule_work(), follow])
             }
             Message::SearchSubmit => {
                 let back = matches!(self, Session::Ready(tabs) if tabs.shift_held);
@@ -6748,7 +6764,8 @@ impl Session {
                     }
                     if !tabs.search.query().trim().is_empty() {
                         tabs.set_query(String::new());
-                        return self.schedule_work();
+                        let follow = tabs.strip_follow();
+                        return Task::batch([self.schedule_work(), follow]);
                     }
                     // Modo foco (issue #153): sem sobreposição na frente, Esc
                     // devolve o chrome inteiro. Vem antes de despejar a
@@ -13207,6 +13224,27 @@ pub(crate) mod bench {
         let bytes: Arc<[u8]> = std::fs::read(path).ok()?.into();
         let mut ready = Document::from_bytes(OpenSource::Path(path.to_path_buf()), bytes).ok()?;
         ready.viewport = viewport;
+        Some(ready)
+    }
+
+    /// `Ready` do fixture com uma camada de texto na primeira página, para a
+    /// busca ter hits reais sem depender do worker: é o que o `PageData` entrega.
+    pub(crate) fn ready_with_text(
+        path: &Path,
+        viewport: crate::page::Viewport,
+        text: &str,
+    ) -> Option<Ready> {
+        let mut ready = layout_ready(path, viewport)?;
+        let page = PageNo::first();
+        let layer = crate::page::TextLayer::new(
+            page,
+            text.into(),
+            vec![crate::page::Glyph::new(
+                text,
+                crate::page::Quad::from_rect(0.0, 0.0, 10.0, 10.0),
+            )],
+        );
+        ready.pages.text[0] = Some(layer);
         Some(ready)
     }
 
@@ -31146,6 +31184,109 @@ mod tests {
             open_tab(&mut session, doc);
             assert_eq!(tabs_ref(&session).len(), opened + 1);
             settled(&session, narrow, "abrir");
+        });
+    }
+
+    /// A busca com hits alarga o campo para a esquerda e encurta a vista da
+    /// faixa. Digitar e limpar a consulta tem de reaproximar o offset do
+    /// `reveal` exato: sem `strip_follow` nos dois gestos, a última aba fica
+    /// fora da vista nova já no primeiro caractere.
+    #[test]
+    fn the_strip_follows_the_active_tab_when_search_widens_the_field() {
+        recovery_case("strip-follow-search", |_, _| {
+            let Some(base) = sample_ready() else {
+                return;
+            };
+            let named = |n: usize| {
+                let mut ready = base.clone();
+                ready.source = OpenSource::Path(std::path::PathBuf::from(format!(
+                    "contrato-de-prestacao-de-servicos-com-titulo-muito-longo-{n:02}.pdf"
+                )));
+                ready
+            };
+            let mut tabs = Tabs::single(named(1));
+            for n in 2..=29 {
+                tabs.push(named(n));
+            }
+            let plain = "a ".repeat(crate::search::MAX_SEARCH_HITS + 1);
+            let mut active = named(30);
+            active.pages.text[0] = Some(TextLayer::new(
+                PageNo::first(),
+                plain.clone(),
+                vec![Glyph::new(&plain, Quad::from_rect(0.0, 0.0, 10.0, 10.0))],
+            ));
+            tabs.push(active);
+            let last = tabs.len() - 1;
+            let mut session = Session::Ready(tabs);
+            apply(
+                &mut session,
+                Message::WindowMetrics {
+                    width: 700.0,
+                    height: 900.0,
+                    id: window::Id::unique(),
+                },
+            );
+            apply(&mut session, Message::SelectTab(0));
+            apply(&mut session, Message::SelectTab(last));
+
+            let tokens = Tokens::for_theme(Theme::Dark, Lang::Pt);
+            let expected = |session: &Session, from: f32, view: f32| {
+                let tabs = tabs_ref(session);
+                let widths = crate::view::tab_widths(tabs);
+                crate::ui::tab_strip::reveal(from, &widths, view, tabs.active_index())
+            };
+            let settled = |session: &Session, from: f32, view: f32, step: &str| {
+                let want = expected(session, from, view);
+                let got = tabs_ref(session).strip_offset();
+                assert!(
+                    (got - want).abs() < 0.01,
+                    "{step}: offset {got} != reveal {want}"
+                );
+            };
+
+            let before_view = crate::view::strip_view_width(tabs_ref(&session), tokens);
+            let before_offset = tabs_ref(&session).strip_offset();
+            assert!(before_offset > 0.0, "30 abas rolam no piso da janela");
+            settled(&session, before_offset, before_view, "antes da busca");
+
+            apply(&mut session, Message::SearchChanged("a".into()));
+            let after_view = crate::view::strip_view_width(tabs_ref(&session), tokens);
+            assert!(
+                after_view < before_view - 30.0,
+                "os hits alargam a busca e encolhem a vista: {before_view} -> {after_view}"
+            );
+            {
+                let ready = tabs_ref(&session).active();
+                assert_eq!(ready.search.hits().len(), crate::search::MAX_SEARCH_HITS);
+                assert!(ready.search.truncated());
+            }
+            assert!(
+                (tabs_ref(&session).strip_offset() - before_offset).abs() > 0.01,
+                "a vista menor move o reveal da última aba"
+            );
+            settled(&session, before_offset, after_view, "digitar busca");
+
+            let before_submit = tabs_ref(&session).strip_offset();
+            apply(&mut session, Message::SearchSubmit);
+            let selected_view = crate::view::strip_view_width(tabs_ref(&session), tokens);
+            assert!(
+                selected_view < after_view - 5.0,
+                "o contador '1 de N' alarga o campo: {after_view} -> {selected_view}"
+            );
+            assert!(
+                (tabs_ref(&session).strip_offset() - before_submit).abs() < 0.01,
+                "pílula mais larga que a vista fica na borda esquerda, sem oscilar"
+            );
+            settled(&session, before_submit, selected_view, "confirmar hit");
+
+            let from = tabs_ref(&session).strip_offset();
+            apply(&mut session, Message::ClosePrintDialog);
+            let cleared = crate::view::strip_view_width(tabs_ref(&session), tokens);
+            assert!(
+                (cleared - before_view).abs() < 0.01,
+                "limpar devolve a vista: {cleared} != {before_view}"
+            );
+            settled(&session, from, cleared, "limpar busca");
         });
     }
 

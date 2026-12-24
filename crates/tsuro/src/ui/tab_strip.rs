@@ -91,6 +91,12 @@ pub fn reveal(offset: f32, widths: &[f32], view: f32, active: usize) -> f32 {
     let gap = spec(Metrics::current()).gap;
     let left = lead + widths[..index].iter().sum::<f32>() + gap * index as f32;
     let right = left + widths[index];
+    // Pílula mais larga que a vista encosta na borda esquerda: sem isto, o
+    // primeiro ramo puxa para `left - VEIL` e o seguinte devolve `max`,
+    // alternando a cada gesto de busca que muda a largura do campo.
+    if widths[index] > view {
+        return left.clamp(0.0, max);
+    }
     // A folga do véu entra na conta: encostar a ativa na borda a poria embaixo
     // do véu — e é o clique na ativa que o conserto tem de atender.
     let target = if left < offset + VEIL {
@@ -393,6 +399,25 @@ mod tests {
         assert_eq!(reveal(240.0, &widths, VIEW, 0), 0.0);
         // Sem janela medida (primeiro quadro) também não há rolagem.
         assert_eq!(reveal(120.0, &widths, 0.0, 9), 0.0);
+    }
+
+    /// Pílula de título longo maior que a vista disponível (700 px com busca
+    /// cheia): o `reveal` encosta na borda esquerda e fica ali, sem alternar
+    /// entre as duas pontas a cada Enter ou clique nos chevrons.
+    #[test]
+    fn a_pill_wider_than_the_view_stays_at_the_left_edge() {
+        let widths = vec![PILL, PILL, 300.0, PILL, PILL];
+        let view = 150.0;
+        let left = widths[..2].iter().sum::<f32>() + 2.0 * GAP;
+        let max = max_offset(0.0, content_width(&widths), view);
+        let from_start = reveal(0.0, &widths, view, 2);
+        assert_eq!(from_start, left);
+        assert_eq!(reveal(max, &widths, view, 2), left, "vindo do fim");
+        assert_eq!(
+            reveal(from_start, &widths, view, 2),
+            from_start,
+            "o segundo gesto não pode voltar para a direita"
+        );
     }
 
     /// A aba ativa já visível e fora do véu não move a faixa: a rolagem do
