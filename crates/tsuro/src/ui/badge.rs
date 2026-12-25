@@ -16,8 +16,8 @@ use std::borrow::Cow;
 use iced::widget::{button, row};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
 
-use crate::fit::{width_px_at, Weight};
-use crate::kiri::{self, Metrics, Radius, Tokens};
+use crate::fit::{fit_at, width_px_at, Weight};
+use crate::kiri::{self, Metrics, Radius, TextKind, Tokens};
 use crate::ui::{mix, State};
 
 /// Medidas da pílula. `height` já inclui o respiro de 2 do trilho, para a
@@ -30,21 +30,43 @@ pub struct Spec {
     pub word_gap: f32,
     pub icon: f32,
     pub text: f32,
+    pub line_height: f32,
 }
 
 /// Respiro entre o item e a borda do trilho — o mesmo do segmentado.
 const TRACK_AIR: f32 = 2.0;
 
-/// Tamanho do rótulo e vão entre glifo e texto, em px.
+/// Teto da tag em px, medido no Medium. Uma nightly completa
+/// (`v0.9.2-nightly.20261224.187`, ~166 px) empurra a pílula para ~285 px: a
+/// pílula do documento sai do eixo em 1024 e a trilha colide com ela na janela
+/// mínima. Com o teto, a pílula cabe em ~163 px — a folga real do orçamento no
+/// piso de 700 px, inclusive no macOS — e a tag longa entra com reticências no
+/// meio, preservando início e fim.
+pub const TAG_MAX: f32 = 49.0;
+
+/// Tamanho do rótulo e vão entre glifo e texto, em px. O par 12/15 é o
+/// `Callout` da escala (`TextKind::Callout`), não a entrelinha padrão do iced.
 pub fn spec(metrics: Metrics) -> Spec {
+    let text = kiri::text_style(TextKind::Callout, false);
     Spec {
         height: metrics.control + 2.0 * TRACK_AIR,
         pad: 10.0,
         gap: 5.0,
         word_gap: 4.0,
         icon: 12.0,
-        text: 12.0,
+        text: text.size,
+        line_height: text.line_height.0,
     }
+}
+
+/// A tag como a pílula a desenha: inteira quando cabe em [`TAG_MAX`], senão
+/// elipse no meio medida pela mesma tabela de avanços do `width`. O corte pode
+/// deixar um ponto colado nos dois lados da elipse (`v0.9….187`, `v0.…187`);
+/// ponto junto de elipse lê como quatro pontos, então ele sai.
+fn shown_tag(tag: &str, spec: Spec) -> String {
+    fit_at(tag, TAG_MAX, spec.text, Weight::Medium)
+        .replace("….", "…")
+        .replace(".…", "…")
 }
 
 /// Largura que a barra precisa reservar para a pílula, medida pela mesma
@@ -60,7 +82,10 @@ pub fn width(label: &str, tag: Option<&str>) -> f32 {
     let spec = spec(Metrics::current());
     let text = width_px_at(label, spec.text, Weight::SemiBold)
         + match tag {
-            Some(tag) => spec.word_gap + width_px_at(tag, spec.text, Weight::Medium),
+            Some(tag) => {
+                let shown = shown_tag(tag, spec);
+                spec.word_gap + width_px_at(&shown, spec.text, Weight::Medium)
+            }
             None => 0.0,
         };
     (2.0 * spec.pad + spec.icon + spec.gap + text) * 1.02
@@ -148,26 +173,32 @@ impl<'a, M: Clone + 'static> Badge<'a, M> {
             kiri::ori_icon(icon, spec.icon, ink.icon),
             iced::widget::text(label)
                 .size(spec.text)
+                .line_height(iced::Pixels(spec.line_height))
                 .font(text_weight(Weight::SemiBold))
                 .color(ink.label)
         ]
         .spacing(spec.gap)
-        .align_y(iced::Alignment::Center);
+        .align_y(iced::Alignment::Center)
+        .height(Length::Fill);
         // Linha interna própria: `Row` do iced tem um único `spacing`, e um
         // `word_gap` aplicado na linha inteira encolheria o vão glifo→rótulo
-        // que `width` orça por `gap`.
-        let content = match tag {
-            Some(tag) => row![
-                word,
+        // que `width` orça por `gap`. A linha externa ocupa toda a altura do
+        // botão e centraliza o conteúdo: `Button` alinha o filho no topo, então
+        // sem o `Fill` o texto ficaria colado na borda de cima da pílula.
+        let tag = tag.map(|tag| shown_tag(&tag, spec));
+        let mut content = row![word]
+            .spacing(spec.word_gap)
+            .align_y(iced::Alignment::Center)
+            .height(Length::Fill);
+        if let Some(tag) = tag {
+            content = content.push(
                 iced::widget::text(tag)
                     .size(spec.text)
+                    .line_height(iced::Pixels(spec.line_height))
                     .font(text_weight(Weight::Medium))
-                    .color(ink.tag)
-            ]
-            .spacing(spec.word_gap)
-            .align_y(iced::Alignment::Center),
-            None => row![word],
-        };
+                    .color(ink.tag),
+            );
+        }
 
         let style = move |_theme: &iced::Theme, status: button::Status| {
             let forced_status = match forced {
@@ -186,7 +217,7 @@ impl<'a, M: Clone + 'static> Badge<'a, M> {
 }
 
 fn text_weight(weight: Weight) -> iced::Font {
-    let base = kiri::text_style(kiri::TextKind::Body, weight != Weight::Regular).font();
+    let base = kiri::text_style(TextKind::Callout, weight != Weight::Regular).font();
     match weight {
         Weight::SemiBold => iced::Font {
             weight: iced::font::Weight::Semibold,
@@ -343,6 +374,10 @@ mod tests {
         assert_eq!(spec.icon, 12.0);
         assert_eq!(spec.text, 12.0);
         assert_eq!(
+            spec.line_height, 15.0,
+            "Callout 12/15, não a entrelinha padrão do iced"
+        );
+        assert_eq!(
             spec.height,
             crate::ui::segmented::spec(
                 crate::ui::segmented::Variant::Mark,
@@ -363,14 +398,14 @@ mod tests {
 
     #[test]
     fn width_reserves_what_the_pill_draws() {
-        // Desenhado no render com Inter real (DOM do board): 272,2 px para este
-        // rótulo e 171,4 px para o do reinício. A reserva tem de cobrir o
-        // desenho — curta corta o texto, e é o orçamento da pílula do documento
-        // que paga a diferença.
-        let painted = 272.2;
-        let w = width("Nova versão", Some("v0.9.2-nightly.20261217.43"));
+        // Desenhado no render de 1024 com Inter real: 159 px para a nightly
+        // longa (já truncada) e 171,4 px para o reinício. A reserva tem de
+        // cobrir o desenho — curta corta o texto, e é o orçamento da pílula do
+        // documento que paga a diferença.
+        let painted = 159.0;
+        let w = width("Nova versão", Some("v0.9.2-nightly.20261224.187"));
         assert!(
-            (painted..=painted + 10.0).contains(&w),
+            (painted..=painted + 8.0).contains(&w),
             "{w} contra {painted} pintados"
         );
         let painted_restart = 171.4;
@@ -383,6 +418,38 @@ mod tests {
             width("Nova versão", Some("v1")) < width("Nova versão", Some("v1.0.0")),
             "a reserva cresce com a tag"
         );
+    }
+
+    #[test]
+    fn long_nightly_tag_is_truncated_in_the_middle_within_the_budget() {
+        let spec = spec(mac());
+        let long = "v0.9.2-nightly.20261224.187";
+        let shown = shown_tag(long, spec);
+        assert_eq!(
+            shown, "v0…187",
+            "prefixo e run preservados, sem ponto colado à elipse"
+        );
+        assert!(width_px_at(&shown, spec.text, Weight::Medium) <= TAG_MAX);
+        assert_eq!(
+            shown_tag("v0.9.1", spec),
+            "v0.9.1",
+            "tag curta fica inteira"
+        );
+
+        let w = width("Nova versão", Some(long));
+        assert!(w <= 167.0, "a pílula longa cabe no orçamento da barra: {w}");
+        assert_eq!(
+            w,
+            width("Nova versão", Some(shown.as_str())),
+            "a reserva mede a tag que a pílula desenha, não a inteira"
+        );
+        for other in [
+            "v0.9.2-nightly.20261224.187000000000000",
+            "v0.9.10-nightly.20261224.999",
+        ] {
+            let w = width("Nova versão", Some(other));
+            assert!(w <= 167.0, "{other}: {w}");
+        }
     }
 
     #[test]
