@@ -22,12 +22,12 @@ use crate::session::CachedSurface;
 #[cfg(target_os = "macos")]
 use crate::session::PermissionsState;
 use crate::session::{
-    display_pt, display_rect, is_step_back, marker_side, page_pt_at, AnnotColor, AnnotKind,
-    AnnotScope, AnnotationRow, BookmarkNoteDraft, MenuCommand, MenuEntry, Message, NavCmd,
-    NoteDraft, OpenSource, PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode,
-    Ready, RecoveryState, Session, SettingsPanel, SettingsSection, SignaturePresence, Signatures,
-    StepBackAsk, Tabs, Tool, UpdateState, ViewMode, Zoom, ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM,
-    DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
+    display_pt, display_rect, is_step_back, marker_side, page_pt_at, resolve_theme, AnnotColor,
+    AnnotKind, AnnotScope, AnnotationRow, BookmarkNoteDraft, MenuCommand, MenuEntry, Message,
+    NavCmd, NoteDraft, OpenSource, PaletteItem, PaletteState, PanelKey, PanelTab, PrintDialog,
+    RangeMode, Ready, RecoveryState, Session, SettingsPanel, SettingsSection, SignaturePresence,
+    Signatures, StepBackAsk, Tabs, Tool, UpdateState, ViewMode, Zoom, ZoomFactor, ANNOT_ROW,
+    DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
@@ -4178,6 +4178,25 @@ const SETTINGS_ROW_CONFIRM_H: f32 = 2.0 * SETTINGS_ROW_V_PAD
     + 2.0 * kiri::text_style(kiri::TextKind::Body, false).line_height.0
     + SETTINGS_ROW_CONTROL_GAP
     + kiri::control_height(kiri::ControlHeight::Alert);
+/// Altura do cartão de tema: respiro de 10 em volta, mini janela de 80,
+/// rótulo de 16 e legenda de 13, com vãos de 8 e 2.
+const SETTINGS_THEME_CARD_PAD: f32 = 10.0;
+const SETTINGS_THEME_PREVIEW_H: f32 = 80.0;
+const SETTINGS_THEME_GAP: f32 = 8.0;
+const SETTINGS_THEME_CAPTION_GAP: f32 = 2.0;
+const SETTINGS_THEME_LABEL_H: f32 = kiri::text_style(kiri::TextKind::Body, true).line_height.0;
+const SETTINGS_THEME_CAPTION_H: f32 = kiri::text_style(kiri::TextKind::Footnote, false)
+    .line_height
+    .0;
+const SETTINGS_THEME_CARD_H: f32 = 2.0 * SETTINGS_THEME_CARD_PAD
+    + SETTINGS_THEME_PREVIEW_H
+    + SETTINGS_THEME_GAP
+    + SETTINGS_THEME_LABEL_H
+    + SETTINGS_THEME_CAPTION_GAP
+    + SETTINGS_THEME_CAPTION_H;
+/// Altura da linha do seletor de tema: o rótulo em cima e os três cartões
+/// embaixo, na mesma coluna de leitura.
+const SETTINGS_ROW_THEME_H: f32 = 2.0 * SETTINGS_ROW_V_PAD + SETTINGS_THEME_CARD_H;
 /// Segmentado da linha: o conteúdo de 24 da spec §5 (`ControlHeight::Regular`),
 /// o mesmo nas três plataformas — a altura de barra pesaria dentro da linha.
 const SETTINGS_SEG_H: f32 = kiri::control_height(kiri::ControlHeight::Regular);
@@ -4259,6 +4278,12 @@ fn settings_section_icon(section: SettingsSection) -> &'static str {
 #[derive(Debug, Clone)]
 enum SettingsControl {
     Segments(Vec<(String, bool, Message)>),
+    /// Três cartões com mini janela do leitor: a preferência escolhida e o
+    /// tema resolvido para o cartão Sistema.
+    Theme {
+        selected: ThemePref,
+        system_theme: Theme,
+    },
     /// Seletor de idioma: lista suspensa com todos os idiomas de `Lang::ALL`.
     Language(Lang),
     Switch(bool),
@@ -4305,6 +4330,7 @@ impl SettingsRowSpec {
             return SETTINGS_ROW_HINT_H;
         }
         match self.control {
+            Some(SettingsControl::Theme { .. }) => SETTINGS_ROW_THEME_H,
             Some(SettingsControl::Segments(_) | SettingsControl::Language(_)) => {
                 SETTINGS_ROW_TALL_H
             }
@@ -4797,6 +4823,16 @@ fn settings_row(spec: &SettingsRowSpec, t: Tokens, flash: f32) -> Element<'stati
     // ~110 px para a frase na coluna mínima de 320, e o fim dela desaparece. Com
     // o par embaixo o rótulo recebe a linha inteira em qualquer largura.
     let content: Element<'static, Message> = match spec.control.as_ref() {
+        Some(SettingsControl::Theme {
+            selected,
+            system_theme,
+        }) => column![
+            text_col.width(Length::Fill),
+            settings_theme_cards(*selected, *system_theme, t),
+        ]
+        .spacing(SETTINGS_ROW_CONTROL_GAP)
+        .width(Length::Fill)
+        .into(),
         Some(SettingsControl::Buttons(buttons)) => column![
             text_col.width(Length::Fill),
             container(settings_buttons(buttons.clone(), t))
@@ -4844,6 +4880,10 @@ fn settings_row(spec: &SettingsRowSpec, t: Tokens, flash: f32) -> Element<'stati
 fn settings_control(control: &SettingsControl, t: Tokens) -> Element<'static, Message> {
     match control {
         SettingsControl::Segments(options) => settings_segments(t, options.clone()),
+        SettingsControl::Theme {
+            selected,
+            system_theme,
+        } => settings_theme_cards(*selected, *system_theme, t),
         SettingsControl::Language(lang) => settings_language_picker(*lang, t),
         SettingsControl::Switch(on) => settings_switch(t, *on),
         #[cfg(target_os = "macos")]
@@ -4853,6 +4893,241 @@ fn settings_control(control: &SettingsControl, t: Tokens) -> Element<'static, Me
         }
         SettingsControl::Buttons(buttons) => settings_buttons(buttons.clone(), t),
     }
+}
+
+/// Seletor de tema: três cartões de mini janela do leitor na ordem Claro,
+/// Escuro, Sistema (`ThemePref::ALL`). O cartão Sistema desenha o tema
+/// resolvido para o SO e uma legenda discreta diz qual está valendo agora.
+fn settings_theme_cards(
+    selected: ThemePref,
+    system_theme: Theme,
+    t: Tokens,
+) -> Element<'static, Message> {
+    let mut cards = row![].spacing(12).width(Length::Fill);
+    for pref in ThemePref::ALL {
+        let (label, preview, note) = match pref {
+            ThemePref::Light => (
+                t.lang.pick("Claro", "Light").to_string(),
+                Theme::Light,
+                None,
+            ),
+            ThemePref::Dark => (t.lang.pick("Escuro", "Dark").to_string(), Theme::Dark, None),
+            ThemePref::System => (
+                t.lang.pick("Sistema", "System").to_string(),
+                system_theme,
+                Some(match system_theme {
+                    Theme::Light => t.lang.pick("Agora: claro", "Now: light"),
+                    Theme::Dark => t.lang.pick("Agora: escuro", "Now: dark"),
+                }),
+            ),
+        };
+        cards = cards.push(theme_card(pref, label, preview, note, pref == selected, t));
+    }
+    cards.into()
+}
+
+/// Um cartão do seletor: mini janela, rótulo e legenda ocupam a mesma altura
+/// nos três, com ou sem legenda, para a fileira não dançar. O check repete a
+/// seleção sem depender só da cor.
+fn theme_card(
+    pref: ThemePref,
+    label: String,
+    preview: Theme,
+    note: Option<&'static str>,
+    selected: bool,
+    t: Tokens,
+) -> Element<'static, Message> {
+    let mut label_row = row![settings_label(label, t), Space::new().width(Length::Fill)]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .height(Length::Fixed(SETTINGS_THEME_LABEL_H));
+    if selected {
+        label_row = label_row.push(kiri::ori_icon("check", 14.0, t.accent));
+    }
+    let caption: Element<'static, Message> = match note {
+        Some(note) => styled(note, kiri::TextKind::Footnote, false, t.muted),
+        None => Space::new().into(),
+    };
+    let caption = container(caption)
+        .width(Length::Fill)
+        .height(Length::Fixed(SETTINGS_THEME_CAPTION_H))
+        .align_y(Alignment::Center);
+    let foot = column![label_row, caption]
+        .spacing(SETTINGS_THEME_CAPTION_GAP)
+        .width(Length::Fill);
+    let content = column![theme_preview(preview, t.lang, t.chrome.a), foot]
+        .spacing(SETTINGS_THEME_GAP)
+        .width(Length::Fill);
+    button(
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fixed(SETTINGS_THEME_CARD_H))
+            .padding(Padding::from(SETTINGS_THEME_CARD_PAD)),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from(0))
+    .style(kiri::theme_card_style(t, selected))
+    .on_press(Message::SetTheme(pref))
+    .into()
+}
+
+/// Mini janela do leitor: barra em `chrome`, mesa em `bg`, folha branca com
+/// linhas de texto e um destaque amarelo. As cores saem dos tokens do tema
+/// pré-visualizado; a folha e a tinta da página não seguem o tema escuro.
+fn theme_preview(theme: Theme, lang: Lang, alpha: f32) -> Element<'static, Message> {
+    let p = Tokens::for_theme(theme, lang).faded(alpha);
+    let ink = Color {
+        a: alpha,
+        ..kiri::THEME_PAGE_INK
+    };
+    let ink_soft = Color {
+        a: alpha,
+        ..kiri::THEME_PAGE_INK_SOFT
+    };
+    let bar = container(
+        row![
+            theme_preview_dot(4.0, p.muted),
+            Space::new().width(Length::Fill),
+            container(Space::new())
+                .width(Length::Fixed(18.0))
+                .height(Length::Fixed(3.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.surface)),
+                    border: Border {
+                        radius: 99.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+            Space::new().width(Length::Fill),
+            theme_preview_dot(4.0, p.muted),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(13.0))
+    .padding(Padding::from([0.0, 5.0]))
+    .align_y(Alignment::Center)
+    .style(kiri::theme_preview_bar_style(p));
+    let rule = container(Space::new())
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.line)),
+            ..container::Style::default()
+        });
+    let sheet = container(
+        column![
+            theme_preview_line(6, 2.5, ink),
+            theme_preview_line(9, 2.0, ink_soft),
+            theme_preview_line(7, 2.0, ink_soft),
+            theme_preview_highlight(5, ink, p.mark),
+            theme_preview_line(8, 2.0, ink_soft),
+            theme_preview_line(6, 2.0, ink_soft),
+        ]
+        .spacing(3.0)
+        .width(Length::Fill),
+    )
+    .width(Length::FillPortion(6))
+    .height(Length::Fill)
+    .padding(Padding::from([5.0, 5.0]))
+    .style(kiri::theme_preview_page_style(p));
+    let body = container(
+        row![
+            Space::new().width(Length::FillPortion(2)),
+            sheet,
+            Space::new().width(Length::FillPortion(2)),
+        ]
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(Padding {
+        top: 6.0,
+        right: 0.0,
+        bottom: 5.0,
+        left: 0.0,
+    });
+    container(
+        column![bar, rule, body]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(SETTINGS_THEME_PREVIEW_H))
+    .padding(1)
+    .clip(true)
+    .style(kiri::theme_preview_window_style(p))
+    .into()
+}
+
+fn theme_preview_dot(size: f32, color: Color) -> Element<'static, Message> {
+    container(Space::new())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                radius: 99.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Linha de texto da folha, com largura em décimos da largura interna.
+fn theme_preview_line(width: u16, height: f32, color: Color) -> Element<'static, Message> {
+    let mut strip = row![container(Space::new())
+        .width(Length::FillPortion(width))
+        .height(Length::Fixed(height))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                radius: 1.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })]
+    .width(Length::Fill);
+    if width < 10 {
+        strip = strip.push(Space::new().width(Length::FillPortion(10 - width)));
+    }
+    strip.into()
+}
+
+/// Destaque da folha: barra amarela com uma linha de tinta por dentro, como
+/// o realce do leitor.
+fn theme_preview_highlight(width: u16, ink: Color, mark: Color) -> Element<'static, Message> {
+    let highlight = container(
+        container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fixed(1.5))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(ink)),
+                border: Border {
+                    radius: 1.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }),
+    )
+    .height(Length::Fixed(5.0))
+    .padding(Padding::from([0.0, 1.0]))
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(mark)),
+        border: Border {
+            radius: 1.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    });
+    let mut strip = row![highlight.width(Length::FillPortion(width))].width(Length::Fill);
+    if width < 10 {
+        strip = strip.push(Space::new().width(Length::FillPortion(10 - width)));
+    }
+    strip.into()
 }
 
 /// Rótulo dentro de uma pílula de botão. O `button` do iced encosta o conteúdo
@@ -5006,23 +5281,10 @@ fn settings_groups(
         section: SettingsSection::Appearance,
         rows: vec![SettingsRowSpec::new(
             t.lang.pick("Tema", "Theme"),
-            Some(SettingsControl::Segments(vec![
-                (
-                    t.lang.pick("Claro", "Light").to_string(),
-                    settings.theme_pref == ThemePref::Light,
-                    Message::SetTheme(ThemePref::Light),
-                ),
-                (
-                    t.lang.pick("Escuro", "Dark").to_string(),
-                    settings.theme_pref == ThemePref::Dark,
-                    Message::SetTheme(ThemePref::Dark),
-                ),
-                (
-                    t.lang.pick("Sistema", "System").to_string(),
-                    settings.theme_pref == ThemePref::System,
-                    Message::SetTheme(ThemePref::System),
-                ),
-            ])),
+            Some(SettingsControl::Theme {
+                selected: settings.theme_pref,
+                system_theme: resolve_theme(ThemePref::System, settings.os_dark),
+            }),
         )],
     });
 
@@ -8060,13 +8322,14 @@ mod tests {
         PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET,
         PRINT_PREVIEW_MIN_W, PRINT_TEMP_ROW_H, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
         SETTINGS_CONTENT_W, SETTINGS_MAIN_TOP, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_CONTROL_GAP,
-        SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H, SETTINGS_SEC_H,
-        SETTINGS_SEG_TRACK_PAD, SETTINGS_TOPBAR_GAP, SETTINGS_TOPBAR_H,
+        SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_PAD, SETTINGS_ROW_TALL_H,
+        SETTINGS_ROW_THEME_H, SETTINGS_SEC_H, SETTINGS_SEG_TRACK_PAD, SETTINGS_TOPBAR_GAP,
+        SETTINGS_TOPBAR_H,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
     use crate::page::Viewport;
-    use crate::prefs::Channel;
+    use crate::prefs::{Channel, ThemePref};
     use crate::session::{
         Message, SettingsPanel, SettingsSection, StepBackAsk, UpdateState, ViewMode,
     };
@@ -9135,7 +9398,7 @@ mod tests {
         };
         assert_eq!(height("Rolagem contínua"), SETTINGS_ROW_HINT_H);
         assert_eq!(height("Definir como leitor padrão…"), SETTINGS_ROW_H);
-        assert_eq!(height("Tema"), SETTINGS_ROW_TALL_H);
+        assert_eq!(height("Tema"), SETTINGS_ROW_THEME_H);
         assert_eq!(height("Interface"), SETTINGS_ROW_TALL_H);
 
         let asking = SettingsPanel {
@@ -9150,6 +9413,46 @@ mod tests {
             .expect("linha de confirmação");
         assert_eq!(confirm, SETTINGS_ROW_CONFIRM_H);
         assert_eq!(confirm, 100.0, "duas linhas de rótulo e os botões embaixo");
+    }
+
+    /// A linha Tema vira três cartões: a seleção é a preferência e o cartão
+    /// Sistema carrega o tema resolvido pelo SO, mesmo com a preferência fixa.
+    #[test]
+    fn theme_row_previews_three_cards_with_resolved_system() {
+        let t = settings_tokens();
+        for (pref, os_dark, expected_system) in [
+            (ThemePref::Light, Some(true), Theme::Dark),
+            (ThemePref::Light, Some(false), Theme::Light),
+            (ThemePref::Dark, Some(false), Theme::Light),
+            (ThemePref::System, Some(false), Theme::Light),
+            (ThemePref::System, Some(true), Theme::Dark),
+            (ThemePref::System, None, Theme::Dark),
+        ] {
+            let settings = SettingsPanel {
+                theme_pref: pref,
+                os_dark,
+                ..SettingsPanel::default()
+            };
+            let groups = settings_groups(&settings, Some(ViewMode::Continuous), t);
+            let row = groups
+                .iter()
+                .find(|group| group.section == SettingsSection::Appearance)
+                .expect("grupo Aparência")
+                .rows
+                .iter()
+                .find(|row| row.label == "Tema")
+                .expect("linha Tema");
+            assert_eq!(row.height(), SETTINGS_ROW_THEME_H);
+            let Some(SettingsControl::Theme {
+                selected,
+                system_theme,
+            }) = &row.control
+            else {
+                panic!("Tema deve ser o seletor de cartões");
+            };
+            assert_eq!(*selected, pref);
+            assert_eq!(*system_theme, expected_system);
+        }
     }
 
     /// O painel de impressão nunca cresce além da janela: o rodapé e o banner

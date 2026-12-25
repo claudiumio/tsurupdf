@@ -3367,6 +3367,10 @@ pub struct SettingsPanel {
     /// Theme preference (System/Dark/Light) chosen in Settings; the `theme`
     /// fields across the session states carry its resolution.
     pub(crate) theme_pref: ThemePref,
+    /// Última resposta do desktop sobre o tema do SO: `Some(true)` escuro,
+    /// `Some(false)` claro, `None` sem resposta. O cartão Sistema resolve a
+    /// miniatura e o rótulo por ele, mesmo quando a preferência está fixa.
+    pub(crate) os_dark: Option<bool>,
     /// Stable/nightly channel chosen in Settings → Updates. Escolher o outro
     /// canal inicia a troca: a versão do canal escolhido é instalada por cima
     /// da atual.
@@ -3443,23 +3447,29 @@ impl SettingsPanel {
         if !self.open {
             return Task::none();
         }
-        let mut tasks = vec![self.check_update()];
+        // A miniatura do cartão Sistema reflete o SO de agora: reconsulta a
+        // cada abertura, mesmo com a preferência fixa em claro/escuro.
+        let tasks = vec![self.check_update(), os_theme_task()];
         #[cfg(target_os = "macos")]
-        if self.permissions != PermissionsState::Checking {
-            self.permissions = PermissionsState::Checking;
-            tasks.push(Task::perform(
-                async {
-                    tokio::task::spawn_blocking(|| {
-                        crate::browse::downloads_dir()
-                            .ok_or(std::io::ErrorKind::NotFound)
-                            .and_then(|path| crate::browse::dir_access(&path))
-                    })
-                    .await
-                    .unwrap_or(Err(std::io::ErrorKind::Other))
-                },
-                Message::PermissionsChecked,
-            ));
-        }
+        let tasks = {
+            let mut tasks = tasks;
+            if self.permissions != PermissionsState::Checking {
+                self.permissions = PermissionsState::Checking;
+                tasks.push(Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(|| {
+                            crate::browse::downloads_dir()
+                                .ok_or(std::io::ErrorKind::NotFound)
+                                .and_then(|path| crate::browse::dir_access(&path))
+                        })
+                        .await
+                        .unwrap_or(Err(std::io::ErrorKind::Other))
+                    },
+                    Message::PermissionsChecked,
+                ));
+            }
+            tasks
+        };
         Task::batch(tasks)
     }
 
@@ -4782,6 +4792,9 @@ pub enum Message {
     /// Theme preference (System follows the OS appearance, Dark/Light pin it);
     /// resolved to the rendered `kiri::Theme` by `resolve_theme`.
     SetTheme(ThemePref),
+    /// Passo no seletor de cartões de tema (←/↑ = -1, →/↓ = +1) com Ajustes ›
+    /// Aparência aberto e a busca vazia.
+    ThemeStep(i32),
     SetChannel(Channel),
     SetLang(Lang),
     /// Janela informou tamanho + identidade: ajusta viewport e reconsulta o DPR.
@@ -4982,6 +4995,22 @@ impl Session {
     }
 
     fn route(&mut self, message: Message, from_palette: bool) -> Task<Message> {
+        if let Message::ThemeStep(step) = &message {
+            let step = *step;
+            if from_palette
+                || self.shown_palette().is_some()
+                || !self.settings().open
+                || self.settings().section != SettingsSection::Appearance
+                || !self.settings().query.trim().is_empty()
+            {
+                return Task::none();
+            }
+            let next = self.settings().theme_pref.stepped(step);
+            if next == self.settings().theme_pref {
+                return Task::none();
+            }
+            return self.route(Message::SetTheme(next), false);
+        }
         // Com Ajustes aberto a aba ativa é Ajustes: ⌘W fecha a vista como o ×.
         if self.settings().open && matches!(&message, Message::CloseTabActive) {
             return self.toggle_settings();
@@ -5109,6 +5138,8 @@ impl Session {
             return Task::none();
         }
         match message {
+            // Tratado no topo de `route`; aqui só fecha o match.
+            Message::ThemeStep(_) => Task::none(),
             Message::PickFile => {
                 // Limpa o aviso anterior: nova tentativa, destino novo.
                 match self {
@@ -7304,12 +7335,14 @@ impl Session {
                 Task::none()
             }
             Message::OsThemeQueried(os_dark) => {
-                // Só vale enquanto a preferência continua `Sistema`: a pessoa
-                // pode ter escolhido claro/escuro no meio da consulta. Sem
-                // resposta (`None`, portal e gsettings mudos) o Sistema aplica
-                // o default dele — senão sair de Claro para Sistema deixaria a
-                // janela clara até reiniciar, com a preferência dizendo outra
-                // coisa.
+                // A resposta fica guardada também com a preferência fixa: o
+                // cartão Sistema mostra a miniatura resolvida de agora. Aplicar
+                // ao tema renderizado só vale enquanto a preferência continua
+                // `Sistema` (a pessoa pode ter escolhido claro/escuro no meio da
+                // consulta). Sem resposta (`None`, portal e gsettings mudos) o
+                // Sistema aplica o default dele — senão sair de Claro para
+                // Sistema deixaria a janela clara até reiniciar.
+                self.settings_mut().os_dark = os_dark;
                 if self.settings().theme_pref == ThemePref::System {
                     self.set_theme(resolve_theme(ThemePref::System, os_dark));
                 }
@@ -7485,6 +7518,13 @@ impl Session {
         // realce estão rodando, então parado o app não redesenha à toa.
         let settings_tick = (self.settings().open && self.settings().is_animating())
             .then(|| iced::time::every(SETTINGS_TICK).map(|_| Message::SettingsTick));
+        // Setas trocam o tema pelos três cartões enquanto Ajustes › Aparência
+        // está aberto e a busca está vazia: o campo focado captura ←/→, mas
+        // ↑/↓ chegam ignorados; sem foco, as quatro setas chegam.
+        let theme_keys = (self.settings().open
+            && self.settings().section == SettingsSection::Appearance
+            && self.settings().query.trim().is_empty())
+        .then(|| iced::keyboard::listen().filter_map(theme_step_key));
         // Tique só enquanto a primeira aba carrega: a barra indeterminada
         // (view.rs) precisa de repintura; parado o app não redesenha à toa.
         if matches!(self, Session::Loading { .. }) {
@@ -7494,6 +7534,9 @@ impl Session {
             ];
             if let Some(tick) = settings_tick {
                 subs.push(tick);
+            }
+            if let Some(keys) = theme_keys {
+                subs.push(keys);
             }
             iced::Subscription::batch(subs)
         } else if let Session::Ready(tabs) = self {
@@ -7505,6 +7548,9 @@ impl Session {
             let mut subs = vec![events];
             if let Some(tick) = settings_tick {
                 subs.push(tick);
+            }
+            if let Some(keys) = theme_keys {
+                subs.push(keys);
             }
             if !watch.0.is_empty() {
                 subs.push(iced::Subscription::run_with(watch, disk_changes));
@@ -7528,10 +7574,14 @@ impl Session {
             }
             iced::Subscription::batch(subs)
         } else {
-            match settings_tick {
-                Some(tick) => iced::Subscription::batch([events, tick]),
-                None => events,
+            let mut subs = vec![events];
+            if let Some(tick) = settings_tick {
+                subs.push(tick);
             }
+            if let Some(keys) = theme_keys {
+                subs.push(keys);
+            }
+            iced::Subscription::batch(subs)
         }
     }
 
@@ -9064,7 +9114,7 @@ fn os_theme_task() -> Task<Message> {
 
 /// Preference → rendered theme. `os_dark: None` (query unavailable or
 /// unsupported platform) falls back to Dark, the pre-System default.
-fn resolve_theme(pref: ThemePref, os_dark: Option<bool>) -> Theme {
+pub(crate) fn resolve_theme(pref: ThemePref, os_dark: Option<bool>) -> Theme {
     match pref {
         ThemePref::System => match os_dark {
             Some(false) => Theme::Light,
@@ -9182,6 +9232,27 @@ fn parse_gsettings_color_scheme(stdout: &str) -> Option<bool> {
         "prefer-light" => Some(false),
         _ => None,
     }
+}
+
+/// Setas sem modificador no seletor de tema: ←/↑ voltam um cartão, →/↓
+/// avançam um. A rota confere se Ajustes › Aparência está aberto.
+fn theme_step_for(key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if modifiers.shift() || modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    match key.as_ref() {
+        Key::Named(Named::ArrowLeft | Named::ArrowUp) => Some(Message::ThemeStep(-1)),
+        Key::Named(Named::ArrowRight | Named::ArrowDown) => Some(Message::ThemeStep(1)),
+        _ => None,
+    }
+}
+
+/// Assinatura iced: só eventos ignorados pelos widgets chegam aqui.
+fn theme_step_key(event: keyboard::Event) -> Option<Message> {
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
+    theme_step_for(&key, modifiers)
 }
 
 /// Eventos da janela e do teclado que viram mensagem (sem mouse).
@@ -17702,13 +17773,17 @@ mod tests {
     fn the_desktop_theme_applies_after_the_first_paint() {
         isolated(|| {
             let mut session = Session::empty();
+            assert_eq!(session.settings().os_dark, None);
             apply(&mut session, Message::OsThemeQueried(Some(false)));
             assert_eq!(session.theme(), Theme::Light, "a resposta do desktop vale");
+            assert_eq!(session.settings().os_dark, Some(false));
 
-            // Escolha explícita não é sobrescrita por consulta atrasada.
+            // Escolha explícita não é sobrescrita por consulta atrasada, mas a
+            // resposta fica guardada para a miniatura do cartão Sistema.
             apply(&mut session, Message::SetTheme(ThemePref::Dark));
-            apply(&mut session, Message::OsThemeQueried(Some(false)));
+            apply(&mut session, Message::OsThemeQueried(Some(true)));
             assert_eq!(session.theme(), Theme::Dark);
+            assert_eq!(session.settings().os_dark, Some(true));
 
             // Sem resposta (portal e gsettings mudos) o `Sistema` pinta o
             // default dele: sair de Claro não deixa a janela clara com a
@@ -17719,6 +17794,7 @@ mod tests {
             apply(&mut session, Message::OsThemeQueried(None));
             assert_eq!(session.theme(), Theme::Dark);
             assert_eq!(session.settings().theme_pref, ThemePref::System);
+            assert_eq!(session.settings().os_dark, None);
         });
     }
 
@@ -25237,6 +25313,91 @@ mod tests {
             assert_eq!(crate::prefs::read_theme_pref(), ThemePref::Dark);
         });
         let _ = std::fs::remove_file(&prefs);
+    }
+
+    #[test]
+    fn theme_step_cycles_cards_only_with_appearance_and_empty_query() {
+        isolated(|| {
+            let mut session = Session::empty();
+            apply(&mut session, Message::SetTheme(ThemePref::Light));
+            apply(&mut session, Message::ThemeStep(1));
+            assert_eq!(
+                session.settings().theme_pref,
+                ThemePref::Light,
+                "Ajustes fechado ignora as setas"
+            );
+
+            apply(&mut session, Message::ToggleSettings);
+            apply(&mut session, Message::ThemeStep(1));
+            assert_eq!(session.settings().theme_pref, ThemePref::Dark);
+            assert_eq!(session.theme(), Theme::Dark);
+            assert_eq!(crate::prefs::read_theme_pref(), ThemePref::Dark);
+
+            apply(&mut session, Message::ThemeStep(1));
+            assert_eq!(session.settings().theme_pref, ThemePref::System);
+            assert_eq!(crate::prefs::read_theme_pref(), ThemePref::System);
+
+            apply(&mut session, Message::ThemeStep(1));
+            assert_eq!(
+                session.settings().theme_pref,
+                ThemePref::Light,
+                "dá a volta"
+            );
+            assert_eq!(session.theme(), Theme::Light);
+
+            apply(&mut session, Message::ThemeStep(-1));
+            assert_eq!(session.settings().theme_pref, ThemePref::System);
+
+            apply(&mut session, Message::SettingsQuery("tema".into()));
+            apply(&mut session, Message::ThemeStep(1));
+            assert_eq!(
+                session.settings().theme_pref,
+                ThemePref::System,
+                "busca não vazia bloqueia"
+            );
+
+            apply(&mut session, Message::SettingsQuery(String::new()));
+            apply(
+                &mut session,
+                Message::SettingsSection(SettingsSection::Reading),
+            );
+            apply(&mut session, Message::ThemeStep(1));
+            assert_eq!(
+                session.settings().theme_pref,
+                ThemePref::System,
+                "outra seção bloqueia"
+            );
+        });
+    }
+
+    #[test]
+    fn theme_step_keys_are_unmodified_arrows() {
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        let step = |key: Key, modifiers: Modifiers| {
+            theme_step_for(&key, modifiers).map(|message| match message {
+                Message::ThemeStep(step) => step,
+                other => panic!("esperava ThemeStep, veio {other:?}"),
+            })
+        };
+        assert_eq!(
+            step(Key::Named(Named::ArrowLeft), Modifiers::empty()),
+            Some(-1)
+        );
+        assert_eq!(
+            step(Key::Named(Named::ArrowUp), Modifiers::empty()),
+            Some(-1)
+        );
+        assert_eq!(
+            step(Key::Named(Named::ArrowRight), Modifiers::empty()),
+            Some(1)
+        );
+        assert_eq!(
+            step(Key::Named(Named::ArrowDown), Modifiers::empty()),
+            Some(1)
+        );
+        assert_eq!(step(Key::Named(Named::ArrowRight), Modifiers::SHIFT), None);
+        assert_eq!(step(Key::Named(Named::ArrowRight), Modifiers::CTRL), None);
+        assert_eq!(step(Key::Character("a".into()), Modifiers::empty()), None);
     }
 
     #[test]

@@ -165,6 +165,13 @@ fn hex(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgb8(r, g, b)
 }
 
+/// Tinta do texto da mini janela nos cartões de tema. A folha é sempre branca
+/// (`Tokens::page`), então o texto da página não troca com o tema: o mesmo
+/// escuro serve claro e escuro.
+pub const THEME_PAGE_INK: Color = Color::from_rgb8(0x3a, 0x3a, 0x3a);
+/// Linha de texto secundária da mini janela, mais leve que a tinta do título.
+pub const THEME_PAGE_INK_SOFT: Color = Color::from_rgb8(0x8c, 0x8c, 0x8c);
+
 // ── Visual foundation (docs/design/01-fundacao-visual.md) ─────────────────
 // Approved-spec tables. Phase 1 added them; phase 2 moved the chrome surfaces
 // (`view.rs` toolbar, tabs, sidebar, segmented, search) onto them, so only
@@ -2113,6 +2120,48 @@ mod tests {
         }
     }
 
+    /// Cartões de tema: rótulo e legenda passam 4,5:1 no cartão em repouso
+    /// (`chrome`) e no escolhido (`accent_bg`); o fio/check em `accent` passa
+    /// 3:1 nos dois fundos e a tinta da folha branca passa 4,5:1.
+    #[test]
+    fn theme_cards_clear_contrast_in_both_themes() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let t = Tokens::for_theme(theme, Lang::Pt);
+            for (label, surface) in [("chrome", t.chrome), ("accent_bg", t.accent_bg)] {
+                let ink = ratio(luminance(t.ink), luminance(surface));
+                assert!(ink >= 4.5, "{theme:?} ink sobre {label}: {ink:.2}:1");
+                let muted = ratio(luminance(t.muted), luminance(surface));
+                assert!(muted >= 4.5, "{theme:?} muted sobre {label}: {muted:.2}:1");
+                let accent = ratio(luminance(t.accent), luminance(surface));
+                assert!(
+                    accent >= 3.0,
+                    "{theme:?} accent sobre {label}: {accent:.2}:1"
+                );
+            }
+            let on_page = ratio(luminance(THEME_PAGE_INK), luminance(t.page));
+            assert!(on_page >= 4.5, "{theme:?} tinta da folha: {on_page:.2}:1");
+        }
+    }
+
+    /// O cartão escolhido usa `accent_bg` e borda de 2 px em `accent`; o
+    /// outro fica transparente com `hairline` e acende `hover` no ponteiro.
+    #[test]
+    fn theme_card_selected_state_is_visible_without_color_alone() {
+        let t = Tokens::for_theme(Theme::Dark, Lang::Pt);
+        let selected = theme_card_style(t, true)(&iced::Theme::Dark, button::Status::Active);
+        assert_eq!(selected.background, Some(Background::Color(t.accent_bg)));
+        assert_eq!(selected.border.color, t.accent);
+        assert_eq!(selected.border.width, 2.0);
+
+        let rest = theme_card_style(t, false)(&iced::Theme::Dark, button::Status::Active);
+        assert_eq!(rest.background, Some(Background::Color(Color::TRANSPARENT)));
+        assert_eq!(rest.border.color, t.hairline);
+        assert_eq!(rest.border.width, 1.0);
+
+        let hover = theme_card_style(t, false)(&iced::Theme::Dark, button::Status::Hovered);
+        assert_eq!(hover.background, Some(Background::Color(t.hover)));
+    }
+
     #[test]
     fn spacing_grid_pins_spec_section_4() {
         assert_eq!(
@@ -2485,6 +2534,77 @@ pub fn settings_seg_style(
             },
             shadow: Shadow::default(),
         }
+    }
+}
+
+/// Cartão do seletor de tema em Ajustes › Aparência. O escolhido tem fundo
+/// `accent_bg` e borda de 2 px em `accent`; o não escolhido fica transparente
+/// com fio `hairline` e acende `hover` no ponteiro. A borda mais grossa e o
+/// check desenhado no cartão repetem a seleção sem depender só da cor.
+pub fn theme_card_style(
+    tokens: Tokens,
+    selected: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            snap: true,
+            background: Some(Background::Color(if selected {
+                tokens.accent_bg
+            } else if hovered {
+                tokens.hover
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: tokens.ink,
+            border: Border {
+                color: if selected {
+                    tokens.accent
+                } else {
+                    tokens.hairline
+                },
+                width: if selected { 2.0 } else { 1.0 },
+                radius: radius(Radius::Item).into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Moldura da mini janela do leitor no cartão de tema: mesa (`bg`) e fio
+/// (`line`) do tema *pré-visualizado*, cantos 4.
+pub fn theme_preview_window_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(tokens.bg)),
+        border: Border {
+            color: tokens.line,
+            width: 1.0,
+            radius: radius(Radius::Mini).into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Barra da mini janela: `chrome` do tema pré-visualizado, como a barra do
+/// leitor.
+pub fn theme_preview_bar_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(tokens.chrome)),
+        ..container::Style::default()
+    }
+}
+
+/// Folha da mini janela: sempre branca (`page`) nos dois temas, com fio
+/// `sheet_border` e raio 2.
+pub fn theme_preview_page_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(tokens.page)),
+        border: Border {
+            color: tokens.sheet_border,
+            width: 1.0,
+            radius: 2.0.into(),
+        },
+        ..container::Style::default()
     }
 }
 
