@@ -27,6 +27,18 @@ pub enum ThemePref {
     Light,
 }
 
+impl ThemePref {
+    /// Ordem dos cartões em Ajustes › Aparência e das setas que percorrem o
+    /// seletor: Claro, Escuro, Sistema.
+    pub const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+
+    /// Passo na ordem dos cartões, dando a volta nas pontas.
+    pub fn stepped(self, step: i32) -> Self {
+        let at = Self::ALL.iter().position(|pref| *pref == self).unwrap_or(2) as i32;
+        Self::ALL[(at + step).rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+}
+
 /// Canal de atualização escolhido em Configurações → Atualização: `stable`
 /// consulta `/releases/latest`; `nightly` procura a maior prerelease
 /// `-nightly.` publicada.
@@ -313,6 +325,20 @@ mod tests {
             });
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn theme_pref_steps_in_card_order_and_wraps() {
+        assert_eq!(
+            ThemePref::ALL,
+            [ThemePref::Light, ThemePref::Dark, ThemePref::System]
+        );
+        assert_eq!(ThemePref::Light.stepped(1), ThemePref::Dark);
+        assert_eq!(ThemePref::Dark.stepped(1), ThemePref::System);
+        assert_eq!(ThemePref::System.stepped(1), ThemePref::Light);
+        assert_eq!(ThemePref::Light.stepped(-1), ThemePref::System);
+        assert_eq!(ThemePref::System.stepped(-1), ThemePref::Dark);
+        assert_eq!(ThemePref::Dark.stepped(2), ThemePref::Light);
     }
 
     #[test]
