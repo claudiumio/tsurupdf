@@ -7519,12 +7519,17 @@ impl Session {
         let settings_tick = (self.settings().open && self.settings().is_animating())
             .then(|| iced::time::every(SETTINGS_TICK).map(|_| Message::SettingsTick));
         // Setas trocam o tema pelos três cartões enquanto Ajustes › Aparência
-        // está aberto e a busca está vazia: o campo focado captura ←/→, mas
-        // ↑/↓ chegam ignorados; sem foco, as quatro setas chegam.
+        // está aberto e a busca está vazia. `listen_with` só entrega a tecla
+        // com status: ←/→ capturadas pelo campo de busca não andam o cartão;
+        // ↑/↓ que ele ignora (ou qualquer seta sem texto focado) andam.
         let theme_keys = (self.settings().open
             && self.settings().section == SettingsSection::Appearance
             && self.settings().query.trim().is_empty())
-        .then(|| iced::keyboard::listen().filter_map(theme_step_key));
+        .then(|| event::listen_with(theme_step_event));
+        // Tema do SO ao vivo onde o winit entrega `ThemeChanged` (macOS e
+        // Windows). No Linux o backend não emite o evento; as consultas de
+        // boot/abertura/clique em Sistema continuam sendo a fonte ali.
+        let system_theme = iced::system::theme_changes().filter_map(system_theme_message);
         // Tique só enquanto a primeira aba carrega: a barra indeterminada
         // (view.rs) precisa de repintura; parado o app não redesenha à toa.
         if matches!(self, Session::Loading { .. }) {
@@ -7538,6 +7543,7 @@ impl Session {
             if let Some(keys) = theme_keys {
                 subs.push(keys);
             }
+            subs.push(system_theme);
             iced::Subscription::batch(subs)
         } else if let Session::Ready(tabs) = self {
             // Auto-reload (issue #46): `Ready` sempre tem aba aberta. A
@@ -7552,6 +7558,7 @@ impl Session {
             if let Some(keys) = theme_keys {
                 subs.push(keys);
             }
+            subs.push(system_theme);
             if !watch.0.is_empty() {
                 subs.push(iced::Subscription::run_with(watch, disk_changes));
             }
@@ -7581,6 +7588,7 @@ impl Session {
             if let Some(keys) = theme_keys {
                 subs.push(keys);
             }
+            subs.push(system_theme);
             iced::Subscription::batch(subs)
         }
     }
@@ -9125,12 +9133,27 @@ pub(crate) fn resolve_theme(pref: ThemePref, os_dark: Option<bool>) -> Theme {
     }
 }
 
-/// GAP: iced 0.13 does not expose the OS theme. winit fires
-/// `WindowEvent::ThemeChanged`, but iced_winit's conversion drops it
-/// (`_ => None`) and iced has no query command, so `System` resolves at boot
-/// and on explicit selection; an OS appearance change while the app runs
-/// only takes effect after a restart. Surfacing the winit event through
-/// iced (or an AppKit appearance observer on macOS) would close it.
+/// Evento de tema do sistema (`iced::system::theme_changes`) → a mesma rota
+/// da consulta feita no boot/ao abrir Ajustes. `Mode::None` não afirma claro
+/// nem escuro: ignorar preserva a última resposta boa em vez de apagar a
+/// miniatura do cartão Sistema.
+pub(crate) fn system_theme_message(mode: iced::theme::Mode) -> Option<Message> {
+    match mode {
+        iced::theme::Mode::Light => Some(Message::OsThemeQueried(Some(false))),
+        iced::theme::Mode::Dark => Some(Message::OsThemeQueried(Some(true))),
+        iced::theme::Mode::None => None,
+    }
+}
+
+/// Boot, abertura de Ajustes e escolha de Sistema consultam o SO por
+/// `query_os_dark` (portal/gsettings no Linux, defaults/registry no
+/// macOS/Windows). Ao vivo, a sessão assina `iced::system::theme_changes()`:
+/// no macOS e no Windows o winit emite `WindowEvent::ThemeChanged`, então
+/// trocar o tema do SO com o app aberto atualiza `os_dark`, a miniatura/legenda
+/// do cartão Sistema e o tema renderizado quando `System` está escolhido. No
+/// Linux o winit 0.30 não emite `ThemeChanged` (X11/Wayland: `Window::theme()`
+/// retorna `None`), então ali a troca ao vivo segue dependendo de abrir Ajustes,
+/// clicar em Sistema ou reiniciar — sem polling.
 #[cfg(target_os = "macos")]
 fn query_os_dark() -> Option<bool> {
     // `AppleInterfaceStyle` exists only in dark mode; a non-zero exit (key
@@ -9247,12 +9270,27 @@ fn theme_step_for(key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> 
     }
 }
 
-/// Assinatura iced: só eventos ignorados pelos widgets chegam aqui.
-fn theme_step_key(event: keyboard::Event) -> Option<Message> {
-    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+/// Só teclas não capturadas pelos widgets (status Ignored) viram passo: o
+/// campo de busca focado captura ←/→ para o cursor, então ali o cartão não
+/// anda; ↑/↓ o campo ignora e seguem percorrendo os cartões.
+fn theme_step_key(
+    key: &Key,
+    modifiers: keyboard::Modifiers,
+    status: event::Status,
+) -> Option<Message> {
+    if status != event::Status::Ignored {
+        return None;
+    }
+    theme_step_for(key, modifiers)
+}
+
+/// Assinatura de `event::listen_with`, com o status que o iced dá à tecla
+/// depois de os widgets a consumirem.
+fn theme_step_event(event: Event, status: event::Status, _id: window::Id) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
         return None;
     };
-    theme_step_for(&key, modifiers)
+    theme_step_key(&key, modifiers, status)
 }
 
 /// Eventos da janela e do teclado que viram mensagem (sem mouse).
@@ -25398,6 +25436,62 @@ mod tests {
         assert_eq!(step(Key::Named(Named::ArrowRight), Modifiers::SHIFT), None);
         assert_eq!(step(Key::Named(Named::ArrowRight), Modifiers::CTRL), None);
         assert_eq!(step(Key::Character("a".into()), Modifiers::empty()), None);
+        assert!(
+            theme_step_key(
+                &Key::Named(Named::ArrowLeft),
+                Modifiers::empty(),
+                event::Status::Captured
+            )
+            .is_none(),
+            "seta capturada pelo campo de busca não anda o cartão"
+        );
+        assert!(matches!(
+            theme_step_key(
+                &Key::Named(Named::ArrowRight),
+                Modifiers::empty(),
+                event::Status::Ignored
+            ),
+            Some(Message::ThemeStep(1))
+        ));
+    }
+
+    #[test]
+    fn system_theme_changes_update_os_card_and_render_live() {
+        assert!(system_theme_message(iced::theme::Mode::None).is_none());
+        for (mode, os_dark, theme) in [
+            (iced::theme::Mode::Light, false, Theme::Light),
+            (iced::theme::Mode::Dark, true, Theme::Dark),
+        ] {
+            let message = system_theme_message(mode).expect("evento de tema");
+            assert!(matches!(
+                message,
+                Message::OsThemeQueried(Some(value)) if value == os_dark
+            ));
+            assert_eq!(resolve_theme(ThemePref::System, Some(os_dark)), theme);
+        }
+        isolated(|| {
+            let mut session = Session::empty();
+            apply(&mut session, Message::SetTheme(ThemePref::System));
+            apply(
+                &mut session,
+                system_theme_message(iced::theme::Mode::Light).unwrap(),
+            );
+            assert_eq!(session.theme(), Theme::Light);
+            assert_eq!(session.settings().os_dark, Some(false));
+            apply(
+                &mut session,
+                system_theme_message(iced::theme::Mode::Dark).unwrap(),
+            );
+            assert_eq!(session.theme(), Theme::Dark);
+            assert_eq!(session.settings().os_dark, Some(true));
+            apply(&mut session, Message::SetTheme(ThemePref::Light));
+            apply(
+                &mut session,
+                system_theme_message(iced::theme::Mode::Dark).unwrap(),
+            );
+            assert_eq!(session.theme(), Theme::Light, "tema fixo não muda");
+            assert_eq!(session.settings().os_dark, Some(true));
+        });
     }
 
     #[test]
