@@ -2758,7 +2758,8 @@ pub struct Tabs {
     /// abrir com uma aba já aberta). `None` = nada pendente.
     pending: Option<(u64, OpenSource)>,
     /// Falha ao abrir a aba pendente; a janela segue com as abas que tinha e
-    /// a mensagem aparece na faixa de abas.
+    /// a mensagem aparece na faixa de abas. Um aviso novo de salvar/imprimir
+    /// limpa este campo: a faixa mostra um aviso só.
     open_error: Option<String>,
     /// Fechar com marcações não salvas espera Cancelar, Descartar ou Salvar.
     close_ask: Option<CloseTarget>,
@@ -2933,6 +2934,34 @@ impl Tabs {
 
     pub fn open_error(&self) -> Option<&str> {
         self.open_error.as_deref()
+    }
+
+    /// A faixa mostra um aviso só: `save_status`/`print_status` da aba têm
+    /// precedência sobre `open_error` na vista. Um aviso novo de abertura
+    /// limpa os status da aba para aparecer; um status novo da aba limpa o
+    /// aviso da janela para ele não voltar quando o status sair.
+    fn show_open_error(&mut self, notice: impl Into<String>) {
+        self.open_error = Some(notice.into());
+        let ready = self.active_mut();
+        ready.save_status = None;
+        ready.print_status = None;
+    }
+
+    fn set_save_status(&mut self, status: impl Into<String>) {
+        self.open_error = None;
+        self.active_mut().set_save_status(status);
+    }
+
+    fn clear_save_status(&mut self) {
+        let ready = self.active_mut();
+        ready.save_status = None;
+        ready.print_status = None;
+        self.open_error = None;
+    }
+
+    fn clear_print_status(&mut self) {
+        self.print_status = None;
+        self.open_error = None;
     }
 
     /// A aba ativa (a vista desenha esta).
@@ -3680,9 +3709,12 @@ pub struct Ready {
     /// em vez de voltar ao padrão. Documento novo nasce `None` (padrão).
     pub print_prefs: Option<PrintDialogPrefs>,
     /// Linha de status pós-envio ("Enviado para …"); limpa ao reabrir o diálogo.
+    /// A faixa mostra um aviso só e o mais recente vence: um status novo de
+    /// salvar/imprimir descarta os antigos, inclusive o `open_error` da janela.
     pub print_status: Option<String>,
-    /// Linha de status do salvamento de cópia ("Cópia salva em …"); limpa ao
-    /// abrir/trocar de documento e ao reabrir o fluxo.
+    /// Linha de status do salvamento de cópia ("Cópia salva em …") e demais
+    /// avisos da aba. Um aviso novo substitui o anterior, erro incluído; limpa
+    /// ao abrir/trocar de documento e ao reabrir o fluxo.
     pub save_status: Option<String>,
     /// Aviso de documento assinado aberto (Salvar mesmo assim / Voltar).
     /// Só o modal fecha; o estado zera ao escolher qualquer um dos botões.
@@ -4085,8 +4117,8 @@ async fn save_copy_file(
 
 /// Diálogo nativo de destino da cópia (bloqueante, como o do abrir).
 /// Cancelado não escreve nada; escolhido dispara `save_copy_file`.
-fn start_save_dialog(ready: &mut Ready) -> Task<Message> {
-    let source = ready.source.path().to_path_buf();
+fn start_save_dialog(tabs: &mut Tabs) -> Task<Message> {
+    let source = tabs.source.path().to_path_buf();
     let Some(dest) = rfd::FileDialog::new()
         .add_filter("PDF", &["pdf"])
         .set_file_name(suggested_marked_name(&source))
@@ -4095,21 +4127,16 @@ fn start_save_dialog(ready: &mut Ready) -> Task<Message> {
         return Task::none();
     };
     if is_same_file(&dest, &source) {
-        ready.save_status = Some(
-            ready
-                .lang
-                .pick(
-                    "Escolha outro nome — o original nunca é sobrescrito.",
-                    "Choose another name. The original is never overwritten.",
-                )
-                .into(),
-        );
+        tabs.set_save_status(tabs.lang.pick(
+            "Escolha outro nome — o original nunca é sobrescrito.",
+            "Choose another name. The original is never overwritten.",
+        ));
         return Task::none();
     }
-    ready.save_status = None;
-    let annotations = ready.annotations.clone();
-    let doc_gen = ready.open_gen;
-    let engine = ready.engine.clone();
+    tabs.clear_save_status();
+    let annotations = tabs.annotations.clone();
+    let doc_gen = tabs.open_gen;
+    let engine = tabs.engine.clone();
     let saved = annotations.clone();
     Task::perform(
         save_copy_file(engine, annotations, dest.clone()),
@@ -5176,13 +5203,13 @@ impl Session {
                         // versão; qualquer escrita futura muda de novo e re-tenta.
                         doc.disk_identity = identity;
                         doc.disk_stale = false;
-                        doc.save_status = Some(
+                        doc.set_save_status(
                             doc.lang
-                                .pick("Falha ao recarregar.", "Could not reload the file.")
-                                .into(),
+                                .pick("Falha ao recarregar.", "Could not reload the file."),
                         );
                     }
                 }
+                tabs.open_error = None;
                 Task::batch([self.schedule_work(), self.nav_follow_active()])
             }
             Message::PageData {
@@ -5478,7 +5505,9 @@ impl Session {
             }
             Message::PageSubmit => {
                 let follow = if let Session::Ready(ready) = self {
-                    ready.submit_page_input();
+                    if ready.submit_page_input() {
+                        ready.open_error = None;
+                    }
                     nav_follow(ready)
                 } else {
                     Task::none()
@@ -5521,21 +5550,18 @@ impl Session {
             Message::ToggleBookmark => {
                 let _ = self.palette_close();
                 if let Session::Ready(tabs) = self {
-                    let ready = tabs.active_mut();
-                    let page = ready.visible;
-                    let path = ready.source.path().to_path_buf();
+                    let page = tabs.visible;
+                    let path = tabs.source.path().to_path_buf();
                     // Sem identidade não há marcador que volte a casar na
                     // reabertura: recusar é melhor que gravar uma linha morta.
                     let Some(identity) = crate::positions::file_identity(&path) else {
-                        ready.save_status = Some(
-                            ready
-                                .lang
-                                .pick("Arquivo indisponível", "File unavailable")
-                                .to_string(),
+                        tabs.set_save_status(
+                            tabs.lang.pick("Arquivo indisponível", "File unavailable"),
                         );
                         return Task::none();
                     };
-                    let Some(all) = ready.load_bookmarks() else {
+                    let Some(all) = tabs.load_bookmarks() else {
+                        tabs.open_error = None;
                         return Task::none();
                     };
                     let (updated, added) = crate::bookmarks::toggle_bookmark(
@@ -5544,25 +5570,18 @@ impl Session {
                         crate::bookmarks::Bookmark { page, note: None },
                         identity,
                     );
-                    match ready.store_bookmarks(&updated) {
+                    match tabs.store_bookmarks(&updated) {
                         Ok(()) => {
-                            ready.save_status = Some(if added {
-                                ready
-                                    .lang
-                                    .pick("Marcador adicionado", "Bookmark added")
-                                    .to_string()
+                            tabs.set_save_status(if added {
+                                tabs.lang.pick("Marcador adicionado", "Bookmark added")
                             } else {
-                                ready
-                                    .lang
-                                    .pick("Marcador removido", "Bookmark removed")
-                                    .to_string()
+                                tabs.lang.pick("Marcador removido", "Bookmark removed")
                             });
                         }
                         Err(e) => {
-                            ready.save_status = Some(format!(
+                            tabs.set_save_status(format!(
                                 "{}: {e}",
-                                ready
-                                    .lang
+                                tabs.lang
                                     .pick("Erro ao salvar marcador", "Failed to save bookmark")
                             ));
                         }
@@ -5572,12 +5591,15 @@ impl Session {
             }
             Message::EditBookmarkNote => {
                 let _ = self.palette_close();
-                if let Session::Ready(ready) = self {
-                    if ready.open_bookmark_note() {
+                if let Session::Ready(tabs) = self {
+                    if tabs.open_bookmark_note() {
                         return iced::widget::operation::focus(
                             crate::view::bookmark_note_input_id(),
                         );
                     }
+                    // `false` só sai com o aviso já gravado em `save_status`
+                    // (arquivo sem identidade ou store ilegível).
+                    tabs.open_error = None;
                 }
                 Task::none()
             }
@@ -5590,8 +5612,12 @@ impl Session {
                 Task::none()
             }
             Message::BookmarkNoteSave => {
-                if let Session::Ready(ready) = self {
-                    ready.save_bookmark_note();
+                if let Session::Ready(tabs) = self {
+                    let before = tabs.save_status.clone();
+                    tabs.save_bookmark_note();
+                    if tabs.save_status != before {
+                        tabs.open_error = None;
+                    }
                 }
                 Task::none()
             }
@@ -5877,15 +5903,10 @@ impl Session {
                     // comando nunca afirma que copiou.
                     let unavailable = joined.is_none();
                     if unavailable {
-                        ready.save_status = Some(
-                            ready
-                                .lang
-                                .pick(
-                                    "Junção segura indisponível: texto original copiado.",
-                                    "Safe joining unavailable: original text copied.",
-                                )
-                                .into(),
-                        );
+                        ready.set_save_status(ready.lang.pick(
+                            "Junção segura indisponível: texto original copiado.",
+                            "Safe joining unavailable: original text copied.",
+                        ));
                     }
                     match joined {
                         Some(paragraph) if paragraph.joined => {
@@ -5910,15 +5931,10 @@ impl Session {
                             &ready.pages.text,
                             &ready.labels,
                         ) {
-                            ready.save_status = Some(
-                                ready
-                                    .lang
-                                    .pick(
-                                        "Destaques copiados como Markdown.",
-                                        "Highlights copied as Markdown.",
-                                    )
-                                    .into(),
-                            );
+                            ready.set_save_status(ready.lang.pick(
+                                "Destaques copiados como Markdown.",
+                                "Highlights copied as Markdown.",
+                            ));
                             return clipboard::write(md);
                         }
                     }
@@ -5942,7 +5958,7 @@ impl Session {
                             ready.lang,
                             dest,
                         ) {
-                            ready.save_status = Some(status);
+                            ready.set_save_status(status);
                         }
                     }
                 }
@@ -6490,7 +6506,7 @@ impl Session {
                     return Task::none();
                 }
                 ready.overflow_open = false;
-                ready.print_status = None;
+                ready.clear_print_status();
                 let mut dialog = PrintDialog::fresh(ready.page_count(), ready.visible, ready.lang);
                 // D5: reabrir o diálogo do mesmo documento restaura as
                 // escolhas da última vez (intervalo/cópias/orientação/
@@ -6946,14 +6962,12 @@ impl Session {
                                 }
                                 ready.print_dialog = None;
                                 ready.drop_print_marks();
-                                ready.print_status = Some(format!(
+                                let status = format!(
                                     "{} {printer} (job {job})",
                                     ready.lang.pick("Enviado para", "Sent to")
-                                ));
-                                // A faixa mostra um aviso só, e o de salvar tem
-                                // precedência: sem limpar, um "Nada para salvar"
-                                // antigo esconderia a confirmação do envio.
-                                ready.save_status = None;
+                                );
+                                ready.set_print_status(status);
+                                tabs.open_error = None;
                             }
                             Err(err) => {
                                 if let Some(dialog) = ready.print_dialog.as_mut() {
@@ -7073,17 +7087,12 @@ impl Session {
                     return Task::none();
                 };
                 ready.overflow_open = false;
-                ready.save_status = None;
+                ready.clear_save_status();
                 if ready.annotations.is_empty() {
-                    ready.save_status = Some(
-                        ready
-                            .lang
-                            .pick(
-                                "Nada para salvar — marque o texto primeiro.",
-                                "Nothing to save. Mark some text first.",
-                            )
-                            .into(),
-                    );
+                    ready.set_save_status(ready.lang.pick(
+                        "Nada para salvar — marque o texto primeiro.",
+                        "Nothing to save. Mark some text first.",
+                    ));
                     return Task::none();
                 }
                 // Assinado: o aviso vem antes do diálogo (a cópia com
@@ -7147,15 +7156,16 @@ impl Session {
                                         )
                                     ));
                                 }
-                                ready.save_status = Some(status);
+                                ready.set_save_status(status);
                             }
                             Err(err) => {
-                                ready.save_status = Some(format!(
+                                ready.set_save_status(format!(
                                     "{}: {err}",
                                     ready.lang.pick("Falha ao salvar", "Could not save")
                                 ));
                             }
                         }
+                        tabs.open_error = None;
                     }
                 }
                 if saved_ok {
@@ -7449,13 +7459,7 @@ impl Session {
                 if let Some(home) = tabs.home.as_mut() {
                     home.open_notice = Some(notice);
                 } else {
-                    tabs.open_error = Some(notice);
-                    // A faixa mostra um aviso só: avisos de salvar/imprimir
-                    // mais antigos (que têm precedência) esconderiam o de
-                    // seletor ausente.
-                    let ready = tabs.active_mut();
-                    ready.save_status = None;
-                    ready.print_status = None;
+                    tabs.show_open_error(notice);
                 }
             }
             Session::Empty(empty) => empty.open_notice = Some(notice),
@@ -7528,7 +7532,7 @@ impl Session {
         };
         let task = self.begin_open(next);
         if let (Some(carried), Session::Ready(tabs)) = (carried, &mut *self) {
-            tabs.open_error = Some(carried);
+            tabs.show_open_error(carried);
         }
         task
     }
@@ -7625,7 +7629,9 @@ impl Session {
                     // Fila e falhas anteriores da linha de comando atravessam a
                     // primeira abertura: a faixa de abas é o lugar do aviso,
                     // agora que existe faixa.
-                    tabs.open_error = self.prior_error();
+                    if let Some(error) = self.prior_error() {
+                        tabs.show_open_error(error);
+                    }
                     tabs.queued = self.take_queued();
                     *self = Session::Ready(tabs);
                 }
@@ -7640,7 +7646,7 @@ impl Session {
                             .take()
                             .map(|(_, source)| source.path().display().to_string())
                             .unwrap_or_default();
-                        tabs.open_error = Some(format!(
+                        tabs.show_open_error(format!(
                             "{} {name}: {}",
                             lang.pick("Falha ao abrir", "Could not open"),
                             err.message(lang)
@@ -7912,38 +7918,38 @@ impl Session {
                 .unwrap_or(tabs.active),
         };
         tabs.select(index);
-        let ready = tabs.active_mut();
-        ready.overflow_open = false;
+        tabs.overflow_open = false;
         // Nota do marcador digitada é texto que "Salvar" tem de gravar: sem
         // isto o aviso de fechar só teria Descartar como saída.
-        let had_note = ready.bookmark_note.is_some();
-        if had_note && ready.bookmark_note_dirty() && !ready.save_bookmark_note() {
-            // Erro de gravação: o status já diz o que houve; não fecha.
-            return Task::none();
+        let had_note = tabs.bookmark_note.is_some();
+        if had_note && tabs.bookmark_note_dirty() {
+            let saved = tabs.save_bookmark_note();
+            // O status da gravação (nota salva/removida ou falha) dispensa o
+            // aviso antigo da janela.
+            tabs.open_error = None;
+            if !saved {
+                // Erro de gravação: o status já diz o que houve; não fecha.
+                return Task::none();
+            }
         }
         if had_note {
-            ready.bookmark_note = None;
+            tabs.bookmark_note = None;
         }
-        if ready.annotations.is_empty() {
+        if tabs.annotations.is_empty() {
             if had_note {
                 return self.finish_pending_close();
             }
-            ready.save_status = Some(
-                ready
-                    .lang
-                    .pick(
-                        "Nada para salvar — marque o texto primeiro.",
-                        "Nothing to save. Mark some text first.",
-                    )
-                    .into(),
-            );
+            tabs.set_save_status(tabs.lang.pick(
+                "Nada para salvar — marque o texto primeiro.",
+                "Nothing to save. Mark some text first.",
+            ));
             return Task::none();
         }
-        if save_copy_signature_warning(ready) {
-            ready.save_warning = true;
+        if save_copy_signature_warning(tabs) {
+            tabs.save_warning = true;
             return Task::none();
         }
-        start_save_dialog(ready)
+        start_save_dialog(tabs)
     }
 
     fn request_quit(&mut self, id: window::Id) -> Task<Message> {
@@ -8711,16 +8717,10 @@ impl Session {
             }
             None => {
                 if let Session::Ready(tabs) = self {
-                    let ready = tabs.active_mut();
-                    ready.save_status = Some(
-                        ready
-                            .lang
-                            .pick(
-                                "Marcação indisponível: a aba do documento foi fechada.",
-                                "Annotation unavailable: the document's tab was closed.",
-                            )
-                            .into(),
-                    );
+                    tabs.set_save_status(tabs.lang.pick(
+                        "Marcação indisponível: a aba do documento foi fechada.",
+                        "Annotation unavailable: the document's tab was closed.",
+                    ));
                 }
                 Task::none()
             }
@@ -8736,15 +8736,10 @@ impl Session {
         };
         let Some([x, y]) = ready.reveal_annotation(id) else {
             ready.annot_cursor = None;
-            ready.save_status = Some(
-                ready
-                    .lang
-                    .pick(
-                        "Marcação indisponível: ela não existe mais neste documento.",
-                        "Annotation unavailable: it no longer exists in this document.",
-                    )
-                    .into(),
-            );
+            ready.set_save_status(ready.lang.pick(
+                "Marcação indisponível: ela não existe mais neste documento.",
+                "Annotation unavailable: it no longer exists in this document.",
+            ));
             return Task::none();
         };
         Task::batch([
@@ -10417,6 +10412,20 @@ impl Ready {
         draft.text.trim() != stored
     }
 
+    /// A faixa mostra um aviso só: um status novo limpa os anteriores da aba
+    /// (`save_status` ganha de `print_status` na vista, então o de imprimir
+    /// sairia escondido e voltaria depois). Os caminhos da sessão usam o
+    /// `Tabs`, que também limpa o `open_error` da janela.
+    fn set_save_status(&mut self, status: impl Into<String>) {
+        self.save_status = Some(status.into());
+        self.print_status = None;
+    }
+
+    fn set_print_status(&mut self, status: impl Into<String>) {
+        self.print_status = Some(status.into());
+        self.save_status = None;
+    }
+
     /// Marcadores do disco. Falha de leitura não é "sem marcadores": gravar
     /// daqui apagaria a lista inteira, então o status diz o erro e quem chama
     /// não tenta a alteração.
@@ -10424,7 +10433,7 @@ impl Ready {
         match crate::bookmarks::read_bookmarks() {
             Ok(all) => Some(all),
             Err(e) => {
-                self.save_status = Some(format!(
+                self.set_save_status(format!(
                     "{}: {e}",
                     self.lang
                         .pick("Erro ao ler marcador", "Failed to read bookmark")
@@ -11125,11 +11134,7 @@ impl Ready {
         let page = self.visible;
         let path = self.source.path().to_path_buf();
         if file_identity(&path).is_none() {
-            self.save_status = Some(
-                self.lang
-                    .pick("Arquivo indisponível", "File unavailable")
-                    .to_string(),
-            );
+            self.set_save_status(self.lang.pick("Arquivo indisponível", "File unavailable"));
             return false;
         }
         let Some(all) = self.load_bookmarks() else {
@@ -11171,11 +11176,7 @@ impl Ready {
             return true;
         }
         let Some(identity) = file_identity(&path) else {
-            self.save_status = Some(
-                self.lang
-                    .pick("Arquivo indisponível", "File unavailable")
-                    .to_string(),
-            );
+            self.set_save_status(self.lang.pick("Arquivo indisponível", "File unavailable"));
             return false;
         };
         let Some(all) = self.load_bookmarks() else {
@@ -11185,21 +11186,18 @@ impl Ready {
         match self.store_bookmarks(&updated) {
             Ok(()) => {
                 self.bookmark_note = None;
-                self.save_status = Some(
-                    match note {
-                        Some(_) => self
-                            .lang
-                            .pick("Nota do marcador salva", "Bookmark note saved"),
-                        None => self
-                            .lang
-                            .pick("Nota do marcador removida", "Bookmark note removed"),
-                    }
-                    .to_string(),
-                );
+                self.set_save_status(match note {
+                    Some(_) => self
+                        .lang
+                        .pick("Nota do marcador salva", "Bookmark note saved"),
+                    None => self
+                        .lang
+                        .pick("Nota do marcador removida", "Bookmark note removed"),
+                });
                 true
             }
             Err(e) => {
-                self.save_status = Some(format!(
+                self.set_save_status(format!(
                     "{}: {e}",
                     self.lang.pick("Erro ao salvar nota", "Failed to save note")
                 ));
@@ -12143,7 +12141,7 @@ impl Ready {
     /// Avisa que a origem do retorno saiu do documento (o reload zerou o
     /// histórico): o Voltar não pode saltar para conteúdo trocado (F-NAV-01).
     fn report_invalid_origin(&mut self, origin: u32) {
-        self.save_status = Some(match self.lang {
+        self.set_save_status(match self.lang {
             Lang::Pt => {
                 format!("Retorno à página {origin} indisponível: o documento foi recarregado.")
             }
@@ -12286,11 +12284,7 @@ impl Ready {
         self.history.reset(self.live_entry());
         self.invalidated_origin = origin;
         self.sync_page_input();
-        self.save_status = Some(
-            self.lang
-                .pick("Documento atualizado.", "Document updated.")
-                .into(),
-        );
+        self.set_save_status(self.lang.pick("Documento atualizado.", "Document updated."));
         self.save_position();
     }
 
@@ -12321,28 +12315,36 @@ impl Ready {
         }
     }
 
-    fn submit_page_input(&mut self) {
+    fn submit_page_input(&mut self) -> bool {
         let draft = self.page_input.trim().to_string();
         if draft.is_empty() || self.pages.total == 0 {
             self.sync_page_input();
-            return;
+            return false;
         }
         match self.labels.find(&draft, self.pages.total) {
-            PageQuery::Page(page) => self.navigate_to(page),
+            PageQuery::Page(page) => {
+                self.navigate_to(page);
+                false
+            }
             // Salto ambíguo não acontece: as duas leituras aparecem na linha
             // de status e o campo volta para a página atual.
             PageQuery::Ambiguous { physical, labels } => {
-                self.save_status = Some(self.ambiguous_status(&draft, physical, &labels));
+                self.set_save_status(self.ambiguous_status(&draft, physical, &labels));
                 self.sync_page_input();
+                true
             }
             PageQuery::NotFound => {
                 if self.labels.has_any() {
-                    self.save_status = Some(format!(
+                    self.set_save_status(format!(
                         "{} «{draft}»",
                         self.lang.pick("Página não encontrada:", "Page not found:")
                     ));
+                    self.sync_page_input();
+                    true
+                } else {
+                    self.sync_page_input();
+                    false
                 }
-                self.sync_page_input();
             }
         }
     }
@@ -17806,6 +17808,76 @@ mod tests {
         assert!(
             ready.print_status.is_none(),
             "status antigo de enviar esconderia o aviso: {:?}",
+            ready.print_status
+        );
+    }
+
+    /// Falha ao abrir arquivo em aba nova entra em `open_error`, que a faixa
+    /// mostra depois de `save_status` e `print_status` da aba ativa: os status
+    /// antigos saem para o erro novo aparecer.
+    #[test]
+    fn failed_second_open_clears_older_statuses_in_the_active_tab() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.save_status = Some("Nada para salvar.".into());
+        ready.print_status = Some("Enviado para Jato (job 1)".into());
+        let source = ready.source.clone();
+        let mut session = Session::Ready(Tabs::single(ready));
+        let _ = session.begin_open(source);
+        let _ = session.finish_open(Err(OpenError::Io("sumiu".into())));
+        let Session::Ready(tabs) = &session else {
+            panic!("a janela segue com abas: {session:?}");
+        };
+        assert!(
+            tabs.open_error().is_some_and(|msg| msg.contains("sumiu")),
+            "o erro novo fica na faixa: {:?}",
+            tabs.open_error()
+        );
+        let ready = tabs.active();
+        assert!(
+            ready.save_status.is_none(),
+            "status antigo de salvar esconderia o erro: {:?}",
+            ready.save_status
+        );
+        assert!(
+            ready.print_status.is_none(),
+            "status antigo de enviar esconderia o erro: {:?}",
+            ready.print_status
+        );
+    }
+
+    /// Um status novo de salvar também descarta o aviso de abertura antigo e o
+    /// status de envio da aba: a faixa mostra só o mais recente.
+    #[test]
+    fn new_save_status_clears_older_open_error_and_print_status() {
+        let Some(ready) = sample_ready() else {
+            return;
+        };
+        let mut tabs = Tabs::single(ready);
+        tabs.open_error = Some("Falha ao abrir outro.pdf: sumiu".into());
+        tabs.print_status = Some("Enviado para Jato (job 1)".into());
+        let mut session = Session::Ready(tabs);
+        apply(&mut session, Message::SaveCopyRequested);
+        let Session::Ready(tabs) = &session else {
+            panic!("expected Ready, got {session:?}");
+        };
+        let ready = tabs.active();
+        assert!(
+            ready.save_status.as_deref().is_some_and(
+                |msg| msg.contains("Nada para salvar") || msg.contains("Nothing to save")
+            ),
+            "o aviso novo fica na faixa: {:?}",
+            ready.save_status
+        );
+        assert!(
+            tabs.open_error().is_none(),
+            "aviso de abertura antigo sobreviveu: {:?}",
+            tabs.open_error()
+        );
+        assert!(
+            ready.print_status.is_none(),
+            "status de envio antigo sobreviveu: {:?}",
             ready.print_status
         );
     }
@@ -25604,6 +25676,59 @@ mod tests {
         assert_eq!(
             ready.print_status.as_deref(),
             Some("Enviado para Jato (job 7)")
+        );
+    }
+
+    /// O envio concluído descarta o `open_error` antigo da janela, e reabrir o
+    /// diálogo de impressão limpa o status de envio sem fazer o erro antigo
+    /// voltar para a faixa.
+    #[test]
+    fn clearing_the_sent_status_does_not_bring_back_an_older_open_error() {
+        let Some(mut session) = open_dialog() else {
+            return;
+        };
+        let Session::Ready(tabs) = &mut session else {
+            panic!("expected Ready, got {session:?}");
+        };
+        tabs.open_error = Some("Falha ao abrir outro.pdf: sumiu".into());
+        tabs.save_status = Some("Nada para salvar.".into());
+        apply(&mut session, Message::PrintSubmit);
+        let doc_gen = match &session {
+            Session::Ready(tabs) => tabs.open_gen,
+            _ => panic!("expected Ready, got {session:?}"),
+        };
+        apply(
+            &mut session,
+            Message::PrintSubmitted {
+                doc_gen,
+                printer: "Jato".into(),
+                result: Ok(7),
+            },
+        );
+        {
+            let Session::Ready(tabs) = &session else {
+                panic!("expected Ready, got {session:?}");
+            };
+            assert!(
+                tabs.open_error().is_none(),
+                "o status novo de envio limpa o erro antigo: {:?}",
+                tabs.open_error()
+            );
+            assert!(tabs.active().save_status.is_none());
+            assert_eq!(
+                tabs.active().print_status.as_deref(),
+                Some("Enviado para Jato (job 7)")
+            );
+        }
+        apply(&mut session, Message::OpenPrintDialog);
+        let Session::Ready(tabs) = &session else {
+            panic!("expected Ready, got {session:?}");
+        };
+        assert!(tabs.active().print_status.is_none());
+        assert!(
+            tabs.open_error().is_none(),
+            "o erro antigo não volta ao limpar o status de envio: {:?}",
+            tabs.open_error()
         );
     }
 
